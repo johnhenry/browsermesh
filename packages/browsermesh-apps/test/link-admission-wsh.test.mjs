@@ -88,7 +88,7 @@ describe('createMeshNode({ admission }) over wsh', () => {
     assert.equal(bob.admission.stats().restricted, 1)
   })
 
-  it('a handler\'s send settles when the link ends: done, or rejected with WSH_CLOSED if the write was still queued (the handler owns that rejection)', async () => {
+  it('a handler\'s send never rejects when the link ends under it: it resolves true if the write was done, false if it was still queued', async () => {
     const env = await createInProcessPipeRelay()
     cleanups.push(() => env.close())
     const { admission, seen } = bobAdmission()
@@ -99,8 +99,10 @@ describe('createMeshNode({ admission }) over wsh', () => {
     await waitFor(() => seen.frames.length === 1, 4000, 'the handler gets the frame')
     const late = seen.links[0].send({ type: 'x:late' }) // whether the write is done before the close is the transport's timing
     seen.links[0].close('test')
-    const outcome = await late.then(() => 'done', (e) => `${e.code}`)
-    assert.match(outcome, /^(done|WSH_CLOSED)$/)
+    // The seam's send() never rejects: a write the close overtook resolves false, one that got out first resolves true. A handler
+    // that fires and forgets it cannot end the host with an unhandled rejection.
+    const outcome = await late.then((v) => v, (e) => `rejected: ${e.code ?? e.message}`)
+    assert.equal(typeof outcome, 'boolean', `the send resolved a boolean (${outcome})`)
   })
 
   it('promote() adopts it like any inbound wsh link: a session, data both ways', async () => {
