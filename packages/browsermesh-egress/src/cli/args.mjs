@@ -8,6 +8,7 @@ import { checkHost, checkName, checkPort, compileSets, looksLikePodId } from '..
 import { KNOWN_METHODS } from '../http-policy.mjs'
 import { EGRESS_LIMIT_DEFAULTS } from '../limits.mjs'
 import { WIDE_ACKNOWLEDGEMENT } from '../provider.mjs'
+import { WispPolicyError, combineStreamRules, describePorts, parseStreamRules } from '../wisp-policy.mjs'
 
 export class UsageError extends Error {
   constructor(message) { super(message); this.name = 'UsageError' }
@@ -20,7 +21,7 @@ Usage:
   browsermesh-egress --config grants.json --dry-run
 
 Options:
-  --config FILE               a JSON file: { "grants": [{ "peer": "<podId>", "scopes": [...], "expiresAt": "<ISO time>" }], "sets": {...}, ... }
+  --config FILE               a JSON file: { "grants": [{ "peer": "<podId>", "scopes": [...], "expiresAt": "<ISO time>", "wisp": true }], "sets": {...}, "wisp": {...}, ... }
   --allow PODID=SCOPE[,SCOPE] one more grant (repeatable); the protocol scope is added for you
   --set NAME=ENTRY[,ENTRY]    an operator-named destination set, entries as host:ports (repeatable)
   --signaling URL             the signaling server the mesh node joins (wss://, or ws:// to loopback)
@@ -44,7 +45,13 @@ Scopes (what a grant says):
   egress:udp:HOST:PORT:send        UDP datagrams to that host and port
   egress:dns:NAME:resolve          look up that name
   egress:set:NAME:connect|fetch|send   the same, for anything the set NAME lists
+  egress:wisp:open                 open Wisp sessions (what "wisp" in a grant says); each Wisp stream still needs one of the grants above
   A * in the HOST place is a wildcard grant: refused unless --wide and --acknowledge-wide are given.
+
+Wisp (off unless the config file says so): "wisp" at the top level is this provider's ceiling, { ports, udp, addresses, caps }
+(the relay policy format's stream rules: ports 80 and 443, no UDP, public addresses by default); "wisp": true or a block in a
+grant opts that peer in and can only narrow the ceiling. This machine sees, and could alter, what is not encrypted inside a
+Wisp stream, and learns every destination.
 
 Private, loopback, link-local and metadata addresses stay refused, wide mode included. Mail ports (25, 465, 587) and UDP
 port 53 stay blocked. The audit lines never carry a payload, a header or (by default) a path.
@@ -58,7 +65,7 @@ const FLAGS = new Map([
   ['json', 'bool'], ['dry-run', 'bool'], ['help', 'bool'],
 ])
 /** Keys only the config file has (structured values). */
-const CONFIG_ONLY = new Set(['grants', 'limits', 'blockedPorts', 'blockedUdpPorts'])
+const CONFIG_ONLY = new Set(['grants', 'limits', 'blockedPorts', 'blockedUdpPorts', 'wisp'])
 
 /** @param {string[]} argv @returns {object} raw flags, lists as arrays */
 export function parseArgv(argv) {
@@ -144,6 +151,7 @@ export function parseScope(scope) {
     if (m[1] !== '*') { try { checkName(m[1]) } catch { throw bad('the name is not a lowercase DNS name') } }
     return { scope, family: 'dns', host: m[1] === '*' ? null : m[1], port: null, action: 'resolve', wide: m[1] === '*', set: null }
   }
+  if (scope === 'egress:wisp:open') return { scope, family: 'wisp', host: null, port: null, action: 'open', wide: false, set: null }
   m = /^egress:set:([a-z0-9][a-z0-9._-]{0,63}):(connect|fetch|send)$/.exec(scope)
   if (m) return { scope, family: 'set', host: null, port: null, action: m[2], wide: false, set: m[1] }
   throw bad('unknown form')
@@ -186,11 +194,23 @@ export function resolveOptions(raw, { now = Date.now() } = {}) {
   for (const [i, g] of given.entries()) {
     const where = `grant ${i + 1}`
     if (!g || typeof g !== 'object' || Array.isArray(g)) throw new UsageError(`${where} is not an object.`)
-    for (const key of Object.keys(g)) if (!['peer', 'scopes', 'expiresAt'].includes(key)) throw new UsageError(`${where} has an unknown key "${key}".`)
+    for (const key of Object.keys(g)) if (!['peer', 'scopes', 'expiresAt', 'wisp'].includes(key)) throw new UsageError(`${where} has an unknown key "${key}".`)
     if (!looksLikePodId(g.peer)) throw new UsageError(`${where}: "${g.peer}" is not a pod id.`)
     if (!Array.isArray(g.scopes) || !g.scopes.length) throw new UsageError(`${where}: scopes is a non-empty list.`)
     const parsed = g.scopes.map(parseScope)
-    grants.push({ peer: g.peer, scopes: [...new Set(g.scopes)], parsed, expiresAt: g.expiresAt === undefined ? null : parseExpiry(g.expiresAt, where, now) })
+    // `wisp`: the opt-in. true is the provider's ceiling as it is; a block narrows it for this peer. Absent or false: no Wisp.
+    let wisp = null
+    const wispBlock = g.wisp === undefined || g.wisp === false || g.wisp === true ? true : g.wisp
+    if (g.wisp !== undefined && g.wisp !== false) {
+      if (g.wisp === true) wisp = true
+      else {
+        try { wisp = parseStreamRules(g.wisp, { where: `${where}: wisp`, grant: true }) } catch (e) { if (e instanceof WispPolicyError) throw new UsageError(`${e.message}.`); throw e }
+      }
+    }
+    if (!wisp && parsed.some((p) => p.family === 'wisp')) wisp = true
+    const scopes = [...new Set(g.scopes)]
+    if (wisp && !scopes.includes('egress:wisp:open')) scopes.push('egress:wisp:open')
+    grants.push({ peer: g.peer, scopes, parsed: parsed.filter((p) => p.family !== 'wisp'), wisp, wispBlock, expiresAt: g.expiresAt === undefined ? null : parseExpiry(g.expiresAt, where, now) })
   }
   if (!grants.length) throw new UsageError('At least one grant is required: nothing is lent without one. Use a "grants" list in --config, or --allow PODID=SCOPE.')
 
@@ -244,8 +264,22 @@ export function resolveOptions(raw, { now = Date.now() } = {}) {
     for (const k of Object.keys(raw.limits)) if (!Object.hasOwn(EGRESS_LIMIT_DEFAULTS, k)) throw new UsageError(`"limits.${k}" is not a limit.`)
     limits = raw.limits
   }
+  // Wisp: on when the file has a top-level block or any grant opts in. The ceiling is the top-level block (its defaults when absent).
+  let wisp = null
+  const optedIn = grants.filter((g) => g.wisp)
+  if (raw.wisp !== undefined || optedIn.length) {
+    let ceiling
+    try { ceiling = parseStreamRules(raw.wisp ?? {}, { where: 'wisp' }) } catch (e) { if (e instanceof WispPolicyError) throw new UsageError(`${e.message}.`); throw e }
+    const perPeer = new Map()
+    for (const g of optedIn) {
+      if (perPeer.has(g.peer)) throw new UsageError(`peer ${g.peer} opts in to Wisp in two grants; say it once, in one grant.`)
+      perPeer.set(g.peer, g.wispBlock) // as written: the provider reads it with the format's rules again
+    }
+    if (!optedIn.length) warnings.push('a top-level "wisp" block is set but no grant opts in ("wisp": true or a block in a grant): no peer can open a Wisp session.')
+    wisp = { ceiling, rules: raw.wisp ?? {}, perPeer }
+  }
   return {
-    signaling, identity: raw.identity, grants, sets, allowPrivate: raw['allow-private'], deny: raw.deny, fetchMethods, auditUrls,
+    signaling, identity: raw.identity, grants, sets, wisp, allowPrivate: raw['allow-private'], deny: raw.deny, fetchMethods, auditUrls,
     identifyConsumers: raw['identify-consumers'] === true, connectByResolvedAddress: raw['connect-by-resolved-address'] === true, keepAlive, wide, blockedPorts: portList(raw.blockedPorts, 'blockedPorts'), blockedUdpPorts: portList(raw.blockedUdpPorts, 'blockedUdpPorts'),
     limits, json: raw.json === true, dryRun: raw['dry-run'] === true, warnings,
   }
@@ -257,11 +291,29 @@ const WHAT = {
   udp: (where) => `send UDP datagrams to ${where} and read what that address answers`,
 }
 
+const MiB = 1024 * 1024
+const bytesText = (n) => (n >= MiB && n % MiB === 0 ? `${n / MiB} MiB` : `${n} bytes`)
+const secondsText = (s) => (s % 60 === 0 ? `${s / 60} minute${s === 60 ? '' : 's'}` : `${s} seconds`)
+
+/** What a peer may do with Wisp, in sentences (the dry run's). */
+function describeWisp(options, g) {
+  const rules = combineStreamRules(options.wisp.ceiling, g.wisp)
+  const reach = g.parsed.filter((p) => p.family === 'tcp' || p.family === 'set' || (rules.udp && p.family === 'udp'))
+    .map((p) => (p.set ? `the set "${p.set}"` : `${p.host ?? 'ANY PUBLIC ADDRESS (wide mode)'}:${p.port === '*' ? 'any port' : p.port}`))
+  const c = rules.caps
+  return [
+    `  may open Wisp sessions (at most ${c.perClient} streams, ${bytesText(c.bytesPerConnection)} per session, ${c.perHost} to one address, closed after ${secondsText(c.idleTimeout)} idle); ports ${describePorts(rules)}; UDP ${rules.udp ? 'on' : 'off'}; public addresses only.`,
+    `  each Wisp stream needs a TCP grant${rules.udp ? ' (a UDP stream, a UDP grant)' : ''}: ${reach.length ? reach.join(', ') : 'none is given, so no stream can open'}.`,
+    '  This machine sees, and could alter, what is not encrypted inside those streams, and learns every destination.',
+  ]
+}
+
 /** The lines a dry run prints for the grants: what each peer could do, in words. */
 export function describeGrants(options) {
   const lines = []
   for (const g of options.grants) {
     lines.push(`peer ${g.peer}${g.expiresAt ? ` (until ${new Date(g.expiresAt).toISOString()})` : ' (no expiry)'}:`)
+    if (g.wisp && options.wisp) lines.push(...describeWisp(options, g))
     for (const p of g.parsed) {
       if (p.set) lines.push(`  ${p.scope}: ${p.action} to anything the set "${p.set}" lists: ${options.sets[p.set].join(' ')}`)
       else if (p.family === 'dns') lines.push(`  ${p.scope}: look up ${p.host ?? 'ANY name (wide mode)'}${p.wide ? '' : ' (A records)'}`)

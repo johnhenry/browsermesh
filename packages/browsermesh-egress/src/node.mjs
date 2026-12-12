@@ -17,7 +17,10 @@ let guard
 try { guard = await import('@johnhenry/wsh/address-guard') } catch (cause) {
   throw new Error(`@johnhenry/browsermesh-egress/node needs @johnhenry/wsh 0.55.0 or later (its address guard): ${cause?.message ?? cause}`, { cause })
 }
-const { dialChecked, dialUdpChecked, resolveChecked, isPublicAddress, checkAddress } = guard
+const { dialChecked, dialUdpChecked, resolveChecked, isPublicAddress, checkAddress, classifyAddress } = guard
+
+/** wsh's address classifier, for `createMeshEgress({ wisp: { classifyAddress } })`: the guard judges each Wisp stream's dialled address again with it. */
+export { classifyAddress }
 
 import { createExchange } from './node-exchange.mjs'
 

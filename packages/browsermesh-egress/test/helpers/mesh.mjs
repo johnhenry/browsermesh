@@ -90,9 +90,10 @@ export const echoOrigin = () => startOrigin((socket) => { socket.on('data', (d) 
  * A simulated network for the provider's seam.
  *   names:   name -> answer(s) the resolver gives. An array of arrays answers differently on each lookup (a resolver whose answer changes).
  *   origins: `address:port` -> the local port a connection to that (simulated) address really goes to.
+ *   family:  the address family `dial` asks for (4, the default; 0 lets a name answer with IPv6, so the guard judges the forms it wraps).
  * `dial` and `resolve` use wsh's real address guard on the simulated answers, and connect to a local origin, never to the address.
  */
-export function simNetwork({ names = {}, origins = {}, allowPrivate = [], refuseMixed = true } = {}) {
+export function simNetwork({ names = {}, origins = {}, allowPrivate = [], refuseMixed = true, family = 4 } = {}) {
   const calls = { lookups: [], dials: [], resolves: [] }
   const counts = new Map()
   const lookup = async (name) => {
@@ -107,7 +108,7 @@ export function simNetwork({ names = {}, origins = {}, allowPrivate = [], refuse
     calls,
     async dial({ host, port, wide = false, signal }) {
       calls.dials.push({ host, port, wide })
-      const [chosen] = await resolveChecked(host, { ...policy(wide), family: 4, signal })
+      const [chosen] = await resolveChecked(host, { ...policy(wide), family, signal })
       const local = origins[`${chosen.address}:${port}`]
       if (!local) throw new AddressGuardError('CONNECTION_REFUSED', 'nothing listens there')
       const socket = net.connect({ host: '127.0.0.1', port: local, allowHalfOpen: true })

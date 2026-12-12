@@ -1,6 +1,6 @@
 # Egress Wisp: the Wisp protocol over the egress channel, to a granted provider
 
-Status: **design for [#487](https://github.com/johnhenry/browsermesh/issues/487), for the owner's review. No code yet.** Written
+Status: **approved by the owner (comment on #488); implemented for [#487](https://github.com/johnhenry/browsermesh/issues/487) in `@johnhenry/browsermesh-egress` behind the relay policy format's field names, on this package's own guard and codec until `@johnhenry/wsh/wisp` is published.** Written
 2026-12-12 against `main` (`@johnhenry/browsermesh-egress` 0.3.4, `@johnhenry/browsermesh-apps` protocol channel and stream
 layer) and `@mercuryworkshop/wisp-js` 0.5.4. It builds on two wsh designs:
 

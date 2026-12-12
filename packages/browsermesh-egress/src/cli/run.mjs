@@ -8,6 +8,7 @@
 import { readFile } from 'node:fs/promises'
 import { createMeshEgress } from '../provider.mjs'
 import { UsageError, USAGE, describeGrants, fromConfig, merge, parseArgv, resolveOptions } from './args.mjs'
+import { describePorts } from '../wisp-policy.mjs'
 import { MeshStartError, startMeshNode } from './mesh-node.mjs'
 
 const OPEN = 'protocol:egress:open'
@@ -75,6 +76,12 @@ export async function main(argv, { stdout, stderr, startNode = startMeshNode, di
     ...(options.limits ? { limits: options.limits } : {}),
     unattended: true,
   }
+  // Wisp: the file's ceiling and each opted-in grant's block; the opt-in itself is the grant's `egress:wisp:open` scope.
+  if (options.wisp) {
+    let classifyAddress
+    try { ({ classifyAddress } = await import('../node.mjs')) } catch { classifyAddress = undefined }
+    settings.wisp = { rules: options.wisp.rules, rulesFor: (peer) => options.wisp.perPeer.get(peer), ...(classifyAddress ? { classifyAddress } : {}) }
+  }
   // The same construction the running provider gets, against a stub: a bad limit or set is found by the dry run too.
   try {
     createMeshEgress({ ...settings, service: { serveProtocol() {} }, registry: { checkAccess: () => false } })
@@ -90,6 +97,7 @@ export async function main(argv, { stdout, stderr, startNode = startMeshNode, di
     say(`a connect to an address this provider's own lookup returned is taken for its name: ${options.connectByResolvedAddress ? 'yes (for a consumer that holds the name\'s dns and TCP grants)' : 'no'}; keep-alive: ${options.keepAlive === false ? 'off' : `every ${options.keepAlive?.intervalMs ?? 5000} ms`}`)
     say(`private space a named destination may resolve to: ${options.allowPrivate.length ? options.allowPrivate.join(', ') : 'none'}; always refused: ${options.deny.length ? options.deny.join(', ') : '(only the built-in classes)'}`)
     say(`wide mode: ${options.wide ? 'ON (any public address for a wildcard grant)' : 'off'}`)
+    say(`Wisp: ${options.wisp ? `on for ${options.wisp.perPeer.size} peer${options.wisp.perPeer.size === 1 ? '' : 's'}; ceiling: ports ${describePorts(options.wisp.ceiling)}, UDP ${options.wisp.ceiling.udp ? 'on' : 'off'}, at most ${options.wisp.ceiling.caps.total} streams in all` : 'off (no "wisp" in the config file)'}`)
     say('always refused: loopback, private, link-local, carrier-NAT, metadata and reserved addresses (unless the operator listed them above, for a named destination); ports 25, 465, 587 (TCP) and 53 (UDP)')
     return 0
   }

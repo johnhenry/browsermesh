@@ -14,19 +14,24 @@ import { createStreamLayer } from '@johnhenry/browsermesh-apps/protocol-stream'
 import { ChannelErrorCode, MeshChannelError } from '@johnhenry/browsermesh-apps/mesh-channel'
 import { createAddressMemory } from './address-memory.mjs'
 import { answerPings, resolveKeepAlive, startLiveness } from './liveness.mjs'
-import { setsCovering, compileSets, EGRESS_SCOPES } from './destination.mjs'
+import { checkHost, setsCovering, compileSets, EGRESS_SCOPES } from './destination.mjs'
 import { BUDGET_NAMES, EgressError, REFUSAL_CODES, refusalAnswer } from './errors.mjs'
 import { CONSUMER_HEADER, DEFAULT_FETCH_METHODS, FETCH_USER_AGENT, KNOWN_METHODS, MAX_HEADERS, NO_BODY_STATUSES, REDIRECT_STATUSES, headerBytes, originOf, parseTarget, requestHeaders, responseHeaders } from './http-policy.mjs'
 import { createByteBudget, createInflight, createRateLimiter, resolveLimits } from './limits.mjs'
+import { combineStreamRules, parseStreamRules } from './wisp-policy.mjs'
+import { createWispGuard } from './wisp-guard.mjs'
+import { framedStreamTransport, serveWispSession } from './wisp-session.mjs'
 import {
-  CONNECT_METHOD, EGRESS_CONSUMER, EGRESS_PROTOCOL, EGRESS_VERSIONS, END_METHOD, FETCH_METHOD, KIND_DOWN, KIND_UP, MAX_ANSWER_ADDRESSES, RESOLVE_METHOD, UDP_METHOD,
-  createFrameReader, encodeDatagram, signedRequestBytes, validateConnect, validateFetch, validateResolve, validateStreamMeta,
+  CONNECT_METHOD, EGRESS_CONSUMER, EGRESS_PROTOCOL, EGRESS_VERSIONS, END_METHOD, FETCH_METHOD, KIND_DOWN, KIND_UP, MAX_ANSWER_ADDRESSES, RESOLVE_METHOD, UDP_METHOD, WISP_METHOD,
+  createFrameReader, encodeDatagram, signedRequestBytes, validateConnect, validateFetch, validateResolve, validateStreamMeta, validateWisp,
 } from './wire.mjs'
 
 /** Ports refused by default: mail submission (SMTP relay, SMTPS, submission). */
 export const DEFAULT_BLOCKED_PORTS = Object.freeze([25, 465, 587])
 /** UDP ports refused by default: DNS. A name is looked up through the lookup form (its own grant and rate), not by talking to a resolver. */
 export const DEFAULT_BLOCKED_UDP_PORTS = Object.freeze([53])
+/** Wisp: the bytes waiting on a session's `down` stream above which its destination sockets are paused (the core's `highWater`). */
+const WISP_HIGH_WATER = 1 << 20
 /** What an operator writes to acknowledge wide mode: any PUBLIC destination for a holder of a wildcard grant. */
 export const WIDE_ACKNOWLEDGEMENT = 'any-public-address'
 
@@ -109,10 +114,18 @@ const endedAnswer = (conn) => (conn.endReason === 'shutdown' ? refusalAnswer('sh
  * @param {{ now: () => number }} [opts.clock] - the rate limiters' and byte budgets' clock (tests advance one)
  * @param {number} [opts.recheckIntervalMs=30000] - how often live connections are checked against the registry again (an expiry is noticed here)
  * @param {string} [opts.protocol='egress']
+ * @param {false|true|{ rules?: object, rulesFor?: (podId: string) => (true|object|undefined), classifyAddress?: (address: string) => string }} [opts.wisp]
+ *   Wisp sessions (docs/design/egress-wisp.md). OFF unless given. `rules` is the provider's ceiling, a stream rules block of the
+ *   relay policy format (`ports`, `udp`, `addresses`, `caps`; absent: its defaults, ports 80 and 443, no UDP, public addresses);
+ *   `rulesFor(podId)` returns that peer's block (or `true`, the ceiling as it is), the stricter value of each field winning.
+ *   A peer opens a session only with the opt-in scope `egress:wisp:open` (otherwise `wisp-not-granted`), and every Wisp stream
+ *   needs the TCP (or UDP) grant a `connect` (or `udp`) to that host and port needs. Wisp streams reach public addresses only,
+ *   judged on the address dialled (`classifyAddress`, wsh's classifier from `./node`, judges it again), and count against the
+ *   limits above as connections do.
  */
 export function createMeshEgress({
   service, registry, dial, resolve, exchange, dialUdp, fetchMethods = DEFAULT_FETCH_METHODS, identifyConsumers = false, auditUrls = 'none', sets, wide, blockedPorts = DEFAULT_BLOCKED_PORTS,
-  blockedUdpPorts = DEFAULT_BLOCKED_UDP_PORTS, connectByResolvedAddress = false, keepAlive: keepAliveOption, limits: limitOptions, allowFrom, deny, verifyRequest, indicator, unattended, onAudit, onMeter, clock, recheckIntervalMs = 30_000, protocol = EGRESS_PROTOCOL, onLog,
+  blockedUdpPorts = DEFAULT_BLOCKED_UDP_PORTS, connectByResolvedAddress = false, keepAlive: keepAliveOption, limits: limitOptions, allowFrom, deny, verifyRequest, indicator, unattended, onAudit, onMeter, clock, recheckIntervalMs = 30_000, protocol = EGRESS_PROTOCOL, onLog, wisp: wispOption,
 } = {}) {
   const api = service && typeof service === 'object' ? (service.api ?? service) : null
   if (typeof api?.serveProtocol !== 'function') throw new TypeError('createMeshEgress: service is a mesh service with serveProtocol (createMeshProtocolService)')
@@ -159,6 +172,24 @@ export function createMeshEgress({
       }
     } else throw new TypeError('createMeshEgress: allowFrom is a non-empty list of pod ids, or a function')
   }
+
+  // Wisp: off unless the operator says so. The ceiling is checked now, so a bad block refuses the provider, not the first session.
+  let wispCeiling = null
+  let wispRulesFor = null
+  let wispClassify = null
+  if (wispOption !== undefined && wispOption !== false) {
+    const o = wispOption === true ? {} : wispOption
+    if (!o || typeof o !== 'object' || Array.isArray(o)) throw new TypeError('createMeshEgress: wisp is true, or { rules, rulesFor, classifyAddress }')
+    for (const k of Object.keys(o)) if (!['rules', 'rulesFor', 'classifyAddress'].includes(k)) throw new TypeError(`createMeshEgress: wisp.${k} is not an option (rules, rulesFor, classifyAddress)`)
+    wispCeiling = parseStreamRules(o.rules ?? {}, { where: 'createMeshEgress: wisp.rules' })
+    if (o.rulesFor !== undefined && typeof o.rulesFor !== 'function') throw new TypeError('createMeshEgress: wisp.rulesFor is a function of a pod id')
+    if (o.classifyAddress !== undefined && typeof o.classifyAddress !== 'function') throw new TypeError('createMeshEgress: wisp.classifyAddress is a function of an address')
+    wispRulesFor = o.rulesFor ?? null
+    wispClassify = o.classifyAddress ?? null
+  }
+
+  // A Wisp frame and its length prefix are written as one stream chunk, which the stream window must take whole.
+  if (wispCeiling && limits.streamWindowBytes < 2 * (limits.maxWispFrameBytes + 4)) throw new TypeError('createMeshEgress: with Wisp on, limits.streamWindowBytes must hold at least two Wisp frames (maxWispFrameBytes + 4 each)')
 
   const now = clock?.now ?? Date.now
   const log = onLog || (() => {})
@@ -226,6 +257,114 @@ export function createMeshEgress({
     return { ok: false, code: 'no-grant' }
   }
 
+  // ----------------------------------------------------------- Wisp: the opt-in, the guard and its hooks
+  /**
+   * The opt-in for a Wisp session: the scope `egress:wisp:open`. A holder of only a wildcard (`egress:*`, `*`) is refused
+   * `wide-not-acknowledged` unless wide mode is on, as for every other form; `still` is asked again on every recheck.
+   */
+  function authoriseWisp(peer) {
+    const wild = () => can(peer, 'egress:*', 'open')
+    if (wild()) return wideOn ? { ok: true, via: 'wide', still: wild } : { ok: false, code: 'wide-not-acknowledged' }
+    const exact = () => can(peer, 'egress:wisp', 'open')
+    if (exact()) return { ok: true, via: 'exact', still: exact }
+    return { ok: false, code: 'wisp-not-granted' }
+  }
+
+  /** What the audit calls a guard's refusal, in this package's codes. */
+  const WISP_REFUSAL_CODES = Object.freeze({
+    killed: 'not-offered', 'udp-off': 'port-blocked', 'mail-port': 'port-blocked', 'port-blocked': 'port-blocked', 'port-refused': 'port-blocked',
+    'invalid-host': 'bad-destination', 'no-grant': 'no-grant', 'wide-not-acknowledged': 'wide-not-acknowledged', 'destination-refused': 'destination-refused',
+    'cap-per-connection': 'budget-exceeded', 'cap-per-client': 'budget-exceeded', 'cap-total': 'budget-exceeded', 'cap-per-host': 'budget-exceeded', budget: 'budget-exceeded',
+    'address-refused': 'destination-refused', 'name-not-found': 'name-not-found', 'lookup-failed': 'lookup-failed',
+    'connect-refused': 'connect-failed', timeout: 'connect-failed', unreachable: 'connect-failed', 'connect-failed': 'connect-failed',
+  })
+  /** Why a Wisp stream ended, in this package's END_REASONS. */
+  const wispEnd = (reason) => ({ 'cap-bytes-per-connection': 'byte-budget', 'grant-exceeded': 'stream-abuse' })[reason]
+    ?? (['closed', 'revoked', 'shutdown', 'killed', 'bad-frame', 'byte-budget', 'consumer-budget', 'idle', 'time-budget', 'stream-abuse', 'origin-error', 'consumer-left', 'up-timeout'].includes(reason) ? reason : 'closed')
+
+  const wispGuard = wispCeiling && createWispGuard({
+    rules: wispCeiling,
+    // Every Wisp stream is dialled as a wildcard grant's destination is: PUBLIC addresses only, whatever `allowPrivate` admits for a named `connect`.
+    dial: (r) => dial({ ...r, wide: true }),
+    dialUdp: dialUdp ? (r) => dialUdp({ ...r, wide: true }) : undefined,
+    classifyAddress: wispClassify ?? undefined,
+    blockedPorts: [...blocked],
+    blockedUdpPorts: [...blockedUdp],
+    connectTimeoutMs: limits.connectTimeoutMs,
+    clock,
+    maxTracked: limits.maxTracked,
+    /** A Wisp CONNECT is authorised exactly like a `connect` (or a `udp`) to that host and port: the same grant, wide mode, the operator's veto. */
+    async authorizeDestination({ client: peer, type, host, port, context: chan }) {
+      if (!connectRate.take(peer).ok) return { reason: 'budget', egressCode: 'budget-exceeded', budget: 'connect-rate', closeCode: 0x49 }
+      if (!globalRate.take('*').ok) return { reason: 'budget', egressCode: 'budget-exceeded', budget: 'connect-rate-global', closeCode: 0x49 }
+      const { kind } = checkHost(host)
+      let grant = authorise(peer, host, kind, port, type === 'udp' ? 'udp' : 'tcp')
+      if (!grant.ok && grant.code === 'no-grant' && type === 'tcp' && chan?.byAddress && kind === 'ipv4') grant = chan.byAddress(host, port) ?? grant
+      if (!grant.ok) return { reason: grant.code === 'wide-not-acknowledged' ? 'wide-not-acknowledged' : 'no-grant', egressCode: grant.code }
+      if (deny) {
+        let vetoed
+        for (const h of grant.via === 'resolved-name' ? [host, grant.name] : [host]) {
+          if (vetoed) break
+          try { vetoed = (await deny({ peer, host: h, port })) === true } catch { vetoed = true }
+        }
+        if (vetoed) return { reason: 'destination-refused', egressCode: 'destination-refused' }
+      }
+      return grant
+    },
+    /** Each Wisp stream is also a connection for egress's budgets: per consumer, global, UDP flows, bytes per stream and per consumer, and a lifetime. */
+    reserve({ client: peer, type }) {
+      if (byteBudget.spent(peer)) return { reason: 'budget', egressCode: 'budget-exceeded', budget: 'bytes-per-consumer' }
+      const held = []
+      const undo = () => held.splice(0).forEach((r) => r())
+      if (type === 'udp') {
+        const f = inflight.enter(`u:${peer}`, limits.maxUdpFlowsPerConsumer)
+        if (!f) return { reason: 'budget', egressCode: 'budget-exceeded', budget: 'udp-flows-per-consumer' }
+        held.push(f)
+      }
+      const mine = inflight.enter(`p:${peer}`, limits.maxConnectionsPerConsumer)
+      if (!mine) { undo(); return { reason: 'budget', egressCode: 'budget-exceeded', budget: 'connections-per-consumer' } }
+      held.push(mine)
+      const all = inflight.enter('*', limits.maxConnections)
+      if (!all) { undo(); return { reason: 'budget', egressCode: 'budget-exceeded', budget: 'connections-global' } }
+      held.push(all)
+      let bytes = 0
+      let timer = null
+      return {
+        release() { clearTimeout(timer); undo() },
+        account(direction, n) {
+          if (direction === 'up') { counters.bytesUp += n; peerStats(peer).bytesUp += n } else { counters.bytesDown += n; peerStats(peer).bytesDown += n }
+          bytes += n
+          if (bytes > (type === 'udp' ? limits.maxUdpBytesPerFlow : limits.maxBytesPerConnection)) return 'byte-budget'
+          if (!byteBudget.add(peer, n)) return 'consumer-budget'
+          return true
+        },
+        opened(end) { timer = unref(setTimeout(() => end('time-budget'), limits.maxDurationMs)) },
+      }
+    },
+    onEvent(e) {
+      if (e.event === 'open') {
+        counters.opened += 1
+        peerStats(e.client).connections += 1
+        peerStats(e.client).open += 1
+        audit('egress-open', { outcome: 'opened', peer: e.client, form: 'wisp', type: e.type, host: e.host, port: e.port, address: e.address, addressClass: e.addressClass, via: e.grant?.via, ...(e.grant?.name ? { name: e.grant.name } : {}) })
+      } else if (e.event === 'end') {
+        const reason = wispEnd(e.reason)
+        counters.closed += 1
+        counters.ends[reason] = (counters.ends[reason] ?? 0) + 1
+        peerStats(e.client).open -= 1
+        audit('egress-close', { outcome: 'closed', peer: e.client, form: 'wisp', type: e.type, host: e.host, port: e.port, address: e.address, addressClass: e.addressClass, bytesUp: e.bytesUp, bytesDown: e.bytesDown, durationMs: e.durationMs, reason })
+        meter({ peer: e.client, form: 'wisp', connections: 1, bytesUp: e.bytesUp, bytesDown: e.bytesDown, durationMs: e.durationMs, reason, final: true })
+      } else if (e.event === 'refused') {
+        const egress = e.egressCode ?? WISP_REFUSAL_CODES[e.reason] ?? 'destination-refused'
+        counters.refused += 1
+        counters.reasons[egress] = (counters.reasons[egress] ?? 0) + 1
+        peerStats(e.client).refused += 1
+        audit('egress-refused', { outcome: 'refused', peer: e.client, form: 'wisp', type: e.type, host: e.host, port: e.port, code: egress, wispReason: e.reason, closeCode: e.closeCode, budget: e.budget, addressClass: e.addressClass, address: e.address })
+      }
+    },
+  })
+  const wispCounters = { sessions: 0, ended: {} }
+
   // ----------------------------------------------------------- one connection's life
   function endConnection(conn, reason, { notify = true } = {}) {
     if (conn.ended) return
@@ -240,6 +379,20 @@ export function createMeshEgress({
     try { conn.ac.abort(new Error(reason)) } catch { /* already aborted */ }
     try { if (conn.form === 'udp') conn.socket?.close(); else conn.socket?.destroy() } catch { /* already closed */ }
     try { conn.upReady?.reject(new Error(reason)) } catch { /* settled */ }
+    if (conn.form === 'wisp') {
+      // The session ends its Wisp streams (each audited on its own); the frames already sent (a last CLOSE) are let through first.
+      try { conn.session?.end(reason) } catch { /* ended */ }
+      if (notify) { try { Promise.resolve(conn.chan.channel.notify(END_METHOD, { cid: conn.cid, reason })).catch(() => {}) } catch { /* channel gone */ } }
+      const finish = () => { try { conn.down?.abort(reason) } catch { /* gone */ } try { conn.up?.cancel(reason).catch(() => {}) } catch { /* gone */ } }
+      if (conn.transport && notify) conn.transport.flush(1000).then(finish, finish); else finish()
+      conn.releases.splice(0).forEach((r) => r())
+      if (conn.opened) {
+        wispCounters.ended[reason] = (wispCounters.ended[reason] ?? 0) + 1
+        audit('egress-wisp-close', { outcome: 'closed', peer: conn.peer, form: 'wisp', version: conn.version, durationMs: Math.max(0, now() - conn.startedAt), reason })
+        try { indicator?.disconnected({ peer: conn.peer, form: 'wisp' }) } catch { /* the embedder's callback */ }
+      }
+      return
+    }
     if (reason !== 'closed') {
       if (notify) { try { Promise.resolve(conn.chan.channel.notify(END_METHOD, { cid: conn.cid, reason })).catch(() => {}) } catch { /* channel gone */ } }
       try { conn.down?.abort(reason) } catch { /* gone */ }
@@ -450,6 +603,8 @@ export function createMeshEgress({
       }
       return null
     }
+    // A Wisp CONNECT to an address is asked the same question, through the guard's grant hook.
+    chan.byAddress = chan.memory ? (host, port) => authoriseByAddress(chan, host, port) : null
     const refuseChannel = () => { open = false; channels.delete(chan); channel.close('not an egress consumer this pod serves') }
     if (open === false) { channel.close('not an egress consumer this pod serves'); return }
     counters.channels += 1
@@ -491,6 +646,7 @@ export function createMeshEgress({
       // A fetch request's body is read by the exchange as it sends; a TCP connection's by the relay to the socket; a UDP flow's as datagram frames.
       if (conn.upReady) conn.upReady.resolve(reader)
       else if (conn.form === 'udp') pumpDatagramsUp(conn)
+      else if (conn.form === 'wisp') startWisp(conn)
       else pumpUp(conn)
     })
 
@@ -864,6 +1020,77 @@ export function createMeshEgress({
       return { ok: true, maxDatagramBytes: limits.maxDatagramBytes }
     })
 
+    // ---- wisp: one Wisp session on a stream pair; each Wisp stream is authorised like a connect, through the guard
+    channel.onRequest(WISP_METHOD, async (params) => {
+      counters.requests += 1
+      const { req, answer: early } = await admit(params, 'wisp', validateWisp)
+      if (early) return refuse(req, 'wisp', early)
+      // The opt-in comes before anything else about Wisp: a peer without it learns nothing more than that it has none.
+      const optIn = authoriseWisp(peer)
+      if (!optIn.ok) return refuse(req, 'wisp', refusalAnswer(optIn.code))
+      if (!wispGuard || wispGuard.killed) return refuse(req, 'wisp', refusalAnswer('not-offered'))
+      if (!(await verified(req, 'wisp', { host: undefined, port: undefined }))) return refuse(req, 'wisp', refusalAnswer('bad-request'), { detail: 'request-unverified' })
+      let rules
+      try {
+        const block = wispRulesFor ? wispRulesFor(peer) : true
+        rules = combineStreamRules(wispCeiling, block === true || block === undefined || block === null ? true : parseStreamRules(block, { where: 'wisp.rulesFor', grant: true }))
+      } catch (e) {
+        log('egress:wisp-rules', { peer, why: e?.message })
+        return refuse(req, 'wisp', refusalAnswer('wisp-not-granted'))
+      }
+      if (chan.conns.has(req.cid)) { badRequest('cid'); return refuse(req, 'wisp', refusalAnswer('bad-request')) }
+      const session = inflight.enter(`w:${peer}`, limits.maxWispSessionsPerConsumer)
+      if (!session) return refuse(req, 'wisp', refusalAnswer('budget-exceeded', { budget: 'wisp-sessions-per-consumer' }))
+      const admitted = wispGuard.admit(peer, { rules })
+      if (!admitted.ok) { session(); return refuse(req, 'wisp', refusalAnswer('not-offered')) }
+      const conn = {
+        cid: req.cid, form: 'wisp', peer, chan, host: undefined, port: undefined, via: optIn.via, still: optIn.still, ac: new AbortController(), releases: [session], state: 'opening',
+        socket: null, up: null, down: null, startedAt: now(), opened: false, ended: false, bytesUp: 0, bytesDown: 0, meteredUp: 0, meteredDown: 0,
+        version: req.version, rules, admitted: admitted.client, session: null, transport: null,
+      }
+      chan.conns.set(conn.cid, conn)
+      conns.add(conn)
+      try {
+        conn.down = await chan.streams.open({ cid: conn.cid, kind: KIND_DOWN }, { signal: conn.ac.signal, timeoutMs: limits.upWaitMs })
+      } catch {
+        const answer = conn.ended ? endedAnswer(conn) : refusalAnswer('connect-failed', { detail: 'failed' })
+        endConnection(conn, 'closed', { notify: false })
+        return refuse(req, 'wisp', answer)
+      }
+      if (conn.ended) return refuse(req, 'wisp', endedAnswer(conn), { detail: conn.endReason })
+      conn.opened = true
+      conn.state = 'awaiting-up'
+      wispCounters.sessions += 1
+      conn.upTimer = unref(setTimeout(() => endConnection(conn, 'up-timeout'), limits.upWaitMs))
+      audit('egress-wisp-open', { outcome: 'opened', peer, form: 'wisp', version: req.version, via: optIn.via, ports: rules.ports.map(([a, b]) => (a === b ? a : `${a}-${b}`)).join(','), udp: rules.udp })
+      try { indicator?.connected({ peer, form: 'wisp' }, { stop: async () => { endConnection(conn, 'shutdown'); return true } }) } catch { /* the embedder's callback */ }
+      return { ok: true, version: req.version, maxFrameBytes: limits.maxWispFrameBytes, bufferFrames: limits.wispBufferFrames }
+    })
+
+    /** The session's `up` stream is here: serve Wisp over the pair, every CONNECT through the guard. */
+    function startWisp(conn) {
+      conn.state = 'open'
+      conn.transport = framedStreamTransport({ down: conn.down, up: conn.up, client: { kind: 'key', podId: peer }, maxMessageBytes: limits.maxWispFrameBytes, highWater: WISP_HIGH_WATER })
+      let connection
+      try {
+        connection = conn.admitted.openConnection({ context: chan, onEnd: (reason) => conn.session?.end(reason) })
+      } catch {
+        endConnection(conn, 'killed')
+        return
+      }
+      conn.session = serveWispSession({
+        transport: conn.transport,
+        connection,
+        version: conn.version,
+        udp: conn.rules.udp && typeof dialUdp === 'function',
+        bufferFrames: limits.wispBufferFrames,
+        maxQueuedBytes: limits.maxWispQueuedBytes,
+        highWater: WISP_HIGH_WATER,
+        // A protocol break by the client is its own reason; the others map onto END_REASONS.
+        onEnd: (reason) => (reason === 'bad-frame' ? endConnection(conn, 'bad-frame') : endConnection(conn, wispEnd(reason))),
+      })
+    }
+
     // ---- resolve
     channel.onRequest(RESOLVE_METHOD, async (params) => {
       counters.requests += 1
@@ -947,6 +1174,8 @@ export function createMeshEgress({
       try { ok = conn.still?.() ?? true } catch { ok = false }
       if (!ok) endConnection(conn, 'revoked')
     }
+    // A Wisp stream whose destination grant went is closed on its own; the session lives while its opt-in does.
+    wispGuard?.endStreams((s) => (peer === undefined || s.conn.client === peer) && s.grant?.still && !s.grant.still(), 'revoked')
   }
 
   return {
@@ -968,17 +1197,37 @@ export function createMeshEgress({
       try { offAccess?.() } catch { /* already off */ }
       clearInterval(interval)
       for (const conn of [...conns]) endConnection(conn, 'shutdown')
+      wispGuard?.kill('shutdown')
       for (const chan of [...channels]) { try { chan.channel.close('stopped') } catch { /* gone */ } }
       channels.clear()
     },
     recheck,
     get started() { return started && !stopped },
     /** The open connections now: who, where, since when, how many bytes. */
-    get connections() { return [...conns].filter((c) => c.opened).map((c) => ({ peer: c.peer, host: c.host, port: c.port, address: c.address, since: c.startedAt, bytesUp: c.bytesUp, bytesDown: c.bytesDown })) },
+    get connections() {
+      return [
+        ...[...conns].filter((c) => c.opened && c.form !== 'wisp').map((c) => ({ peer: c.peer, host: c.host, port: c.port, address: c.address, since: c.startedAt, bytesUp: c.bytesUp, bytesDown: c.bytesDown })),
+        ...(wispGuard?.streams() ?? []).map((s) => ({ peer: s.conn.client, form: 'wisp', type: s.type, host: s.host, port: s.port, address: s.address, since: s.startedAt, bytesUp: s.bytesUp, bytesDown: s.bytesDown })),
+      ]
+    },
+    /**
+     * Wisp's controls, or null when Wisp is off. `kill()` is the kill switch: every Wisp session and stream ends now (`killed`),
+     * and every later `wisp` request is refused `not-offered`; the rest of the provider keeps serving. It cannot be undone.
+     */
+    get wisp() {
+      if (!wispGuard) return null
+      return {
+        kill: () => { wispGuard.kill('killed'); for (const conn of [...conns]) if (conn.form === 'wisp') endConnection(conn, 'killed') },
+        get killed() { return wispGuard.killed },
+        get rules() { return wispCeiling },
+        counters: () => ({ ...wispGuard.counters(), sessions: { open: [...conns].filter((c) => c.form === 'wisp' && c.opened).length, opened: wispCounters.sessions, ended: { ...wispCounters.ended } } }),
+      }
+    },
     stats() {
       return {
         ...counters, reasons: { ...counters.reasons }, ends: { ...counters.ends }, udp: { ...udpCounters, dropped: { ...udpCounters.dropped } },
-        open: [...conns].filter((c) => c.opened).length, channels: channels.size,
+        open: [...conns].filter((c) => c.opened && c.form !== 'wisp').length + (wispGuard?.streams().length ?? 0), channels: channels.size,
+        ...(wispGuard ? { wisp: { ...wispGuard.counters(), sessions: { open: [...conns].filter((c) => c.form === 'wisp' && c.opened).length, opened: wispCounters.sessions, ended: { ...wispCounters.ended } } } } : {}),
         peers: Object.fromEntries([...perPeer].map(([k, v]) => [k, { ...v }])),
       }
     },

@@ -20,9 +20,10 @@ import { END_REASONS, EgressError, errorFromAnswer } from './errors.mjs'
 import { answerPings, resolveKeepAlive, startLiveness } from './liveness.mjs'
 import { NO_BODY_STATUSES, parseTarget } from './http-policy.mjs'
 import {
-  CONNECT_METHOD, EGRESS_CONSUMER, EGRESS_PROTOCOL, EGRESS_VERSIONS, END_METHOD, FETCH_METHOD, KIND_DOWN, KIND_UP, RESOLVE_METHOD, UDP_METHOD, randomHex,
-  createFrameReader, encodeDatagram, signedRequestBytes, validateAddresses, validateFetchAnswer, validateStreamMeta, validateUdpAnswer,
+  CONNECT_METHOD, EGRESS_CONSUMER, EGRESS_PROTOCOL, EGRESS_VERSIONS, END_METHOD, FETCH_METHOD, KIND_DOWN, KIND_UP, RESOLVE_METHOD, UDP_METHOD, WISP_METHOD, randomHex,
+  createFrameReader, encodeDatagram, signedRequestBytes, validateAddresses, validateFetchAnswer, validateStreamMeta, validateUdpAnswer, validateWispAnswer,
 } from './wire.mjs'
+import { createWispSocket } from './wisp-socket.mjs'
 import { EgressBackend } from './backend.mjs'
 
 export const CONSUMER_LIMIT_DEFAULTS = Object.freeze({
@@ -700,6 +701,73 @@ export async function connectEgress(service, provider, { signal, limits: limitOp
     return flow
   }
 
+  /** One Wisp session's stream pair, opened with a `wisp` request (the socket object in `./wisp-socket.mjs` speaks over it). */
+  async function openWisp({ signal: callSignal, version }) {
+    live()
+    if (pending.size + active.size >= limits.maxConnections) throw new EgressError('too-many-connections')
+    if (callSignal?.aborted) throw callSignal.reason ?? new EgressError('aborted')
+    const cid = nextCid++
+    const entry = { cid, reader: null, ready: deferred(), endReason: undefined, fail: null }
+    pending.set(cid, entry)
+    const ac = new AbortController()
+    const onAbort = () => ac.abort(callSignal.reason)
+    callSignal?.addEventListener('abort', onAbort, { once: true })
+    entry.fail = (e) => ac.abort(e)
+    let answer
+    try {
+      answer = await channel.request(WISP_METHOD, { cid, version, hops: 0, ...(await sign('wisp', { cid, host: undefined, port: undefined })) }, { signal: ac.signal, timeoutMs: limits.requestTimeoutMs })
+    } catch (e) {
+      callSignal?.removeEventListener('abort', onAbort)
+      abandon(entry, 'request failed')
+      if (callSignal?.aborted) throw callSignal.reason
+      if (ac.signal.aborted && ac.signal.reason instanceof EgressError) throw ac.signal.reason
+      throw requestFailure(e)
+    }
+    if (!answer || typeof answer !== 'object' || typeof answer.ok !== 'boolean') { callSignal?.removeEventListener('abort', onAbort); abandon(entry, 'unreadable answer'); throw new EgressError('bad-answer') }
+    if (!answer.ok) { callSignal?.removeEventListener('abort', onAbort); abandon(entry, 'refused'); counters.refused += 1; throw errorFromAnswer(answer) }
+    let info
+    let down
+    let up
+    try {
+      info = validateWispAnswer(answer, version)
+      down = await within(entry.ready.promise, limits.requestTimeoutMs, () => new EgressError('provider-timeout', 'The provider announced a Wisp session and did not open its stream.'))
+      up = await streams.open({ cid, kind: KIND_UP }, { signal: ac.signal, timeoutMs: limits.openTimeoutMs })
+    } catch (e) {
+      callSignal?.removeEventListener('abort', onAbort)
+      abandon(entry, 'no stream')
+      throw requestFailure(e)
+    }
+    callSignal?.removeEventListener('abort', onAbort)
+    pending.delete(cid)
+    active.set(cid, entry)
+    counters.connections += 1
+    const failures = []
+    entry.fail = (e) => { active.delete(cid); for (const cb of failures.splice(0)) { try { cb(e) } catch { /* the socket's */ } } }
+    return {
+      down, up, maxFrameBytes: info.maxFrameBytes, bufferFrames: info.bufferFrames, version,
+      endReason: () => entry.endReason,
+      onFail: (cb) => failures.push(cb),
+      done: () => active.delete(cid),
+    }
+  }
+
+  /**
+   * `wisp()`: one Wisp session through this provider, as a WebSocket-shaped object (`send`, `close`, `bufferedAmount`,
+   * `onmessage`, `addEventListener`, `protocol` 'wisp-v2'). Hand it to a Wisp client that takes a socket object, or use
+   * `wispWebSocketClass(link)` for one that only takes a URL. Resolves once the session is open; rejects with the provider's
+   * refusal (`wisp-not-granted`, `not-offered`, `budget-exceeded`, ...). `version: 1` speaks Wisp version 1.
+   *
+   * The provider sees, and could alter, plain traffic: use TLS inside the stream for anything that matters. Even with TLS,
+   * the provider learns every destination you connect to, when, and how much you send. Each stream still needs the provider's
+   * TCP (or UDP) grant for its destination.
+   * @param {{ signal?: AbortSignal, version?: 1|2 }} [options]
+   */
+  function wisp({ signal: callSignal, version = 2, socketOnly = false, url } = {}) {
+    if (version !== 1 && version !== 2) throw new TypeError('wisp: version is 1 or 2')
+    const socket = createWispSocket(() => openWisp({ signal: callSignal, version }), { version, url })
+    return socketOnly ? socket : socket.opened
+  }
+
   connect[EGRESS_CONSUMER] = true
   lookup[EGRESS_CONSUMER] = true
   fetchUrl[EGRESS_CONSUMER] = true
@@ -723,6 +791,7 @@ export async function connectEgress(service, provider, { signal, limits: limitOp
     lookup,
     fetch: fetchUrl,
     udp,
+    wisp,
     /** The names this link's own lookups answered `address` for, newest first (empty without `mapAddresses`). */
     namesFor: (address) => memory?.namesFor(address) ?? [],
     /** A netway `Backend` (connect and resolve) to register on a `VirtualNetwork`: `net.addBackend('tcp', link.asBackend())`. */

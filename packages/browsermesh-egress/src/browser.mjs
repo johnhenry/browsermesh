@@ -28,7 +28,8 @@ export { REFUSAL_CODES, BUDGET_NAMES, END_REASONS, LINK_CODES, CLOSE_REASONS } f
 export { CONSUMER_LIMIT_DEFAULTS } from './consumer.mjs'
 export { createAddressMemory } from './address-memory.mjs'
 export { KEEPALIVE_DEFAULTS } from './liveness.mjs'
-export { EGRESS_PROTOCOL, EGRESS_VERSIONS } from './wire.mjs'
+export { EGRESS_PROTOCOL, EGRESS_VERSIONS, WISP_VERSIONS } from './wire.mjs'
+export { wispWebSocketClass } from './wisp-socket.mjs'
 export { EGRESS_SCOPES } from './destination.mjs'
 
 /** A MeshIdentityManager that hands back the identity made before the node was, once: the node's own `create` returns it instead of making a second. */

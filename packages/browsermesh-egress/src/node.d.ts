@@ -5,6 +5,9 @@ import type { DialRequest, DialedSocket, DialedUdpSocket, ExchangeRequest, Excha
 
 export { createMeshEgress, DEFAULT_BLOCKED_PORTS, DEFAULT_BLOCKED_UDP_PORTS, WIDE_ACKNOWLEDGEMENT } from './index.js'
 
+/** wsh's address classifier (IPv4-mapped, NAT64, 6to4 and Teredo forms judged by the address they carry); pass it as `wisp.classifyAddress`. */
+export function classifyAddress(address: string): string
+
 export interface NodeDialerOptions {
   /** CIDR blocks or addresses of private space a destination the operator granted may resolve to. Nothing else makes private space reachable, and a peer's grant never does. */
   allowPrivate?: string[]
