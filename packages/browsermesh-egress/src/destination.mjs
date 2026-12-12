@@ -75,6 +75,8 @@ export const EGRESS_SCOPES = Object.freeze({
   udpAnyPort: (host) => `egress:udp:${host}:*:send`,
   /** UDP to anything the operator's set of this name lists. */
   setUdp: (name) => `egress:set:${name}:send`,
+  /** Open Wisp sessions (the opt-in). It adds no destination: each Wisp stream still needs the TCP or UDP grant a `connect` or `udp` needs. */
+  wisp: () => 'egress:wisp:open',
 })
 
 const SET_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/

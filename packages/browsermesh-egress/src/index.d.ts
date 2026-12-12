@@ -8,7 +8,7 @@ import type { Backend, StreamSocket } from '@johnhenry/browsermesh-netway'
 export type RefusalCode =
   | 'no-grant' | 'destination-refused' | 'budget-exceeded' | 'wide-not-acknowledged' | 'chaining-refused' | 'shutting-down'
   | 'port-blocked' | 'bad-request' | 'bad-destination' | 'name-not-found' | 'lookup-failed' | 'connect-failed' | 'unknown'
-  | 'bad-url' | 'method-not-allowed' | 'redirect-refused' | 'too-many-redirects' | 'bad-response' | 'not-offered'
+  | 'bad-url' | 'method-not-allowed' | 'redirect-refused' | 'too-many-redirects' | 'bad-response' | 'not-offered' | 'wisp-not-granted'
 
 /** What a consumer reports when the link, not the provider's answer, failed. */
 export type LinkCode =
@@ -17,11 +17,11 @@ export type LinkCode =
   | 'provider-pin-mismatch' | 'provider-closed' | 'provider-no-form' | 'datagram-too-large' | 'bad-answer' | 'connection-ended' | 'link-closed'
   | 'too-many-connections' | 'aborted'
 
-export type BudgetName = 'connections-per-consumer' | 'connections-global' | 'connect-rate' | 'connect-rate-global' | 'dns-rate' | 'bytes-per-consumer' | 'udp-flows-per-consumer'
+export type BudgetName = 'connections-per-consumer' | 'connections-global' | 'connect-rate' | 'connect-rate-global' | 'dns-rate' | 'bytes-per-consumer' | 'udp-flows-per-consumer' | 'fetch-request-bytes' | 'wisp-sessions-per-consumer'
 
 /** Why a connection that was open ended. `closed` is the only clean one. */
 export type EndReason =
-  | 'closed' | 'revoked' | 'shutdown' | 'byte-budget' | 'datagram-budget' | 'consumer-budget' | 'idle' | 'time-budget' | 'stream-abuse' | 'origin-error' | 'consumer-left' | 'up-timeout'
+  | 'closed' | 'revoked' | 'shutdown' | 'byte-budget' | 'datagram-budget' | 'consumer-budget' | 'idle' | 'time-budget' | 'stream-abuse' | 'origin-error' | 'consumer-left' | 'up-timeout' | 'bad-frame' | 'killed'
 
 /** The kind of address a destination resolved to (wsh's address guard names them). */
 export type AddressClass =
@@ -166,15 +166,23 @@ export interface EgressLimits {
   addressMemoryMs: number
   /** `connectByResolvedAddress`: (address, name) pairs remembered per consumer link; the oldest lookup is forgotten first. */
   maxRememberedAddresses: number
+  /** Wisp: open sessions of one consumer. */
+  maxWispSessionsPerConsumer: number
+  /** Wisp: frames a stream may send before a CONTINUE, and the grant each CONTINUE carries. */
+  wispBufferFrames: number
+  /** Wisp: bytes of one frame on the egress stream (1024 to 1 MiB); above it the session ends `bad-frame`. */
+  maxWispFrameBytes: number
+  /** Wisp: bytes one session holds for destinations that are not taking them before it stops reading the consumer. */
+  maxWispQueuedBytes: number
 }
 export const EGRESS_LIMIT_DEFAULTS: Readonly<EgressLimits>
 
 export interface AuditRecord {
-  event: 'egress-open' | 'egress-close' | 'egress-refused' | 'egress-resolve' | 'egress-abuse' | 'egress-hop'
+  event: 'egress-open' | 'egress-close' | 'egress-refused' | 'egress-resolve' | 'egress-abuse' | 'egress-hop' | 'egress-wisp-open' | 'egress-wisp-close'
   at: number
   outcome: 'opened' | 'closed' | 'refused' | 'answered' | 'hop'
   peer: string
-  form?: 'tcp' | 'dns' | 'fetch' | 'udp'
+  form?: 'tcp' | 'dns' | 'fetch' | 'udp' | 'wisp'
   host?: string
   port?: number
   address?: string
@@ -205,11 +213,16 @@ export interface AuditRecord {
   datagramsDown?: number
   droppedUp?: number
   droppedDown?: number
+  /** Wisp: the stream's type (`tcp` or `udp`), the session's version, and on `egress-refused` the guard's own reason and the Wisp close code sent. */
+  type?: 'tcp' | 'udp'
+  version?: 1 | 2
+  wispReason?: string
+  closeCode?: number
 }
 
 export interface MeterRecord {
   peer: string
-  form: 'tcp' | 'dns' | 'fetch' | 'udp'
+  form: 'tcp' | 'dns' | 'fetch' | 'udp' | 'wisp'
   /** 1 on the final record of a connection or a lookup, 0 on the periodic deltas of a long connection. */
   connections: number
   bytesUp: number
@@ -235,6 +248,14 @@ export interface MeshEgressOptions {
   exchange?: (request: ExchangeRequest) => Promise<ExchangeResponse>
   /** The UDP form's socket (`nodeDialer().dialUdp`): resolve once, check, connect a datagram socket to the checked address. Without it UDP is answered `not-offered`. */
   dialUdp?: (request: DialRequest) => Promise<DialedUdpSocket>
+  /**
+   * Wisp over the egress channel (off by default). `true` is the format's default ceiling; `rules` is the provider's ceiling as a
+   * relay-policy `streamRules` block; `rulesFor(podId)` is that peer's block (or `true`), the stricter value of each field winning.
+   * A peer also needs `egress:wisp:open`, and each Wisp stream the TCP (or UDP) grant a `connect` (or `udp`) would need. Public
+   * addresses only, judged on the address dialled. THE PROVIDER SEES, and could alter, what is not encrypted inside a stream, and
+   * learns every destination.
+   */
+  wisp?: boolean | { rules?: StreamRulesBlock; rulesFor?: (podId: string) => true | StreamRulesBlock | undefined; classifyAddress?: (address: string) => string }
   /** Methods the fetch form serves (default `['GET', 'HEAD']`; CONNECT and TRACE are never served). */
   fetchMethods?: Array<'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS'>
   /** Add `x-browsermesh-consumer: <pod id>` to each fetch request (default false: the destination never learns who asked). */
@@ -290,6 +311,8 @@ export interface EgressStats {
   ends: Record<string, number>
   fetches: number
   udp: { flows: number; datagramsUp: number; datagramsDown: number; dropped: { rate: number; credit: number; size: number; outbox: number } }
+  /** Only when Wisp is configured. */
+  wisp?: WispCounters
   peers: Record<string, { connections: number; open: number; bytesUp: number; bytesDown: number; refused: number; lookups: number }>
 }
 
@@ -301,9 +324,55 @@ export interface MeshEgress {
   /** Ask the registry again about every live connection (of `peer`, or all); one whose grant is gone ends `revoked`. */
   recheck(peer?: string): void
   readonly started: boolean
-  readonly connections: Array<{ peer: string; host: string; port: number; address?: string; since: number; bytesUp: number; bytesDown: number }>
+  readonly connections: Array<{ peer: string; host: string; port: number; address?: string; since: number; bytesUp: number; bytesDown: number; form?: string }>
   stats(): EgressStats
+  /** Wisp's controls, or null when Wisp is not configured. `kill()` ends every session (`killed`) and refuses new ones `not-offered`; there is no resume. */
+  readonly wisp: null | { kill(): void; readonly killed: boolean; readonly rules: StreamRules; counters(): WispCounters }
 }
+
+export interface WispCounters {
+  killed: boolean
+  killReason?: string | null
+  clients: number
+  connections: Record<string, number>
+  streams: Record<string, number>
+  bytes: { up: number; down: number }
+  refused: Record<string, number>
+  ended: Record<string, number>
+  perClient: Record<string, { connections: number; streams: number; bytesUp: number; bytesDown: number; refused: number }>
+  sessions: { open: number; opened: number; ended: Record<string, number> }
+}
+
+/** A relay-policy `streamRules` block as written (johnhenry/wsh#364): every field optional. */
+export interface StreamRulesBlock {
+  /** Ports and `"LOW-HIGH"` ranges (LOW below HIGH); default `[80, 443]`. 25, 465 and 587 are never admitted. */
+  ports?: Array<number | string>
+  /** Default false. */
+  udp?: boolean
+  /** `["public"]`, the only value this version takes. */
+  addresses?: ['public']
+  caps?: Partial<WispCaps>
+}
+export interface WispCaps { perClient: number; total: number; streamsPerConnection: number; bytesPerConnection: number; perHost: number; idleTimeout: number }
+/** A block read and checked: ports as merged `[low, high]` ranges with the mail ports cut out. */
+export interface StreamRules { readonly ports: ReadonlyArray<readonly [number, number]>; readonly udp: boolean; readonly addresses: readonly ['public']; readonly caps: Readonly<WispCaps> }
+export class WispPolicyError extends TypeError {
+  readonly name: 'WispPolicyError'
+  /** The field at fault (`ports`, `caps.total`, ...). */
+  readonly field?: string
+  readonly rule?: string
+}
+export const MAIL_PORTS: readonly number[]
+export const WISP_CAP_DEFAULTS: Readonly<WispCaps>
+export const WISP_STREAM_DEFAULTS: Readonly<{ ports: number[]; udp: false; addresses: ['public'] }>
+/** Read a block with the format's rules; `grant: true` for a grant's block (which may not set `caps.total`). Throws `WispPolicyError`. */
+export function parseStreamRules(block: StreamRulesBlock, options?: { where?: string; grant?: boolean }): StreamRules
+/** The ceiling narrowed by a grant's block (or `true`): ports intersect, UDP needs both, each cap the smaller; `total` is the ceiling's. */
+export function combineStreamRules(ceiling: StreamRules, grant: true | StreamRules): StreamRules
+export function portAdmitted(rules: StreamRules, port: number): boolean
+export function describePorts(rules: StreamRules): string
+/** Wisp's close reasons (the protocol's numbers). */
+export const WISP_CLOSE: Readonly<{ Unknown: 0x01; Voluntary: 0x02; NetworkError: 0x03; InvalidInfo: 0x41; Unreachable: 0x42; NoResponse: 0x43; ConnRefused: 0x44; TransferTimeout: 0x47; HostBlocked: 0x48; ConnThrottled: 0x49 }>
 
 export function createMeshEgress(options: MeshEgressOptions): MeshEgress
 export const DEFAULT_BLOCKED_PORTS: readonly number[]
@@ -383,6 +452,12 @@ export interface EgressLink {
   fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>
   /** One UDP flow to one destination. See `EgressUdpFlow`. */
   udp(host: string, port: number, options?: { signal?: AbortSignal }): Promise<EgressUdpFlow>
+  /**
+   * One Wisp session (version 2 by default, or 1): a WebSocket-shaped object that carries Wisp frames, for a Wisp client such as
+   * wisp-js or a libcurl/epoxy transport. Resolves once the provider accepted the session. THE PROVIDER SEES, and could alter,
+   * what is not encrypted inside each stream, and learns every destination; only TLS inside the stream protects it.
+   */
+  wisp(options?: { signal?: AbortSignal; version?: 1 | 2; url?: string }): Promise<WispSocket>
   /** A netway `Backend` for `VirtualNetwork.addBackend('tcp', ...)`. */
   asBackend(): EgressBackend
   stats(): { connections: number; refused: number; lookups: number; bytesUp: number; bytesDown: number; pings: number; pongs: number; open: number }
@@ -403,6 +478,27 @@ export interface EgressUdpFlow extends AsyncIterable<Uint8Array> {
   read(): Promise<Uint8Array | null>
   close(): Promise<void>
 }
+
+/** A WebSocket-shaped Wisp session: `send` takes Wisp frames, `message` events carry them. */
+export interface WispSocket {
+  readonly readyState: 0 | 1 | 2 | 3
+  /** `wisp-v2` for version 2, `''` for version 1. */
+  readonly protocol: string
+  readonly url: string
+  readonly bufferedAmount: number
+  binaryType: 'arraybuffer' | 'blob'
+  onopen: ((event: Event) => void) | null
+  onmessage: ((event: MessageEvent) => void) | null
+  onclose: ((event: CloseEvent) => void) | null
+  onerror: ((event: Event) => void) | null
+  send(frame: Uint8Array | ArrayBuffer | ArrayBufferView): void
+  close(code?: number, reason?: string): void
+  addEventListener(type: string, listener: (event: any) => void): void
+  removeEventListener(type: string, listener: (event: any) => void): void
+}
+/** A `WebSocket` stand-in for a Wisp client that takes a URL: `new (wispWebSocketClass(link))(url, protocols)` opens a session on `link`. */
+export function wispWebSocketClass(link: EgressLink): new (url?: string, protocols?: string | string[]) => WispSocket
+export const WISP_VERSIONS: readonly number[]
 
 export function connectEgress(service: object, provider: string, options?: ConnectEgressOptions): Promise<EgressLink>
 
@@ -427,6 +523,8 @@ export const EGRESS_SCOPES: Readonly<{
   udp(host: string, port: number): string
   udpAnyPort(host: string): string
   setUdp(name: string): string
+  /** May open Wisp sessions; each stream still needs its own TCP or UDP grant. */
+  wisp(): string
 }>
 
 export interface SetEntry { text: string; kind: 'name' | 'suffix' | 'ipv4' | 'cidr'; ports: '*' | number[][] }
@@ -440,4 +538,4 @@ export const EGRESS_PROTOCOL: 'egress'
 export const EGRESS_VERSIONS: readonly number[]
 /** Marks a function or object as an egress consumer; a provider refuses to be built on one. */
 export const EGRESS_CONSUMER: unique symbol
-export function signedRequestBytes(fields: { form: 'connect' | 'resolve' | 'fetch' | 'udp'; cid?: number; nonce: string; host: string; port?: number }): Uint8Array
+export function signedRequestBytes(fields: { form: 'connect' | 'resolve' | 'fetch' | 'udp' | 'wisp'; cid?: number; nonce: string; host: string; port?: number }): Uint8Array

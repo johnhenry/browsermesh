@@ -66,6 +66,12 @@ Read this before you turn it on.
   pass an `exchange` (`nodeDialer().exchange` does).
 - **UDP carries whatever a consumer sends, to the one address it names**, from your address. The provider drops what it
   will not pass on, and bounds the replies a flow may receive by what it sent (below).
+- **With Wisp on for a peer, you carry its raw TCP streams, and you see, and could alter, everything that is not encrypted
+  inside them.** Wisp gives the peer a socket, not privacy from you. For a plain protocol (HTTP on port 80, an unencrypted
+  database or mail protocol) your machine reads, and could change, every byte in both directions. Only TLS, or other
+  encryption the peer runs inside the stream, protects the contents from you. Even then you learn every destination it
+  connects to (name or address, and port), when, and how much it sends. The audit records destinations, never contents.
+  Wisp is off unless you turn it on and a grant opts in ([below](#wisp)).
 - **A granted destination that is itself a proxy, a VPN or a relay passes the consumer on** to whatever it forwards. Do not
   grant one you would not grant the whole network.
 - **Destinations and timing are personal data in many places.** The audit has them; set your own retention.
@@ -215,8 +221,8 @@ keyed by the channel's verified peer and never by a field of a message.
 
 `connectEgress(service, providerPodId, { signal?, limits?, signRequest?, protocol?, keepAlive?, mapAddresses? })` opens
 protocol `egress` to that pod and returns a link: `{ peer, closed, closeReason, whenClosed, onClose(cb), connect(host, port,
-{ signal }), lookup(name, { signal }), fetch(input, init), udp(host, port, { signal }), namesFor(address), asBackend(), stats(),
-close() }`. (A page that does not already have a mesh node uses `createEgressNode` from `./browser`, above.)
+{ signal }), lookup(name, { signal }), fetch(input, init), udp(host, port, { signal }), wisp({ signal, version }), namesFor(address),
+asBackend(), stats(), close() }`. (A page that does not already have a mesh node uses `createEgressNode` from `./browser`, above.)
 
 - The link is **pinned**: a channel bound to any pod other than the one named is closed and refused
   (`provider-pin-mismatch`). **Opening fails with a code that says why** (a page can tell the person what to do): the provider
@@ -320,6 +326,7 @@ one segment and a block or a suffix cannot be written in a grant: those live in 
 | `egress:udp:<host>:<port>:send` | UDP datagrams to exactly that host and port, and what that address answers |
 | `egress:udp:<host>:*:send` | UDP to any port of exactly that host; the blocked UDP ports still apply |
 | `egress:set:<name>:send` | UDP to anything the operator's set lists |
+| `egress:wisp:open` | may open Wisp sessions (off unless the operator also turned Wisp on); each Wisp stream still needs the TCP (or UDP) grant above for its destination |
 <!-- scopes-table:end -->
 
 - **One grant per form and per destination.** A TCP grant is not a fetch grant, a fetch grant is not a UDP grant, and none is a
@@ -547,6 +554,67 @@ TLS itself also checks the certificate itself, which the fetch form cannot offer
   the destination's only if the protocol inside authenticates it (DTLS, QUIC, a signature). A frame longer than the bound the
   provider announced fails the flow `bad-answer`.
 
+## Wisp
+
+[Wisp](https://github.com/MercuryWorkshop/wisp-protocol) multiplexes TCP (and, where allowed, UDP) streams over one
+connection; browser libraries that need raw sockets (libcurl.js, epoxy-tls and the like) speak it. A provider can carry a
+Wisp session over the egress channel, so such a library reaches the network through a peer that granted it. **It is off at
+two levels**: the operator turns it on (`createMeshEgress({ wisp })`, or a `wisp` block in `grants.json`), and each grant
+opts in (`egress:wisp:open`, or `"wisp": true` or a block in the grant). Without both, `link.wisp()` is refused, `not-offered`
+or `wisp-not-granted`.
+
+```js
+const socket = await link.wisp()                  // a WebSocket-shaped object (binaryType, readyState, send, close,
+                                                  // bufferedAmount, onopen/onmessage/onclose/onerror, addEventListener)
+const WispSocket = wispWebSocketClass(link)       // for a Wisp client that only takes a URL: a WebSocket stand-in
+```
+
+> **The provider sees, and could alter, plain traffic.** Use TLS inside the stream for anything that matters. Even with TLS,
+> the provider learns every destination you connect to, when, and how much you send.
+
+- **Every Wisp CONNECT is authorised as a `connect` would be.** The stream needs the same TCP grant (`egress:tcp:<host>:<port>:connect`,
+  a host's any-port grant, or a set's `connect` grant; a wildcard needs wide mode), the operator's `deny` is asked, and egress's
+  budgets count it as a connection (`maxConnectionsPerConsumer`, `maxConnections`, the connect rates, `maxBytesPerConnection`,
+  `maxBytesPerConsumer`, `maxDurationMs`). A refused CONNECT is closed with Wisp's own reason (`0x48` for no grant, a port or an
+  address refused; `0x49` for a cap or a budget; `0x41` for a host that is not a destination) and audited `egress-refused` with
+  the egress code. A UDP stream needs the UDP grant and is only offered when the rules say `udp: true` and the provider has a
+  `dialUdp`; port 53 stays refused.
+- **The rules are the relay policy format's `streamRules`** (`ports`, default 80 and 443, with 25, 465 and 587 never admitted;
+  `udp`, default false; `addresses`, `["public"]` only; and `caps`: `perClient` 32, `total` 128, `streamsPerConnection` 32,
+  `bytesPerConnection` 1 GiB, `perHost` 8, `idleTimeout` 300 seconds). The provider's block is the ceiling; a grant's block can only
+  narrow it, the stricter value of each field winning, and may not set `caps.total`. A block with an unknown field, a who-field
+  (`allowedKeys` and the like), a zero cap or a bad range is refused when the provider is built (the command: exit 2).
+- **Public addresses only, judged on the address dialled**: one lookup per stream, and the address that was checked is the
+  one dialled, so a name that answers differently later does not matter. Private, loopback, link-local, metadata and the
+  other classes are refused, and so are their IPv4-mapped, NAT64 and 6to4 forms and Teredo; `allowPrivate` does not apply to
+  Wisp. An IPv6 literal is not a destination (`0x41`).
+- **Caps, per peer, per provider, per session and per address**, an idle cut (a stream with nothing moving for `idleTimeout` is
+  closed `0x47`, and a session with no stream for as long ends `idle`), and `maxWispSessionsPerConsumer` sessions per consumer.
+- **Backpressure** is Wisp's CONTINUE per stream (a stream may send `wispBufferFrames` frames before the next CONTINUE, and one
+  that holds twice that is closed `0x49`) plus the egress stream's own credit: a page that stops reading pauses the
+  destinations, and a destination that stops reading stops the CONTINUEs.
+- **The kill switch**: `provider.wisp.kill()` ends every session (`killed`) and refuses new ones `not-offered`; the other forms
+  keep serving. `stop()`, a revoked opt-in (`revoked`) and the indicator's stop end sessions too; a revoked TCP grant closes only
+  the streams it admitted. `provider.wisp.counters()` and `stats().wisp` count sessions, streams, bytes, refusals and ends.
+- **Versions 1 and 2.** `link.wisp({ version: 1 })` asks for version 1; version 2 (the default) sends INFO first and offers
+  the UDP extension only when UDP is allowed. The codec is this package's own; it is tested against wisp-js's client and
+  parser in both versions.
+
+In `grants.json`:
+
+```json
+{
+  "wisp": { "ports": [443], "caps": { "total": 64, "perClient": 16 } },
+  "grants": [
+    { "peer": "<pod id>", "scopes": ["egress:tcp:registry.npmjs.org:443:connect"], "wisp": { "caps": { "perClient": 8, "idleTimeout": 120 } } },
+    { "peer": "<another pod id>", "scopes": ["egress:tcp:example.org:443:connect"], "wisp": true }
+  ]
+}
+```
+
+`--dry-run` says what each opted-in peer may do with Wisp, the TCP grants its streams need, and that this machine sees what
+is not encrypted inside them.
+
 ## The command line
 
 `browsermesh-egress` runs a provider on a Node host: it joins a signaling server under a persistent identity, prints its pod
@@ -683,6 +751,10 @@ all has been heard from it, no answer to a ping, no ping of its own and no messa
 | `udpReplyCreditMaxBytes` | 262144 | reply credit held at once | a reply over the credit is dropped |
 | `addressMemoryMs` | 600000 | how long an address this provider's lookup returned is taken for its name (`connectByResolvedAddress`) | the address is `no-grant` again |
 | `maxRememberedAddresses` | 256 | (address, name) pairs remembered per consumer link (`connectByResolvedAddress`) | the oldest lookup is forgotten first |
+| `maxWispSessionsPerConsumer` | 2 | open Wisp sessions of one consumer | `budget-exceeded` (`wisp-sessions-per-consumer`) |
+| `wispBufferFrames` | 32 | frames a Wisp stream may send before a CONTINUE (the grant in each CONTINUE) | a stream holding twice that is closed `0x49` |
+| `maxWispFrameBytes` | 65536 | one Wisp frame on the egress stream | the session ends `bad-frame` |
+| `maxWispQueuedBytes` | 8 MiB | bytes one Wisp session holds for destinations that are not taking them | the session stops reading the consumer until half has gone |
 <!-- defaults-table:end -->
 
 Also `meterIntervalMs` (60000), `maxBadRequests` (8: malformed requests and refused streams of one channel before the
@@ -729,7 +801,8 @@ test pins each table to its export.
 | `redirect-refused` | The destination answered with a redirect this provider will not follow: the target is a destination the consumer holds no grant for, another scheme, a downgrade from https, or needs a request body to be sent again. |
 | `too-many-redirects` | The destination redirected more times than the provider follows (`limits.maxRedirects`). |
 | `bad-response` | The destination's answer is not one the provider will pass on: a malformed or oversized head, or too many headers. |
-| `not-offered` | This provider does not offer this form (it was given no way to make the request). |
+| `not-offered` | This provider does not offer this form (it was given no way to make the request, or, for Wisp, its operator did not turn Wisp on or turned it off). |
+| `wisp-not-granted` | The consumer holds no Wisp opt-in (`egress:wisp:open`, a grant with `wisp` in `grants.json`); Wisp is off for every grant that does not say so. |
 | `unknown` | The provider refused for a reason this version does not name, or answered with something unreadable. |
 <!-- refusals-table:end -->
 
@@ -751,6 +824,7 @@ there: it is denied before any dial, so the provider's own network cannot be pro
 | `bytes-per-consumer` | This consumer has moved `limits.maxBytesPerConsumer` bytes (both directions) in the window. |
 | `fetch-request-bytes` | The request body of a fetch is larger than `limits.maxFetchRequestBytes`. |
 | `udp-flows-per-consumer` | Open UDP flows of this consumer are at `limits.maxUdpFlowsPerConsumer`. |
+| `wisp-sessions-per-consumer` | Open Wisp sessions of this consumer are at `limits.maxWispSessionsPerConsumer`. |
 <!-- budgets-table:end -->
 
 **Why an open connection ended** (the audit's and the meter's `reason`, and `error.reason` on a socket that fails with
@@ -762,15 +836,17 @@ there: it is denied before any dial, so the provider's own network cannot be pro
 | `closed` | Both halves finished, or the origin closed after it had finished sending. |
 | `revoked` | The consumer's grant for this destination was revoked or expired, or its access to the protocol was. |
 | `shutdown` | The provider stopped. |
-| `byte-budget` | The connection moved `limits.maxBytesPerConnection` bytes (both directions together); a UDP flow, `limits.maxUdpBytesPerFlow`; a fetch, `limits.maxFetchRequestBytes` for its request body or `limits.maxFetchResponseBytes` for its response body. |
+| `byte-budget` | The connection moved `limits.maxBytesPerConnection` bytes (both directions together); a UDP flow, `limits.maxUdpBytesPerFlow`; a fetch, `limits.maxFetchRequestBytes` for its request body or `limits.maxFetchResponseBytes` for its response body; a Wisp session, its `caps.bytesPerConnection`. |
 | `datagram-budget` | A UDP flow carried `limits.maxUdpDatagramsPerFlow` datagrams (both directions together). |
 | `consumer-budget` | The consumer reached `limits.maxBytesPerConsumer` for the window while this connection was open. |
-| `idle` | Nothing moved for `limits.idleMs` (a UDP flow: `limits.udpIdleMs`). |
+| `idle` | Nothing moved for `limits.idleMs` (a UDP flow: `limits.udpIdleMs`; a Wisp stream, or a Wisp session with no stream: its `caps.idleTimeout`). |
 | `time-budget` | The connection lived `limits.maxDurationMs` (a fetch: `limits.maxFetchDurationMs`). |
 | `stream-abuse` | The consumer broke more stream rules than the provider allows, and was cut off. |
 | `origin-error` | The destination reset or failed the connection. |
 | `consumer-left` | The consumer closed or cancelled its end, or its channel closed. |
 | `up-timeout` | The consumer did not open its sending stream within `limits.upWaitMs` of the answer. |
+| `bad-frame` | A Wisp session broke the protocol: a frame of length 0 or above `limits.maxWispFrameBytes`, a frame that does not parse, a CONTINUE or a second INFO from the client, or no INFO in time. |
+| `killed` | The operator turned Wisp off (its kill switch); the rest of the provider keeps serving. |
 <!-- ends-table:end -->
 
 **What a consumer reports when the link itself failed:**
@@ -877,7 +953,7 @@ Threat model and what is verified how: [`docs/security.md`](../../docs/security.
 ## Wire
 
 Protocol `egress` v1 on a protocol channel; bodies are protocol streams, there is no framing of its own beyond a UDP flow's
-datagram frames.
+datagram frames and a Wisp session's length-prefixed frames.
 
 ```
 request  connect  { cid, host, port, hops: 0, nonce?, sig? }  -> { ok: true } | { ok: false, code, budget?, addressClass?, detail? }
@@ -894,6 +970,10 @@ request  fetch    { cid, url, method, headers: [[name, value]], body: boolean, r
                   body) right behind the request, not after the answer
 request  udp      { cid, host, port, hops: 0, nonce?, sig? }  -> { ok: true, maxDatagramBytes } | { ok: false, code, ... }
                   `down` opened BEFORE the answer, `up` after it; a datagram is a frame: a 2-byte big-endian length, then the payload
+request  wisp     { cid, version?: 1 | 2, hops: 0, nonce?, sig? }  -> { ok: true, version, maxFrameBytes, bufferFrames } | { ok: false, code, ... }
+                  one session; `down` opened BEFORE the answer, `up` after it; each frame is a 4-byte big-endian length, then one
+                  Wisp frame (`version` defaults to 2; added after 0.3.4; protocol version still 1, and an older provider answers
+                  method-not-found, which is `provider-no-form`)
 ```
 
 The protocol host's own close notification (`mesh.protocol.close`, in the apps package) gained one optional field after 0.2.0: `{ name,

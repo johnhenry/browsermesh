@@ -16,6 +16,9 @@
   its network access to peers under per-destination grants): what exists today, the options, the safety requirements, a
   staged plan. The core (TCP and name lookup) is built as `@johnhenry/browsermesh-egress`; the page says which decisions
   replaced the note.
+- [`design/egress-wisp.md`](design/egress-wisp.md): a design for the Wisp protocol over the egress channel to a granted provider
+  (#487): framing as an egress stream pair, backpressure, the per-grant opt-in, the `grants.json` policy blocks, and what the
+  provider sees. Not built.
 - [`design/link-admission.md`](design/link-admission.md): a restricted state for links whose peer is not yet known (the cap, the
   deadline, one handler, promote or close), over wsh and WebRTC, with the gaps it leaves.
 - [`design/routed-confidentiality.md`](design/routed-confidentiality.md): sealing of messages routed through other peers.

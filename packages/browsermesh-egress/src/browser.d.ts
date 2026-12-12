@@ -7,9 +7,10 @@ import type { ConnectEgressOptions, EgressLink } from './index.js'
 export {
   connectEgress, EgressError, EgressBackend, REFUSAL_CODES, BUDGET_NAMES, END_REASONS, LINK_CODES, CLOSE_REASONS,
   CONSUMER_LIMIT_DEFAULTS, KEEPALIVE_DEFAULTS, createAddressMemory, EGRESS_SCOPES, EGRESS_PROTOCOL, EGRESS_VERSIONS,
+  WISP_VERSIONS, wispWebSocketClass,
 } from './index.js'
 export type {
-  ConnectEgressOptions, EgressLink, EgressUdpFlow, KeepAliveOptions, CloseReason, LinkCode, RefusalCode, EndReason, BudgetName, ConsumerLimits,
+  ConnectEgressOptions, EgressLink, EgressUdpFlow, WispSocket, KeepAliveOptions, CloseReason, LinkCode, RefusalCode, EndReason, BudgetName, ConsumerLimits,
 } from './index.js'
 
 /** A signalling transport: what the node sends WebRTC offers, answers and ICE through. */

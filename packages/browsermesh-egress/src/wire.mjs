@@ -14,6 +14,10 @@
  *   request  udp      { cid, host, port, hops: 0, nonce?, sig? }  -> { ok: true, maxDatagramBytes } | { ok: false, code, ... }
  *                     one flow to one destination; `down` is opened BEFORE the answer, `up` after it; each stream carries
  *                     datagrams as frames: a 2-byte big-endian length, then that many bytes
+ *   request  wisp     { cid, version?: 1|2, hops: 0, nonce?, sig? }  -> { ok: true, version, maxFrameBytes, bufferFrames } | { ok: false, code, ... }
+ *                     one Wisp session (docs/design/egress-wisp.md); `down` is opened BEFORE the answer, `up` after it; each stream
+ *                     carries Wisp frames, each a 4-byte big-endian length (1 to maxFrameBytes) then the frame. The provider speaks
+ *                     first: a version 2 INFO (then CONTINUE once the client's INFO came), or a version 1 CONTINUE
  *   notify   end      { cid, reason }    provider -> consumer, before it aborts the streams of a connection it ended
  */
 import { EgressError } from './errors.mjs'
@@ -26,6 +30,9 @@ export const CONNECT_METHOD = 'connect'
 export const RESOLVE_METHOD = 'resolve'
 export const FETCH_METHOD = 'fetch'
 export const UDP_METHOD = 'udp'
+export const WISP_METHOD = 'wisp'
+/** The Wisp versions a session may speak (`version` in the request; 2 when it is absent). */
+export const WISP_VERSIONS = Object.freeze([1, 2])
 export const END_METHOD = 'end'
 export const KIND_UP = 'up'
 export const KIND_DOWN = 'down'
@@ -54,6 +61,27 @@ export function validateConnect(params) {
   if (hops !== 0) return { cid, hops, host: '', kind: 'name', port: 0 } // the caller refuses it as chaining before looking further
   const { host, kind } = checkHost(params.host)
   return { cid, hops, host, kind, port: checkPort(params.port), nonce: params.nonce, sig: params.sig }
+}
+
+/** @returns {{ cid: number, hops: number, version: 1|2, nonce?: string, sig?: string }} or throws EgressError */
+export function validateWisp(params) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) throw new EgressError('bad-request', 'The request is not an object.')
+  const { cid, hops } = params
+  if (!Number.isSafeInteger(cid) || cid <= 0) throw new EgressError('bad-request', 'The connection id is not a positive integer.')
+  if (!Number.isSafeInteger(hops) || hops < 0) throw new EgressError('bad-request', 'The hop count is not a whole number.')
+  checkSigFields(params)
+  const version = params.version ?? 2
+  if (!WISP_VERSIONS.includes(version)) throw new EgressError('bad-request', 'The Wisp version is 1 or 2.')
+  return { cid, hops, version, nonce: params.nonce, sig: params.sig }
+}
+
+/** A provider's answer to `wisp`, from a pod this side does not control. Throws EgressError('bad-answer'). */
+export function validateWispAnswer(answer, version) {
+  const { maxFrameBytes, bufferFrames } = answer ?? {}
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 64 || maxFrameBytes > 16 * 1024 * 1024) throw new EgressError('bad-answer', 'The provider\'s frame bound is not a number from 64 to 16 MiB.')
+  if (!Number.isSafeInteger(bufferFrames) || bufferFrames < 1 || bufferFrames > 65536) throw new EgressError('bad-answer', 'The provider\'s frame grant is not a number from 1 to 65536.')
+  if (answer.version !== undefined && answer.version !== version) throw new EgressError('bad-answer', 'The provider answered another Wisp version than the one asked for.')
+  return { maxFrameBytes, bufferFrames, version }
 }
 
 /** @returns {{ name: string, type: 'A', hops: number, nonce?: string, sig?: string }} or throws EgressError */

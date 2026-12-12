@@ -28,7 +28,8 @@ export const REFUSAL_CODES = Object.freeze({
   'redirect-refused': 'The destination answered with a redirect this provider will not follow: the target is a destination the consumer holds no grant for, another scheme, a downgrade from https, or needs a request body to be sent again.',
   'too-many-redirects': 'The destination redirected more times than the provider follows (`limits.maxRedirects`).',
   'bad-response': 'The destination\'s answer is not one the provider will pass on: a malformed or oversized head, or too many headers.',
-  'not-offered': 'This provider does not offer this form (it was given no way to make the request).',
+  'not-offered': 'This provider does not offer this form (it was given no way to make the request, or, for Wisp, its operator did not turn Wisp on or turned it off).',
+  'wisp-not-granted': 'The consumer holds no Wisp opt-in (`egress:wisp:open`, a grant with `wisp` in `grants.json`); Wisp is off for every grant that does not say so.',
   unknown: 'The provider refused for a reason this version does not name, or answered with something unreadable.',
 })
 
@@ -42,6 +43,7 @@ export const BUDGET_NAMES = Object.freeze({
   'bytes-per-consumer': 'This consumer has moved `limits.maxBytesPerConsumer` bytes (both directions) in the window.',
   'fetch-request-bytes': 'The request body of a fetch is larger than `limits.maxFetchRequestBytes`.',
   'udp-flows-per-consumer': 'Open UDP flows of this consumer are at `limits.maxUdpFlowsPerConsumer`.',
+  'wisp-sessions-per-consumer': 'Open Wisp sessions of this consumer are at `limits.maxWispSessionsPerConsumer`.',
 })
 
 /** Why a connection that was open ended. `closed` is the only clean one. */
@@ -49,15 +51,17 @@ export const END_REASONS = Object.freeze({
   closed: 'Both halves finished, or the origin closed after it had finished sending.',
   revoked: 'The consumer\'s grant for this destination was revoked or expired, or its access to the protocol was.',
   shutdown: 'The provider stopped.',
-  'byte-budget': 'The connection moved `limits.maxBytesPerConnection` bytes (both directions together); a UDP flow, `limits.maxUdpBytesPerFlow`; a fetch, `limits.maxFetchRequestBytes` for its request body or `limits.maxFetchResponseBytes` for its response body.',
+  'byte-budget': 'The connection moved `limits.maxBytesPerConnection` bytes (both directions together); a UDP flow, `limits.maxUdpBytesPerFlow`; a fetch, `limits.maxFetchRequestBytes` for its request body or `limits.maxFetchResponseBytes` for its response body; a Wisp session, its `caps.bytesPerConnection`.',
   'datagram-budget': 'A UDP flow carried `limits.maxUdpDatagramsPerFlow` datagrams (both directions together).',
   'consumer-budget': 'The consumer reached `limits.maxBytesPerConsumer` for the window while this connection was open.',
-  idle: 'Nothing moved for `limits.idleMs` (a UDP flow: `limits.udpIdleMs`).',
+  idle: 'Nothing moved for `limits.idleMs` (a UDP flow: `limits.udpIdleMs`; a Wisp stream, or a Wisp session with no stream: its `caps.idleTimeout`).',
   'time-budget': 'The connection lived `limits.maxDurationMs` (a fetch: `limits.maxFetchDurationMs`).',
   'stream-abuse': 'The consumer broke more stream rules than the provider allows, and was cut off.',
   'origin-error': 'The destination reset or failed the connection.',
   'consumer-left': 'The consumer closed or cancelled its end, or its channel closed.',
   'up-timeout': 'The consumer did not open its sending stream within `limits.upWaitMs` of the answer.',
+  'bad-frame': 'A Wisp session broke the protocol: a frame of length 0 or above `limits.maxWispFrameBytes`, a frame that does not parse, a CONTINUE or a second INFO from the client, or no INFO in time.',
+  killed: 'The operator turned Wisp off (its kill switch); the rest of the provider keeps serving.',
 })
 
 /** What a consumer reports when the link, not the provider's answer, failed. */

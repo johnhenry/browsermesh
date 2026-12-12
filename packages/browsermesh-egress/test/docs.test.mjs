@@ -51,6 +51,7 @@ describe('the scopes and the defaults', () => {
       EGRESS_SCOPES.tcp('<host>', '<port>'), EGRESS_SCOPES.tcpAnyPort('<host>'), EGRESS_SCOPES.dns('<name>'), EGRESS_SCOPES.set('<name>'),
       EGRESS_SCOPES.http('<host>', '<port>'), EGRESS_SCOPES.httpAnyPort('<host>'), EGRESS_SCOPES.setFetch('<name>'),
       EGRESS_SCOPES.udp('<host>', '<port>'), EGRESS_SCOPES.udpAnyPort('<host>'), EGRESS_SCOPES.setUdp('<name>'),
+      EGRESS_SCOPES.wisp(),
     ]
     assert.deepEqual(named, ['protocol:egress:open', ...built])
   })

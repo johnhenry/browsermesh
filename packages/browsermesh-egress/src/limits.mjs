@@ -75,11 +75,20 @@ export const EGRESS_LIMIT_DEFAULTS = Object.freeze({
   addressMemoryMs: 10 * 60_000,
   /** `connectByResolvedAddress`: (address, name) pairs remembered per consumer link; the oldest lookup is forgotten first. */
   maxRememberedAddresses: 256,
+  /** Wisp: open sessions of one consumer (each is one stream pair carrying many Wisp streams). */
+  maxWispSessionsPerConsumer: 2,
+  /** Wisp: DATA frames granted to each TCP stream before the next CONTINUE (client to destination). */
+  wispBufferFrames: 32,
+  /** Wisp: bytes of one Wisp frame on the session's streams (the 4-byte length prefix not counted). */
+  maxWispFrameBytes: 65536,
+  /** Wisp: bytes queued for destinations, every stream of a session together, before the provider stops reading the session. */
+  maxWispQueuedBytes: 8 * MiB,
 })
 
 const POSITIVE = ['maxConnectionsPerConsumer', 'maxConnections', 'maxBytesPerConnection', 'connectTimeoutMs', 'idleMs', 'maxDurationMs', 'upWaitMs',
   'meterIntervalMs', 'maxBadRequests', 'maxViolations', 'streamWindowBytes', 'maxTracked', 'maxRedirects', 'maxHeaderBytes', 'headersTimeoutMs', 'maxFetchRequestBytes', 'maxFetchResponseBytes', 'maxFetchDurationMs',
-  'maxDatagramBytes', 'maxUdpFlowsPerConsumer', 'udpIdleMs', 'udpOutboxBytes', 'maxUdpDatagramsPerFlow', 'maxUdpBytesPerFlow', 'udpReplyRatio', 'udpReplyFloorBytes', 'udpReplyCreditMaxBytes', 'addressMemoryMs', 'maxRememberedAddresses']
+  'maxDatagramBytes', 'maxUdpFlowsPerConsumer', 'udpIdleMs', 'udpOutboxBytes', 'maxUdpDatagramsPerFlow', 'maxUdpBytesPerFlow', 'udpReplyRatio', 'udpReplyFloorBytes', 'udpReplyCreditMaxBytes', 'addressMemoryMs', 'maxRememberedAddresses',
+  'maxWispSessionsPerConsumer', 'wispBufferFrames', 'maxWispFrameBytes', 'maxWispQueuedBytes']
 const RATES = ['connectRate', 'globalConnectRate', 'dnsRate', 'udpDatagramRate']
 
 /** @returns {typeof EGRESS_LIMIT_DEFAULTS} defaults overlaid with `given`, each value checked */
@@ -101,6 +110,8 @@ export function resolveLimits(given = {}) {
   if (out.udpReplyCreditMaxBytes < out.maxDatagramBytes) throw new TypeError('egress limits: udpReplyCreditMaxBytes must hold at least one datagram (maxDatagramBytes)')
   // A datagram is carried whole in one frame of one stream chunk; the stream window must hold a few.
   if (out.streamWindowBytes < 4 * (out.maxDatagramBytes + 2)) throw new TypeError('egress limits: streamWindowBytes must hold at least four datagrams (maxDatagramBytes + 2 each)')
+  if (out.maxWispFrameBytes < 1024 || out.maxWispFrameBytes > 1 * MiB) throw new TypeError('egress limits: maxWispFrameBytes is 1024 to 1 MiB')
+  if (out.wispBufferFrames > 65536) throw new TypeError('egress limits: wispBufferFrames is at most 65536')
   return out
 }
 
