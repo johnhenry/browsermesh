@@ -376,7 +376,7 @@ const key = (pkgName, specifier) => specifier
 
 function codeSpan(s) {
   if (!s) return ''
-  const t = s.replace(/\|/g, '\\|')
+  const t = s.replace(/[\\|]/g, (ch) => (ch === '|' ? '\\|' : ch)) // only the pipe needs escaping in a table cell; a backslash stays as written
   return t.includes('`') ? '`` ' + t + ' ``' : '`' + t + '`'
 }
 
