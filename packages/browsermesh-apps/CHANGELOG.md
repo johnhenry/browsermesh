@@ -777,14 +777,14 @@
 
 ### Patch Changes
 
-- Port clawser #31's unsigned-payment security fix into `payments.mjs`
+- Port an unsigned-payment security fix into `payments.mjs`
 
-  Found during a 2026-08-30 clawser feature audit: clawser's own local copy
-  of the payment channel logic (`web/clawser-mesh-payments.js`) had a fix
-  for unsigned/forgeable `PaymentUpdate`s and a unilateral `close()`, but
-  that file is dead code -- `clawser-pod.js` constructs `PaymentRouter`
-  from this published package, not the local copy, so the live app was
-  still exposed. Same discovery pattern as `7491e94` (escrow/torrent tool
+  Found during a 2026-08-30 feature audit of the private monorepo this code
+  was extracted from: that monorepo's own local copy of the payment channel
+  logic had a fix for unsigned/forgeable `PaymentUpdate`s and a unilateral
+  `close()`, but it was dead code -- the app constructs `PaymentRouter` from
+  this published package, not the local copy, so the live app was still
+  exposed. Same discovery pattern as `7491e94` (escrow/torrent tool
   bugs): the local "fixed" copy was never actually wired in.
 
   `PaymentChannel` now accepts an injected `signFn`/`verifyFn` pair (same
@@ -815,4 +815,4 @@
 
 ## 0.0.0
 
-Extracted from the private `clawser` monorepo and imported into the `@johnhenry` npm scope as part of the browsermesh monorepo consolidation. Previously published unscoped as `browsermesh-apps@0.1.0` (2026-07-17, manual publish, never CI-automated). Per family convention, the version restarts at 0.0.0 on scope import.
+Extracted from a private monorepo and imported into the `@johnhenry` npm scope as part of the browsermesh monorepo consolidation. Previously published unscoped as `browsermesh-apps@0.1.0` (2026-07-17, manual publish, never CI-automated). Per family convention, the version restarts at 0.0.0 on scope import.

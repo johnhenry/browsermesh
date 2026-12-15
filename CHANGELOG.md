@@ -23,8 +23,7 @@ care about:
 - [`packages/browsermesh-ingress/CHANGELOG.md`](packages/browsermesh-ingress/CHANGELOG.md)
 - [`packages/browsermesh-egress/CHANGELOG.md`](packages/browsermesh-egress/CHANGELOG.md)
 - [`packages/browsermesh-meshctl/CHANGELOG.md`](packages/browsermesh-meshctl/CHANGELOG.md)
-
-`browsermesh-realm` is private and in progress: it is not published and has no changelog yet.
+- [`packages/browsermesh-realm/CHANGELOG.md`](packages/browsermesh-realm/CHANGELOG.md)
 
 ## 0.0.0 -- npm scope migration
 

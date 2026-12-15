@@ -80,7 +80,7 @@
 
 ### Minor Changes
 
-- a4b8e9c: Harden `MeshKeyring` and capability chains for use across peers (johnhenry/p2pws#302). **Breaking** for unsigned chains, v1/v2-signed links and the keyring's serialised shape.
+- a4b8e9c: Harden `MeshKeyring` and capability chains for use across peers. **Breaking** for unsigned chains, v1/v2-signed links and the keyring's serialised shape.
 
   - `verifyCryptoChain()` refuses unsigned `KeyLink`s on the path (`reason: 'unsigned'`). Pass `{ requireSigned: false }` for a purely local graph. Failures now also report `reason` (`no-path`, `expired`, `revoked`, `namespace`, `unsigned`, `bad-signature`).
   - `SignedKeyLink` signs `"browsermesh/keylink/v3\n"` + sorted-key canonical JSON of every field, including a new optional `namespace`. `MeshKeyring` takes a `namespace` option and only accepts links and unlinks for it, so a link cannot be replayed into another keyring. The v1 `a|b|c|d` fallback and `legacySignedPayload` are removed.
@@ -222,7 +222,7 @@
 
 - Fix escrow_create/escrow_release/torrent_seed tools calling the wrong manager API
 
-  Found during a 2026-08-28 clawser feature audit: `escrow_create`/`escrow_release`
+  Found during a 2026-08-28 feature audit of the private monorepo this code was extracted from: `escrow_create`/`escrow_release`
   called `EscrowManager.createEscrow()`/`.releaseEscrow()`, which don't exist —
   the real methods are `.create(opts)`/`.release(contractId)`. `torrent_seed`
   called `TorrentManager.seed(name, data)`, but `seed(data, opts)` takes the
@@ -235,4 +235,4 @@
 
 ## 0.0.0
 
-Extracted from the private `clawser` monorepo and imported into the `@johnhenry` npm scope as part of the browsermesh monorepo consolidation. Previously published unscoped as `browsermesh-core@0.1.0` (2026-07-17, manual publish, never CI-automated). Per family convention, the version restarts at 0.0.0 on scope import.
+Extracted from a private monorepo and imported into the `@johnhenry` npm scope as part of the browsermesh monorepo consolidation. Previously published unscoped as `browsermesh-core@0.1.0` (2026-07-17, manual publish, never CI-automated). Per family convention, the version restarts at 0.0.0 on scope import.

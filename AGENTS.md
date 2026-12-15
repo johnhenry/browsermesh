@@ -30,7 +30,7 @@ Higher-level packages that sit on top of those:
 | [`@johnhenry/browsermesh-kernel`](packages/browsermesh-kernel) | Tenant/capability kernel: resource tables, byte streams, services, clock, tracing |
 | [`@johnhenry/browsermesh-apps`](packages/browsermesh-apps) | App/agent runtime: marketplace, resources, consensus, payments, quotas, GPU, audit |
 | [`@johnhenry/browsermesh-objects`](packages/browsermesh-objects) | wsh's remote-object layer over a protocol channel, authorised per root and per action |
-| [`@johnhenry/browsermesh-meshctl`](packages/browsermesh-meshctl) | External CLI for the hosted-pods control surface (`meshctl`, itself a pod; peer-depends on apps, core, pod, primitives, optionally transport, wsh and realm for its `realm` commands). 0.1.0 is on npm (published 2026-11-25); the sealed relay path (`--wsh-relay`) has been run once against a minimal deployed pod host, `--signaling` (WebRTC) and VMM-backed hosts are still unrun (see its README's Status) |
+| [`@johnhenry/browsermesh-meshctl`](packages/browsermesh-meshctl) | External CLI for the hosted-pods control surface (`meshctl`, itself a pod; peer-depends on apps, core, pod, primitives, optionally transport, wsh and realm for its `realm` commands). Published on npm; the sealed relay path (`--wsh-relay`) has been run once against a minimal deployed pod host, `--signaling` (WebRTC) and VMM-backed hosts are still unrun (see its README's Status) |
 | [`@johnhenry/browsermesh-embed`](packages/browsermesh-embed) | Thin widget for embedding a browsermesh-pod-backed workspace on a page |
 | [`@johnhenry/browsermesh-mcp`](packages/browsermesh-mcp) | A page's WebMCP tools over a protocol channel (peer-depends on wsh and apps) |
 | [`@johnhenry/browsermesh-ingress`](packages/browsermesh-ingress) | Real HTTP in, a mesh pod answers: request forwarder and CLI (peer-depends on apps) |
@@ -80,13 +80,13 @@ There is no `npm run build` — packages ship source directly.
   fail loudly instead of silently skipping the real-peer suite. CI sets it —
   a skipped suite reports success, which hides a broken install.
 - **GPU tests** (`test:real-gpu`, `browsermesh-apps`) drive a real headless
-  Chrome+Xvfb instance sharing the machine's one GPU. Follow the `~/gpu.lock`
-  convention (see the user-level `~/CLAUDE.md`) before running them.
-- **`node-datachannel` version pin**: see `.notes/webrtc-debug-log.md` for
-  the full history of a handshake-flake bug tied to this dependency's
-  pinned `libdatachannel` version. That file is a debugging session log, not
-  conventions — check it before touching the WebRTC transport layer, but
-  don't treat it as a style guide.
+  Chrome+Xvfb instance sharing the machine's one GPU. These tests need
+  exclusive use of a GPU-backed headless Chrome; do not run two at once.
+- **`node-datachannel` version pin**: the real-peer handshake flake was a
+  `libdatachannel` bug, fixed upstream and gone since `node-datachannel`
+  0.33.4. Do not pin it to a source build: the package ships prebuilt
+  per-platform addons, so a git pin installs cleanly and silently loads the
+  old binary. Check what actually loads, not what the install printed.
 
 ## New-package definition of done
 
@@ -121,5 +121,6 @@ Adding a package under `packages/` means all of the following, not just
 
 See `RELEASING.md`. Packages version independently and are released with
 Changesets (`npm run changeset`, `npm run version-packages`,
-`npm run release` / `npm run release:staggered`); releases are tagged
-`v<version>`.
+`npm run release` / `npm run release:staggered`); tags are
+`<package-name>@<version>` (see `RELEASING.md`; `v<version>` tags are
+historical).
