@@ -1,4 +1,7 @@
 node_modules/
+
+# Local scratch notes; never tracked
+.notes/
 .turbo/
 *.tgz
 .DS_Store

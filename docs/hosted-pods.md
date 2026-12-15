@@ -20,8 +20,8 @@ and what to look for at each step; everything short of KVM already runs and is l
 7. Check that the guest registers over signalling and its pod id shows in `peers` (section 7; the test does not assert it).
 8. Report as section 8 lists, with the failing command and its output for anything the first run finds.
 
-Not KVM, also the owner's: the one real `meshctl` run and the first publish of its name, and the Durable Object wake
-measurement (decisions note, sections 1 and 2).
+Not KVM, still open: the Durable Object wake measurement (decisions note, sections 1 and 2). `meshctl` is published and
+has had one real run; see the Status table below.
 
 ## Status
 

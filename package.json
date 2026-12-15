@@ -43,6 +43,12 @@
     "example:20": "node examples/20-escrow-over-the-wire.mjs",
     "example:21": "node examples/21-http-ingress.mjs",
     "example:22": "node examples/22-mesh-egress.mjs",
+    "example:23": "node examples/23-mcp-tools-over-mesh.mjs",
+    "example:24": "node examples/24-wsh-services-and-relaying-pod.mjs",
+    "example:25": "node examples/25-meshctl-through-a-relay.mjs",
+    "example:26": "node examples/26-realm-admission.mjs",
+    "example:27": "node examples/27-dht-and-stealth-records.mjs",
+    "example:28": "node examples/28-tour.mjs",
     "example:egress-local-listener": "node packages/browsermesh-egress/examples/local-listener.mjs"
   },
   "devDependencies": {
