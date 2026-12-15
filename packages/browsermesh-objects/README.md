@@ -4,7 +4,7 @@
 [![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-objects.svg)](LICENSE)
 
 [wsh](https://github.com/johnhenry/wsh)'s remote-object layer (`@johnhenry/wsh/objects`: values, events,
-handles, one-way callbacks) over a BrowserMesh protocol channel. A pod exposes named roots; another pod reaches
+handles, one-way callbacks) over a browsermesh protocol channel. A pod exposes named roots; another pod reaches
 them by path (`await remote.app.counter.value`), under two authorisations: wsh's allow-lists (what the host
 offers, by path) and the host's `PeerRegistry` grants for the channel's verified peer (what this peer may do,
 per root and per action).
@@ -12,6 +12,66 @@ per root and per action).
 Peer dependencies: `@johnhenry/wsh` `>=0.49.0` (tested at 0.49.0 to 0.62.1) and
 `@johnhenry/browsermesh-apps` `>=0.21.0` (the protocol channel and `createRootAuthorizer`).
 Nothing is served unless `exposeObjectsOnMesh` is called, and nothing is allowed without a grant.
+
+## Install
+
+```bash
+npm install @johnhenry/browsermesh-objects @johnhenry/browsermesh-apps @johnhenry/wsh
+```
+
+Needs Node 26 or later. `@johnhenry/wsh` and `@johnhenry/browsermesh-apps` are peer dependencies. The quick start also uses `@johnhenry/browsermesh-primitives` and `@johnhenry/browsermesh-core` (the node and its registry); install them alongside.
+
+## Quick start
+
+Two nodes in one process on a bus that stands in for a real transport (the longer version, with events, revocation and a stranger refused, is [`examples/19-wsh-objects-over-protocol-channel.mjs`](../../examples/19-wsh-objects-over-protocol-channel.mjs)). The host offers one root, and the client reads and calls it only because the host's registry granted it.
+
+```js
+// runnable
+import { PodIdentity } from '@johnhenry/browsermesh-primitives'
+import { MeshPeerManager, TrustGraph, MeshACL } from '@johnhenry/browsermesh-core'
+import { attachService, createMeshProtocolService, PeerRegistry, protocolScope } from '@johnhenry/browsermesh-apps'
+import { exposeObjectsOnMesh, openObjectsOnMesh } from '@johnhenry/browsermesh-objects'
+
+// Two in-process nodes on a bus that carries JSON text, standing in for a real transport.
+const nodes = new Map()
+async function createNode() {
+  const { podId } = await PodIdentity.generate()
+  const listeners = new Set()
+  const node = {
+    podId, listeners,
+    onIncomingData: (cb) => { listeners.add(cb); return () => listeners.delete(cb) },
+    sendTo: async (to, data) => {
+      const text = JSON.stringify(data)
+      queueMicrotask(() => { for (const cb of nodes.get(to).listeners) cb(podId, text) })
+    },
+    registry: new PeerRegistry({ localPodId: podId, peerManager: new MeshPeerManager({}), trustGraph: new TrustGraph(), acl: new MeshACL({ owner: podId }) }),
+  }
+  nodes.set(podId, node)
+  return node
+}
+const [host, client] = [await createNode(), await createNode()]
+const hostService = attachService(host, undefined, createMeshProtocolService())
+const clientService = attachService(client, undefined, createMeshProtocolService())
+
+// The host offers one root, `app`. Two authorisations apply to every operation: this allow-list (what the host
+// offers, by path), then the registry grant of the channel's verified peer.
+const app = { title: 'inbox', counter: { value: 3, inc(n = 1) { app.counter.value += n; return app.counter.value } } }
+const objects = exposeObjectsOnMesh(hostService, {
+  roots: { app },
+  allow: { get: ['app.title', 'app.counter.**'], call: ['app.counter.inc'] },
+})
+host.registry.grantCapabilities(client.podId, [protocolScope('objects'), 'objects:app:get', 'objects:app:call'])
+
+const { roots, close } = await openObjectsOnMesh(clientService, host.podId)
+console.log(await roots.app.title)                  // inbox
+console.log(await roots.app.counter.inc(4))         // 7
+close()
+objects.stop()
+```
+
+## Exposing a real node's objects
+
+The same calls on nodes you already have (`node`, `service`), with an event source and a revocation watcher:
 
 ```js
 import { attachService, createMeshProtocolService, protocolScope } from '@johnhenry/browsermesh-apps'
@@ -33,14 +93,6 @@ await roots.app.title
 await roots.app.counter.inc(1)
 await on(roots.app.bus, 'ready', (data) => {})   // refused: the grant has no objects:app:on
 ```
-
-## Install
-
-```bash
-npm install @johnhenry/browsermesh-objects @johnhenry/browsermesh-apps @johnhenry/wsh
-```
-
-Needs Node 26 or later. `@johnhenry/wsh` and `@johnhenry/browsermesh-apps` are peer dependencies.
 
 ## API
 
@@ -107,6 +159,10 @@ knows what a host supports, as in wsh.
 An allow-list of paths means what it says only because nothing but cloneable values cross. A `call` runs the host
 application's function with the caller's arguments, with the application's authority. List the functions you would
 hand to that peer; see wsh's README ("Threat model of `values` mode").
+
+## TypeScript
+
+This package ships no type declarations. The helpers that work on references (`get`, `set`, `call`, `on`, ...) come from `@johnhenry/wsh/objects`.
 
 ## License
 

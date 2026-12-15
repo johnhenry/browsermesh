@@ -13,6 +13,72 @@ dependency on browsermesh. Design and rules:
 [`docs/design/mcp-over-mesh.md`](../../docs/design/mcp-over-mesh.md); threat
 model: [`docs/security.md`](../../docs/security.md#mcp-across-the-mesh).
 
+## Install
+
+```bash
+npm install @johnhenry/browsermesh-mcp @johnhenry/browsermesh-apps @johnhenry/wsh
+```
+
+Needs Node 26 or later. `@johnhenry/wsh` and `@johnhenry/browsermesh-apps` are peer dependencies (see Compatibility below). The quick start also uses `@johnhenry/browsermesh-primitives` and `@johnhenry/browsermesh-core` (the node and its registry); install them alongside.
+
+## Quick start
+
+Two nodes in one process, joined by a bus that stands in for a real transport (see [`examples/23-mcp-tools-over-mesh.mjs`](../../examples/23-mcp-tools-over-mesh.mjs) for the longer version). The serving side offers one tool; the caller may list and call it only because the serving registry granted it.
+
+```js
+// runnable
+import { PodIdentity } from '@johnhenry/browsermesh-primitives'
+import { MeshPeerManager, TrustGraph, MeshACL } from '@johnhenry/browsermesh-core'
+import { attachService, createMeshProtocolService, PeerRegistry } from '@johnhenry/browsermesh-apps'
+import { serveMcpOnMesh, connectMcpOnMesh, mcpScopes } from '@johnhenry/browsermesh-mcp'
+
+// Two in-process nodes on a bus that carries JSON text, standing in for a real transport.
+const nodes = new Map()
+async function createNode() {
+  const { podId } = await PodIdentity.generate()
+  const listeners = new Set()
+  const node = {
+    podId, listeners,
+    onIncomingData: (cb) => { listeners.add(cb); return () => listeners.delete(cb) },
+    sendTo: async (to, data) => {
+      const text = JSON.stringify(data)
+      queueMicrotask(() => { for (const cb of nodes.get(to).listeners) cb(podId, text) })
+    },
+    registry: new PeerRegistry({ localPodId: podId, peerManager: new MeshPeerManager({}), trustGraph: new TrustGraph(), acl: new MeshACL({ owner: podId }) }),
+  }
+  nodes.set(podId, node)
+  return node
+}
+const [page, caller] = [await createNode(), await createNode()]
+const pageService = attachService(page, undefined, createMeshProtocolService()).api
+const callerService = attachService(caller, undefined, createMeshProtocolService()).api
+
+// The page serves one tool (in a browser, pass `window` instead of `tools`).
+const served = serveMcpOnMesh(pageService, {
+  tools: [{
+    name: 'search',
+    description: 'Search the page',
+    inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+    annotations: { readOnlyHint: true },
+    execute: async ({ q }) => `results for ${q}`,
+  }],
+  allow: ['search'],
+})
+// Default deny: the caller may open the channel, see `search` and call it only because of these grants.
+page.registry.grantCapabilities(caller.podId, [...mcpScopes.open(), ...mcpScopes.tool('search')])
+
+const client = await connectMcpOnMesh(callerService, page.podId)
+await client.initialize()
+console.log((await client.listTools()).map((t) => t.name))     // [ 'search' ]
+const result = await client.callTool('search', { q: 'cats' })
+console.log(result.content[0].text, result.untrusted)          // results for cats true
+await served.close()
+```
+
+## Serving a page's WebMCP tools
+
+In a browser, pass the page's `window` instead of a `tools` list. Call `captureWebMcp` before the application's code runs, so it sees every tool the page registers.
+
 ```js
 import { attachService, createMeshProtocolService } from '@johnhenry/browsermesh-apps'
 import { captureWebMcp } from '@johnhenry/wsh/page'
@@ -35,14 +101,6 @@ const tools = await client.listTools()                       // only what this p
 const result = await client.callTool('search', { q: 'x' }, { signal })   // result.untrusted === true
 // or with an MCP SDK client:  await sdkClient.connect(client.transport)   (see Compatibility for the 2.x options)
 ```
-
-## Install
-
-```bash
-npm install @johnhenry/browsermesh-mcp @johnhenry/browsermesh-apps @johnhenry/wsh
-```
-
-Needs Node 26 or later. `@johnhenry/wsh` and `@johnhenry/browsermesh-apps` are peer dependencies (see Compatibility below).
 
 ## Who may do what
 
@@ -121,6 +179,10 @@ refused request.
 `versionNegotiation.mode` is `'legacy'` (plain `initialize`), which works with every release of this package. For the
 modern era pass `{ versionNegotiation: { mode: 'auto' } }` (probes `server/discover`, falls back to legacy on a legacy-only
 peer) or `{ mode: { pin: '2026-07-28' } }` (modern only; fails on a peer that is not). Tested at 2.4.0 against both.
+
+## TypeScript
+
+The package ships type declarations (`src/index.d.ts`, declared through `types`).
 
 ## License
 

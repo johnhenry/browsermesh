@@ -1,5 +1,6 @@
 # browsermesh-meshctl
 
+[![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-meshctl.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-meshctl)
 [![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-meshctl.svg)](LICENSE)
 
 A command-line client for **hosted pods**: pods that run on a machine someone
@@ -38,20 +39,8 @@ custody and offline signing, and it grants nothing on anyone else's host.
 - [`vm`: a different animal](#vm-a-different-animal)
 - [What is not supported](#what-is-not-supported)
 - [Peer dependencies](#peer-dependencies)
+- [TypeScript](#typescript)
 - [License](#license)
-
-## Why this exists
-
-`packages/browsermesh-pod/src/host-protocol.mjs` defines the eight
-lane-agnostic pod-host verbs (`spawn`, `status`, `send`, `exec`, `snapshot`,
-`restore`, `drain`, `list`) as plain data; `packages/browsermesh-apps/src/
-pod-host-service.mjs` is the gated, audited service that speaks them over a
-mesh. Everything after that -- `mesh://` routes, `meshctl` LLM tools, an
-external CLI, a supervisor -- is a projection of that one service
-(`docs/hosted-pods.md` §8a, "Everything else is a projection"). This
-package is that projection for an operator sitting at a terminal: it never
-re-implements access control, podspec validation, or verb dispatch, it just
-calls `createPodHostClient()`.
 
 ## Install
 
@@ -84,6 +73,9 @@ meshctl hosts --loopback
 meshctl pods spawn auto --lane node --name hello --kind command --ref /bin/echo --loopback
 ```
 
+Each command prints one JSON document, `{ "ok": true, "result": ... }`: the first lists the two demo hosts and the verbs
+each lane supports, the second spawns a pod on the node-lane host (see [the JSON contract](#the-cf-style-json-contract)).
+
 Against a real host you are allowed to use (its operator grants your pod id the
 verbs you need; print yours with `meshctl identity`):
 
@@ -92,6 +84,19 @@ meshctl identity
 meshctl hosts --wsh-relay wss://relay.example.com --host <host-pod-id>
 meshctl pods list <host-pod-id> --wsh-relay wss://relay.example.com
 ```
+
+## Why this exists
+
+`packages/browsermesh-pod/src/host-protocol.mjs` defines the eight
+lane-agnostic pod-host verbs (`spawn`, `status`, `send`, `exec`, `snapshot`,
+`restore`, `drain`, `list`) as plain data; `packages/browsermesh-apps/src/
+pod-host-service.mjs` is the gated, audited service that speaks them over a
+mesh. Everything after that -- `mesh://` routes, `meshctl` LLM tools, an
+external CLI, a supervisor -- is a projection of that one service
+(`docs/hosted-pods.md` §8a, "Everything else is a projection"). This
+package is that projection for an operator sitting at a terminal: it never
+re-implements access control, podspec validation, or verb dispatch, it just
+calls `createPodHostClient()`.
 
 ## The `cf`-style JSON contract
 
@@ -518,10 +523,13 @@ are required; `@johnhenry/browsermesh-transport` (0.11 or later, the release
 with the `/wsh` subpath) and `@johnhenry/wsh` are optional peers, needed only
 for the real-mesh paths (`--wsh-relay`, `--signaling`). Without them, those
 flags say what is missing and the other commands still work. The same goes for
-`@johnhenry/browsermesh-realm`, an optional peer needed only by `meshctl realm ...` (install it
-once it is released). `@johnhenry/keyvault`, which seals realm keys, is an ordinary dependency. The lower bounds
+`@johnhenry/browsermesh-realm`, an optional peer needed only by `meshctl realm ...`. `@johnhenry/keyvault`, which seals realm keys, is an ordinary dependency. The lower bounds
 are the releases that carry what `meshctl` calls; they are not tested against
 older releases.
+
+## TypeScript
+
+This package ships no type declarations. It is a command line; its library entry (`src/index.mjs`) is for tests and embedding.
 
 ## License
 

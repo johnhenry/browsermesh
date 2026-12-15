@@ -10,6 +10,67 @@ Real HTTP in, a mesh pod answers. A request arrives at a listener you run; a map
 It is a library (a web-standard `(Request) => Promise<Response>`, plus a Node listener on its own entry) and a CLI
 (`browsermesh-ingress`).
 
+## Install
+
+```bash
+npm install @johnhenry/browsermesh-ingress @johnhenry/browsermesh-apps
+```
+
+Needs Node 26 or later. `@johnhenry/browsermesh-apps` `>=0.21.0` is a required peer dependency (the protocol channel and its streams). The package also installs a `browsermesh-ingress` command (see [CLI](#cli)). The quick start below also uses `@johnhenry/browsermesh-primitives` and `@johnhenry/browsermesh-core` (the node and its registry), which the install already brings as optional dependencies.
+
+The command line also needs `@johnhenry/browsermesh-pod`, `-transport` and `-discovery` (optional dependencies, installed by default) and `node-datachannel` (an optional dependency) to reach pods over WebRTC from Node.
+
+## Quick start
+
+Two nodes in one process, on a bus that stands in for a real transport. The pod behind the mapping answers a real HTTP request that reaches a listener on loopback; [`examples/21-http-ingress.mjs`](../../examples/21-http-ingress.mjs) is the longer version, with refusals and the audit record.
+
+```js
+// runnable
+import { PodIdentity } from '@johnhenry/browsermesh-primitives'
+import { MeshPeerManager, TrustGraph, MeshACL } from '@johnhenry/browsermesh-core'
+import { attachService, createMeshProtocolService, PeerRegistry, protocolScope } from '@johnhenry/browsermesh-apps'
+import { createMeshIngress, serveHttpOnMesh } from '@johnhenry/browsermesh-ingress'
+import { listenNode } from '@johnhenry/browsermesh-ingress/node'
+
+// Two in-process nodes on a bus that carries JSON text, standing in for a real transport.
+const nodes = new Map()
+async function createNode() {
+  const { podId } = await PodIdentity.generate()
+  const listeners = new Set()
+  const node = {
+    podId, listeners,
+    onIncomingData: (cb) => { listeners.add(cb); return () => listeners.delete(cb) },
+    sendTo: async (to, data) => {
+      const text = JSON.stringify(data)
+      queueMicrotask(() => { for (const cb of nodes.get(to).listeners) cb(podId, text) })
+    },
+    registry: new PeerRegistry({ localPodId: podId, peerManager: new MeshPeerManager({}), trustGraph: new TrustGraph(), acl: new MeshACL({ owner: podId }) }),
+  }
+  nodes.set(podId, node)
+  return node
+}
+const [ingressNode, siteNode] = [await createNode(), await createNode()]
+const ingressService = attachService(ingressNode, undefined, createMeshProtocolService())
+const siteService = attachService(siteNode, undefined, createMeshProtocolService())
+
+// The pod that answers: a (Request) => Response handler, serving only the ingress pod.
+const site = serveHttpOnMesh(siteService, () => new Response('hello from a pod'), { allowFrom: [ingressNode.podId] })
+siteNode.registry.grantCapabilities(ingressNode.podId, [protocolScope('http')])   // the pod grants the ingress, default deny
+
+// The ingress: a mapping names ONE pod, and a Node listener serves it on loopback (put TLS in front of it).
+const ingress = createMeshIngress({
+  service: ingressService,
+  resolve: () => ({ peer: siteNode.podId }),
+})
+const listener = await listenNode(ingress, { port: 0 })
+
+const response = await fetch(`http://127.0.0.1:${listener.port}/`)
+console.log(response.status, await response.text())    // 200 hello from a pod
+await ingress.close()
+await listener.close()
+site.stop()
+```
+
 ## What changes on upgrade (0.8)
 
 **Every method and a full, streamed request body are now on by default.** Before 0.8 a public address carried `GET` and `HEAD`
@@ -35,18 +96,6 @@ createMeshIngress({ service, resolve, methods: ['GET', 'HEAD'] })               
 An older end is never sent what it cannot handle: an ingress in front of a pod that has not upgraded sends it `GET` and `HEAD` only
 (a visitor's `POST` is a 405 with `Allow: GET, HEAD`), and a pod behind an ingress that has not upgraded is spoken to exactly as
 before (see "Wire").
-
-Peer dependency: `@johnhenry/browsermesh-apps` `>=0.21.0` (the protocol channel and its streams). The CLI also needs
-`@johnhenry/browsermesh-core`, `-pod`, `-primitives`, `-transport` and `-discovery` (optional dependencies, installed by
-default) and `node-datachannel` (an optional dependency) to reach pods over WebRTC from Node.
-
-## Install
-
-```bash
-npm install @johnhenry/browsermesh-ingress @johnhenry/browsermesh-apps
-```
-
-Needs Node 26 or later. `@johnhenry/browsermesh-apps` is a peer dependency. The package also installs a `browsermesh-ingress` command (see [CLI](#cli)).
 
 ## What it is, and what it is not
 
@@ -828,6 +877,10 @@ standard methods in an operator's own list, bodies held whole): the ingress neve
 A signed request (`signRequest`) is sent held whole on any version, because the signature covers the body's digest; the pod's
 `verifyRequest` holds it too. Design: [`docs/design/http-ingress.md`](../../docs/design/http-ingress.md);
 threat model: [`docs/security.md`](../../docs/security.md#http-ingress).
+
+## TypeScript
+
+The package ships type declarations for both entry points (`src/index.d.ts` and `src/node.d.ts`).
 
 ## License
 
