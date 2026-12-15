@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-embed",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Embeddable browsermesh-pod-backed agent workspace widget — drop an interactive agent pod into any web app",
   "keywords": [
     "widget",
@@ -37,6 +37,6 @@
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
-    "@johnhenry/browsermesh-pod": "^0.6.0"
+    "@johnhenry/browsermesh-pod": "^0.6.1"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-priority-mux",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Application-level priority scheduler that chunks and interleaves messages to prevent head-of-line blocking on single-stream transports (WebSocket) for BrowserMesh",
   "type": "module",
   "main": "./src/index.mjs",
