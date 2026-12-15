@@ -1,7 +1,7 @@
 # browsermesh-discovery
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-discovery.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-discovery)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-discovery.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-discovery.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-discovery/LICENSE)
 
 DHT, peer discovery, naming, swarm coordination, and stealth networking for browsermesh.
 

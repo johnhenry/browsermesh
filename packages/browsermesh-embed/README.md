@@ -1,7 +1,7 @@
 # browsermesh-embed
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-embed.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-embed)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-embed.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-embed.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-embed/LICENSE)
 
 Embeddable agent-backed workspace pod — drop an interactive agent into any
 web app.

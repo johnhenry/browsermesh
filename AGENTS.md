@@ -58,8 +58,10 @@ section for the full accounting. This is why both packages'
 ```bash
 npm install
 npm test               # turbo run test --concurrency=4, all workspaces, then the docs checks
-                       # (scripts/*.test.mjs: docs/security.md's generated facts;
-                       #  refresh with `node scripts/status-facts.mjs --write`)
+                       # (scripts/*.test.mjs: see "Documentation guardrails" below;
+                       #  refresh docs/security.md's facts with `node scripts/status-facts.mjs --write`
+                       #  and the API index with `npm run docs:api`)
+npm run test:docs      # only the docs checks, a few seconds: iterate with this
 npm run test:real-peer  # real WebRTC peers — serialised, see below
 npm run test:real-gpu   # real headless-Chrome GPU tests, browsermesh-apps only
 npm run examples        # run the runnable examples/ (see examples/README.md)
@@ -67,6 +69,24 @@ npm run test:browser    # real Chromium, real WebRTC/WebSocket, strict CSP (test
 ```
 
 There is no `npm run build` — packages ship source directly.
+
+## Documentation guardrails
+
+`npm run test:docs` runs every `scripts/*.test.mjs`, and CI runs it through `npm test`.
+A docs change is done when it passes. What each one enforces:
+
+| Check | Fails when |
+| --- | --- |
+| `docs-links.test.mjs` | A relative link or `#anchor` in any tracked `*.md` does not resolve. A package README (rendered on npm, away from the repository) has any repo-relative link: write `https://github.com/johnhenry/browsermesh/blob/main/...` (`tree` for a directory). |
+| `docs-runnable.test.mjs` | A JS block whose first line is `// runnable` (root README, `docs/getting-started.md`, `docs/guide/*`, package READMEs) does not run as written or exit 0 within 30 s. A block that needs a network or a relay starts with `// runnable-exempt: <reason>` instead; the reason is required. Every package README except meshctl's (shell commands) must have a runnable Quick start. |
+| `docs-facts.test.mjs` | A package or example count in prose is wrong; an example lacks its `example:NN` script or README row; the root changelog misses a package; a package README quotes a peer floor below `peerDependencies`; a documented `import { x } from '@johnhenry/browsermesh-...'` names something the entry point does not export; a flag in `--help` of `browsermesh-ingress`, `browsermesh-egress` or `meshctl` is missing from its README. |
+| `readme-conventions.test.mjs` | A package README lacks the `# browsermesh-<name>` title, the npm and license badges, or one `## Install`, `## Quick start` and a last `## License` in that order; `package.json` lacks a description, keywords, homepage, repository directory, license, engines or `files`; a package with `src/index.d.ts` does not declare `types`. |
+| `api-index.mjs --check` (in `api-index.test.mjs`) | `docs/api/` is stale, or the count of undocumented exports grows. |
+| `design-status.test.mjs`, `wsh-boundary.test.mjs`, `status-facts.test.mjs` | A design page has no status line; the wsh peer table is wrong; `docs/security.md`'s generated facts are stale. |
+| `changeset-check.test.mjs` | Its logic is wrong. In CI, on a pull request, `scripts/changeset-check.mjs` fails when a package's `README.md` or a published `package.json` field changed and no changeset names the package. |
+
+A README or published-metadata change reaches npm only with a changeset, so add a
+patch changeset (`npm run changeset`) for each package whose README or metadata you touch.
 
 ## Repo-specific gotchas
 

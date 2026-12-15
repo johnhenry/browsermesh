@@ -1,7 +1,7 @@
 # browsermesh-netway
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-netway.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-netway)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-netway.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-netway.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-netway/LICENSE)
 
 Virtual networking layer with BSD-socket-like abstractions for browser environments. Provides TCP-like streams, UDP-like datagrams, DNS resolution, and capability-based policy enforcement -- all running in-memory or proxied through a remote gateway server.
 

@@ -1,7 +1,7 @@
 # browsermesh-ingress
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-ingress.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-ingress)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-ingress.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-ingress.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-ingress/LICENSE)
 
 Real HTTP in, a mesh pod answers. A request arrives at a listener you run; a mapping you wrote names ONE pod; that pod
 (a browser tab, or a pod in Node or anywhere else that runs `serveHttpOnMesh`) answers it with a
@@ -22,7 +22,7 @@ The command line also needs `@johnhenry/browsermesh-pod`, `-transport` and `-dis
 
 ## Quick start
 
-Two nodes in one process, on a bus that stands in for a real transport. The pod behind the mapping answers a real HTTP request that reaches a listener on loopback; [`examples/21-http-ingress.mjs`](../../examples/21-http-ingress.mjs) is the longer version, with refusals and the audit record.
+Two nodes in one process, on a bus that stands in for a real transport. The pod behind the mapping answers a real HTTP request that reaches a listener on loopback; [`examples/21-http-ingress.mjs`](https://github.com/johnhenry/browsermesh/blob/main/examples/21-http-ingress.mjs) is the longer version, with refusals and the audit record.
 
 ```js
 // runnable
@@ -877,8 +877,8 @@ A pod that negotiated version 2 but does not answer `capabilities` is treated ex
 standard methods in an operator's own list, bodies held whole): the ingress never sends a method or a body stream it was not told is taken.
 
 A signed request (`signRequest`) is sent held whole on any version, because the signature covers the body's digest; the pod's
-`verifyRequest` holds it too. Design: [`docs/design/http-ingress.md`](../../docs/design/http-ingress.md);
-threat model: [`docs/security.md`](../../docs/security.md#http-ingress).
+`verifyRequest` holds it too. Design: [`docs/design/http-ingress.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/design/http-ingress.md);
+threat model: [`docs/security.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md#http-ingress).
 
 ## TypeScript
 

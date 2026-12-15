@@ -1,12 +1,12 @@
 # browsermesh-egress
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-egress.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-egress)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-egress.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-egress.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-egress/LICENSE)
 
 A pod lends its network access to peers that hold a grant. A peer that cannot reach the open network (a browser tab: no
 raw sockets, bound by CORS) asks a pod that can (Node, or anywhere with sockets) to open a TCP connection to `host:port`,
 to send UDP datagrams to one, to look a name up, or to fetch an `http(s)` URL, and gets the answer back. The mirror of
-[`browsermesh-ingress`](../browsermesh-ingress): ingress brings HTTP in to a pod, egress takes the network out from one.
+[`browsermesh-ingress`](https://github.com/johnhenry/browsermesh/tree/main/packages/browsermesh-ingress): ingress brings HTTP in to a pod, egress takes the network out from one.
 
 It is a library: `createMeshEgress` (the provider), `connectEgress` (the consumer, browser-safe, with a netway backend),
 on its own Node entry `nodeDialer` (the provider's network, on wsh's address guard), a small browser entry
@@ -33,7 +33,7 @@ The install line includes `@johnhenry/wsh` because a provider needs it for the N
 
 ## Quick start
 
-Two nodes in one process, on a bus that stands in for a real transport, and a local echo server as the network, so nothing leaves the machine. The provider is off until `start()`, and the consumer reaches one host and port only because the provider's registry granted it. [`examples/22-mesh-egress.mjs`](../../examples/22-mesh-egress.mjs) is the longer version, with refusals, the audit line and revocation.
+Two nodes in one process, on a bus that stands in for a real transport, and a local echo server as the network, so nothing leaves the machine. The provider is off until `start()`, and the consumer reaches one host and port only because the provider's registry granted it. [`examples/22-mesh-egress.mjs`](https://github.com/johnhenry/browsermesh/blob/main/examples/22-mesh-egress.mjs) is the longer version, with refusals, the audit line and revocation.
 
 ```js
 // runnable
@@ -704,7 +704,9 @@ npx browsermesh-egress --config grants.json --dry-run        # print what would 
 
 - `--allow PODID=SCOPE[,SCOPE]` and `--set NAME=ENTRY[,ENTRY]` are the same as the file's `grants` and `sets`; `--allow-private`
   and `--deny` take CIDR blocks; `--fetch-methods`, `--audit-urls` and `--identify-consumers` are the library's options;
-  `--json` prints each audit record as one JSON line. Run `--help` for all of them.
+  `--connect-by-resolved-address` is the provider option of the same name ([Names and addresses](#names-and-addresses)) and
+  `--keep-alive-ms N|off` sets the ping interval ([Liveness](#liveness)); `--json` prints each audit record as one JSON line.
+  Run `--help` for all of them.
 - **Only the exact scopes of this package are accepted** (a broad `egress:*` or `*` is not written in a CLI grant, and a typo is
   refused, not ignored), a pod id must be a pod id, an `expiresAt` must be in the future, and a set a grant names must exist.
 - **`--dry-run` says in sentences what each peer could do**, including that a fetch grant lets this machine read the request,
@@ -717,7 +719,7 @@ npx browsermesh-egress --config grants.json --dry-run        # print what would 
 
 ## Example: a local port that goes through a peer
 
-[`examples/local-listener.mjs`](examples/local-listener.mjs) is a small, self-contained Node consumer: it listens on a loopback port
+[`examples/local-listener.mjs`](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-egress/examples/local-listener.mjs) is a small, self-contained Node consumer: it listens on a loopback port
 and carries each connection through `connectEgress` to one destination the provider's operator has granted, for any program that
 only knows how to open a local socket (a database client, a container engine's published port). `listenThroughEgress(link, { target })`
 is the part to copy: half-close both ways, a paused local socket pauses the destination, a destination without a grant closes the
@@ -732,7 +734,7 @@ node examples/local-listener.mjs --provider <the provider's pod id> --signaling 
   --target db.internal.example:5432 --listen 127.0.0.1:5432
 ```
 
-[`examples/local-listener.grants.json`](examples/local-listener.grants.json) is the grants file the provider command reads (put the
+[`examples/local-listener.grants.json`](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-egress/examples/local-listener.grants.json) is the grants file the provider command reads (put the
 consumer's pod id in it; `--dry-run` says what it allows in sentences). The repository's `npm run examples` runs the self-contained
 form, and a real-peer test runs both ends as child processes over real WebRTC.
 
@@ -1013,9 +1015,9 @@ leaking the audit. A deployment wires it to the pieces it has, for example
 - **Bytes per second.** There is a byte budget per connection and per consumer per day, not a rate.
 - **The legal and operational exposure of an operator** beyond what is listed above.
 
-Threat model and what is verified how: [`docs/security.md`](../../docs/security.md#egress). Design:
-[`docs/design/egress.md`](../../docs/design/egress.md). The scopes next to wsh's capabilities:
-[`docs/capability-notation.md`](../../docs/capability-notation.md#egress-scopes).
+Threat model and what is verified how: [`docs/security.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md#egress). Design:
+[`docs/design/egress.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/design/egress.md). The scopes next to wsh's capabilities:
+[`docs/capability-notation.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/capability-notation.md#egress-scopes).
 
 ## Wire
 

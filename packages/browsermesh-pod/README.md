@@ -1,7 +1,7 @@
 # browsermesh-pod
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-pod.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-pod)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-pod.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-pod.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-pod/LICENSE)
 
 Pod base class for browser execution contexts with Ed25519 identity, BroadcastChannel discovery, and peer messaging.
 
@@ -406,7 +406,7 @@ browser-specific lives in the pluggable `transport`/`discovery` adapters and
 in feature-detected capability flags, not in the core class. This section
 spells out exactly what a non-browser host needs to provide, verified
 against this package's source (see
-[`docs/hosted-pods.md`](../../docs/hosted-pods.md) at the monorepo root for
+[`docs/hosted-pods.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/hosted-pods.md) at the monorepo root for
 the full design and how this fits into hosted-pod lanes).
 
 ### Exact runtime requirements
@@ -452,7 +452,7 @@ It also calls the pod's message handler as `handler(msg, { peerId })` with that
 key, which a pod treats as a link-authenticated sender (see "Who sent this
 message?"): a message over a wsh link is accepted without a per-message
 signature as that peer, and pods that sign by default interoperate with it too.
-See [`docs/security.md`](../../docs/security.md).
+See [`docs/security.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md).
 
 ### The `TransportAdapter` and `DiscoveryAdapter` contracts
 
@@ -721,7 +721,7 @@ reports `state: 'cold'`, `sleeping: true`; a `send`, `exec` or `deliver()` boots
 sharing one boot between concurrent callers, within `wakeTimeoutMs`. `status`, `list` and `drain` never wake it, and a
 sleep sends no `exit` event. Memory does not survive (use `snapshot`/`restore` where the lane has them). Nothing is on
 by default: you construct the wrapper and call `sweep()` (or `start()` with `sweepIntervalMs`). Time is injectable.
-See [hosted pods, 4.4](../../docs/hosted-pods.md#44-hibernation-cold-boot-as-sleep) for the full behaviour and bounds.
+See [hosted pods, 4.4](https://github.com/johnhenry/browsermesh/blob/main/docs/hosted-pods.md#44-hibernation-cold-boot-as-sleep) for the full behaviour and bounds.
 
 ### Browser lane drivers
 

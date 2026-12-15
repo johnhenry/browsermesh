@@ -179,6 +179,28 @@ jobs:
           REQUIRE_REAL_LINUX_NET: '1'
         run: sudo env "PATH=$PATH" REQUIRE_REAL_LINUX_NET="$REQUIRE_REAL_LINUX_NET" npm run test:real-linux-network
 
+  # A README or published package.json field that changes reaches npm only with a
+  # release, and a release needs a changeset (RELEASING.md). Fails a pull request
+  # that changes one without a changeset naming the package. The release pull
+  # request itself ("chore: version packages") is exempt.
+  changeset-check:
+    name: Changeset for README and metadata changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      - name: Check
+        run: node scripts/changeset-check.mjs "origin/${{ github.base_ref }}"
+
   workflow-lint:
     name: Workflow Lint
     uses: johnhenry/workflows/.github/workflows/workflow-lint.yml@v1
