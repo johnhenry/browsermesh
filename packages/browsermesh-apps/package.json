@@ -1,7 +1,7 @@
 {
   "name": "@johnhenry/browsermesh-apps",
   "version": "0.30.3",
-  "description": "Application layer: marketplace, chat, payments, compute, orchestration, and agent tools for BrowserMesh",
+  "description": "The application layer of browsermesh: createMeshNode(), the protocol channel and access registry that the service packages build on, and the marketplace, chat, payments, compute, orchestration, storage and agent-tool modules",
   "type": "module",
   "main": "./src/index.mjs",
   "exports": {
@@ -25,6 +25,15 @@
     "src",
     "LICENSE",
     "README.md"
+  ],
+  "keywords": [
+    "browsermesh",
+    "mesh",
+    "p2p",
+    "webrtc",
+    "agents",
+    "marketplace",
+    "payments"
   ],
   "license": "MIT",
   "repository": {

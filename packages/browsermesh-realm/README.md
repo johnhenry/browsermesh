@@ -6,14 +6,61 @@
 The pure-logic core of **realms** (design: [docs/design/realms.md](../../docs/design/realms.md)): signed realm descriptors,
 root rotation, roles, issuer-signed credentials, and the issuer ledger.
 
-**Status: a preview, published to npm as 0.1.x.** The API may still change before 1.0; tickets, admitters, federation and live peer listing are not built (see "Not here"). The pure logic has no I/O, no network and no clock
-of its own: every function takes plain objects and an injectable `now`. The realm exchange (below) talks to a duck-typed
-channel and a duck-typed registry, so it needs no transport either. `createMeshNode({ realm })` in `browsermesh-apps` now wires
-it in (the admission seam, the dialler, and renewal over the `realm` protocol of the protocol seam; see that README's "Realms"
-section); `meshctl realm` (in `browsermesh-meshctl`) drives it from the command line. It depends on `@johnhenry/browsermesh-primitives` only (peer dependency, `>=0.8.0`,
-the first release that exports `canonicalJson`), never on
-`browsermesh-apps` or `browsermesh-core`; the integration tests that use the real `PeerRegistry`, the real admission seam
-and a real wsh link live in `browsermesh-apps` (`test/realm-exchange-wsh.test.mjs`), which has this package as a devDependency.
+**Status: a preview, published to npm as 0.1.x.** The API may still change before 1.0. Tickets, admitters, federation and live peer listing are not built (see "Not here" below).
+
+The pure logic has no I/O, no network and no clock of its own: every function takes plain objects and an injectable `now`. `createMeshNode({ realm })` in `browsermesh-apps` wires it into a node, and `meshctl realm` (in `browsermesh-meshctl`) drives it from the command line.
+
+## Install
+
+```bash
+npm install @johnhenry/browsermesh-realm @johnhenry/browsermesh-primitives
+```
+
+`@johnhenry/browsermesh-primitives` (`>=0.8.0 <1.0.0`) is a peer dependency. Node 26 or later, or a current browser.
+
+## Quick start
+
+A realm with one issuer and one role, a signed descriptor that a verifier pins by id, and a credential for a member. This runs as written; times are whole seconds.
+
+```js
+// runnable
+import { PodIdentity } from '@johnhenry/browsermesh-primitives'
+import {
+  publicKeyOf, createDescriptor, signDescriptor, verifyDescriptor,
+  issueCredential, verifyCredential, checkSubject,
+} from '@johnhenry/browsermesh-realm'
+
+const root = await PodIdentity.generate()
+const issuer = await PodIdentity.generate()
+const member = await PodIdentity.generate()
+const now = Math.floor(Date.now() / 1000)          // times are whole seconds
+
+// A realm: a root key, one issuer, and the roles a credential may carry.
+const descriptor = await createDescriptor({
+  name: 'my realm',
+  root: { key: await publicKeyOf(root) },
+  issuers: [{ key: await publicKeyOf(issuer), notAfter: now + 86400 }],
+  roles: { member: ['mesh:link:connect', 'protocol:mcp:open', 'mcp:search:list', 'mcp:search:call'] },
+})
+const { text } = await signDescriptor(descriptor, root)               // canonical text, signature inside
+const realm = await verifyDescriptor(text, { pinnedId: descriptor.id, now })
+console.log(realm.ok, realm.descriptor.name)                           // true my realm
+
+// The issuer signs a credential for a member; the subject is the pod id a link proves.
+const { text: credentialText } = await issueCredential({
+  realm: descriptor.id, subject: member.podId, role: 'member',
+  serial: 1, notBefore: now, notAfter: now + 3600, epoch: descriptor.epoch,
+}, issuer)
+const credential = await verifyCredential(credentialText, realm.descriptor, { now })
+console.log(credential.ok)                                            // true
+console.log(checkSubject(credential, member.podId).ok)    // true: the pod id the link proved
+```
+
+The realm id (`descriptor.id`) is what a verifier pins; the descriptor and credentials are plain text that can travel by any route.
+
+## Objects, signing and dependencies
+
+The realm exchange (below) talks to a duck-typed channel and a duck-typed registry, so it needs no transport either. The package depends on `@johnhenry/browsermesh-primitives` only (a peer dependency, `>=0.8.0`, the first release that exports `canonicalJson`), never on `browsermesh-apps` or `browsermesh-core`. The integration tests that use the real `PeerRegistry`, the real admission seam and a real wsh link live in `browsermesh-apps` (see its README's "Realms" section; the tests are in `test/realm-exchange-wsh.test.mjs`), which has this package as a devDependency.
 
 Everything is signed with Ed25519 over strict canonical JSON (`canonicalJson` / `parseCanonical` /
 `domainSigningBytes` from primitives). One domain per object type:
@@ -31,31 +78,6 @@ Keys and signatures are base64url strings (raw 32-byte key, 64-byte signature, s
 are **whole seconds** (the registry takes milliseconds; the caller multiplies). `now` is seconds, or a function returning
 them. Verifiers never throw on hostile input: they return `{ ok: false, reason, detail }`. Builders throw a typed
 `RealmError` with a stable `code`.
-
-## Install
-
-```bash
-npm install @johnhenry/browsermesh-realm @johnhenry/browsermesh-primitives
-```
-
-`@johnhenry/browsermesh-primitives` (`>=0.8.0 <1.0.0`) is a peer dependency. Node >= 26 or a current browser.
-
-## Usage
-
-```js
-import { createDescriptor, signDescriptor, verifyDescriptor, adoptDescriptor,
-         issueCredential, verifyCredential, checkSubject, createCredentialTracker } from "@johnhenry/browsermesh-realm";
-
-const d = await createDescriptor({ name: "my realm", root: { key: rootKey }, issuers: [{ key: issuerKey, notAfter }],
-                                   roles: { guest: ["protocol:mcp:open"], member: ["mcp:search:call"] } });
-const { text } = await signDescriptor(d, rootIdentity);            // canonical text, sig inside
-const v = await verifyDescriptor(text, { pinnedId: d.id, now });    // { ok, descriptor, chainLength } | { ok: false, reason }
-
-const { text: cred } = await issueCredential({ realm: d.id, subject: memberKey, role: "member", serial: 1,
-                                               notBefore, notAfter, epoch: 0 }, issuerIdentity);
-const c = await verifyCredential(cred, v.descriptor, { now, tracker });  // clamps lifetime, checks epoch/revoked/issuer
-checkSubject(c, keyTheLinkProved);                                       // for the exchange layer
-```
 
 ## What is checked, in order
 
@@ -190,6 +212,10 @@ keys, the canonical unsigned text, the signature, the exact signed bytes, and ac
 wrong domain, tampered field, expired, clock-skew edge, revoked serial, removed issuer, older epoch, stale serial,
 forked chain, ...). `npm run vectors` regenerates them from `test/make-vectors.mjs` (every verdict there is written by
 hand); `vectors.test.mjs` fails if the committed files drift from what the generator produces.
+
+## TypeScript
+
+The package ships type declarations (`src/index.d.ts`, declared through `types`).
 
 ## License
 

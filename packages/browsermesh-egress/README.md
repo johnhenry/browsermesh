@@ -13,6 +13,14 @@ on its own Node entry `nodeDialer` (the provider's network, on wsh's address gua
 (`./browser`, `createEgressNode`: everything a page needs to reach a provider, about 270 kB minified instead of about
 1.4 MB), and a command line, `browsermesh-egress`, that runs a provider from a grants file.
 
+## Install
+
+```bash
+npm install @johnhenry/browsermesh-egress @johnhenry/browsermesh-apps @johnhenry/browsermesh-netway @johnhenry/wsh
+```
+
+Needs Node 26 or later. `@johnhenry/browsermesh-apps` and `@johnhenry/browsermesh-netway` are peer dependencies; `@johnhenry/wsh` is an optional one (the Node dialer's address guard). The package also installs a `browsermesh-egress` command (see [The command line](#the-command-line)); a page that only consumes should read [Installing for a page that only consumes](#installing-for-a-page-that-only-consumes).
+
 Peer dependencies: `@johnhenry/browsermesh-apps` `>=0.21.0` (the protocol channel and its streams; the `./browser` entry
 needs `>=0.25.0`, which has `@johnhenry/browsermesh-apps/lean-node`) and
 `@johnhenry/browsermesh-netway` `>=0.3.0` (the socket a consumer gets, and the backend). The provider's Node entry
@@ -21,13 +29,70 @@ needs `>=0.25.0`, which has `@johnhenry/browsermesh-apps/lean-node`) and
 `node-datachannel` (an optional dependency). [Installing for a page](#installing-for-a-page-that-only-consumes) says what
 a consumer-only install brings, and how to leave the provider's parts out.
 
-## Install
+The install line includes `@johnhenry/wsh` because a provider needs it for the Node dialer; a page that only consumes can leave it out. The quick start below also uses `@johnhenry/browsermesh-primitives` and `@johnhenry/browsermesh-core` (the node and its registry); install them alongside.
 
-```bash
-npm install @johnhenry/browsermesh-egress @johnhenry/browsermesh-apps @johnhenry/browsermesh-netway
+## Quick start
+
+Two nodes in one process, on a bus that stands in for a real transport, and a local echo server as the network, so nothing leaves the machine. The provider is off until `start()`, and the consumer reaches one host and port only because the provider's registry granted it. [`examples/22-mesh-egress.mjs`](../../examples/22-mesh-egress.mjs) is the longer version, with refusals, the audit line and revocation.
+
+```js
+// runnable
+import net from 'node:net'
+import { PodIdentity } from '@johnhenry/browsermesh-primitives'
+import { MeshPeerManager, TrustGraph, MeshACL } from '@johnhenry/browsermesh-core'
+import { attachService, createMeshProtocolService, PeerRegistry, protocolScope } from '@johnhenry/browsermesh-apps'
+import { connectEgress, createMeshEgress, EGRESS_SCOPES } from '@johnhenry/browsermesh-egress'
+import { nodeDialer } from '@johnhenry/browsermesh-egress/node'
+
+// Two in-process nodes on a bus that carries JSON text, standing in for a real transport.
+const nodes = new Map()
+async function createNode() {
+  const { podId } = await PodIdentity.generate()
+  const listeners = new Set()
+  const node = {
+    podId, listeners,
+    onIncomingData: (cb) => { listeners.add(cb); return () => listeners.delete(cb) },
+    sendTo: async (to, data) => {
+      const text = JSON.stringify(data)
+      queueMicrotask(() => { for (const cb of nodes.get(to).listeners) cb(podId, text) })
+    },
+    registry: new PeerRegistry({ localPodId: podId, peerManager: new MeshPeerManager({}), trustGraph: new TrustGraph(), acl: new MeshACL({ owner: podId }) }),
+  }
+  nodes.set(podId, node)
+  return node
+}
+const [consumer, provider] = [await createNode(), await createNode()]
+const consumerService = attachService(consumer, undefined, createMeshProtocolService())
+const providerService = attachService(provider, undefined, createMeshProtocolService())
+
+// "The network": a local echo server, so nothing leaves this machine.
+const origin = net.createServer({ allowHalfOpen: true }, (socket) => { socket.on('data', (d) => socket.write(d)); socket.on('end', () => socket.end()) })
+await new Promise((resolve) => origin.listen(0, '127.0.0.1', resolve))
+const { port } = origin.address()
+
+// The provider is a pod with sockets. It is off until start(), and private space is reachable only because
+// the operator listed it in allowPrivate.
+const egress = createMeshEgress({
+  service: providerService,
+  registry: provider.registry,                      // the grants are the registry's
+  ...nodeDialer({ allowPrivate: ['127.0.0.1/32'] }),
+  unattended: true,                                 // or pass an `indicator`: start() needs one of the two
+})
+egress.start()
+
+// Default deny: the consumer may open the protocol, and may reach this one host and port, and nothing else.
+provider.registry.grantCapabilities(consumer.podId, [protocolScope('egress'), EGRESS_SCOPES.tcp('127.0.0.1', port)])
+
+const link = await connectEgress(consumerService, provider.podId)   // pinned to that pod
+const socket = await link.connect('127.0.0.1', port)                 // a netway StreamSocket
+await socket.write(new TextEncoder().encode('hello through a peer'))
+await socket.end()                                                   // half-close: the origin can still answer
+console.log(new TextDecoder().decode(await socket.read()))           // hello through a peer
+
+await link.close()
+await egress.stop()
+origin.close()
 ```
-
-Needs Node 26 or later. `@johnhenry/browsermesh-apps` and `@johnhenry/browsermesh-netway` are peer dependencies; `@johnhenry/wsh` is an optional one (the Node dialer's address guard). The package also installs a `browsermesh-egress` command (see [The command line](#the-command-line)); a page that only consumes should read [Installing for a page that only consumes](#installing-for-a-page-that-only-consumes).
 
 ## What it is, and what it is not
 
@@ -103,7 +168,7 @@ npm install --omit=optional @johnhenry/browsermesh-egress @johnhenry/browsermesh
 (`--omit=optional` also leaves out the five `@johnhenry/browsermesh-*` packages the package lists as optional, which is why
 they are named. `isolated-vm` is then not fetched at all.) A provider started without what it needs says so: `./node` throws
 "needs @johnhenry/wsh 0.55.0 or later", and the command line exits with "WebRTC is not available: the optional dependency
-node-datachannel is not installed" or names the BrowserMesh package it could not load, each with the command to run. The engines
+node-datachannel is not installed" or names the browsermesh package it could not load, each with the command to run. The engines
 field and the optional dependencies are left as they are: moving `node-datachannel` out of `optionalDependencies` would stop
 `npx @johnhenry/browsermesh-egress` from having WebRTC, and the engines floor is the family's.
 
@@ -996,6 +1061,10 @@ The forms and the command line of the first version are all here. What is left:
 - **Changing the grants of a running command-line provider**: edit the file and restart (an embedder has the registry, which
   can grant and revoke live).
 - **IPv6 destinations** (see "What is not defended").
+
+## TypeScript
+
+The package ships type declarations for all three entry points (`src/index.d.ts`, `src/browser.d.ts` and `src/node.d.ts`).
 
 ## License
 

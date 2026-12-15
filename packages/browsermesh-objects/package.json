@@ -1,7 +1,7 @@
 {
   "name": "@johnhenry/browsermesh-objects",
   "version": "0.1.5",
-  "description": "wsh's remote-object layer (values, events, handles, callbacks) over a BrowserMesh protocol channel, authorised per root and per action for the channel's verified peer",
+  "description": "wsh's remote-object layer (values, events, handles, callbacks) over a browsermesh protocol channel, authorised per root and per action for the channel's verified peer",
   "type": "module",
   "main": "./src/index.mjs",
   "exports": {

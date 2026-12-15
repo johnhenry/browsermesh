@@ -3,15 +3,15 @@
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-apps.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-apps)
 [![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-apps.svg)](LICENSE)
 
-Application layer for BrowserMesh: marketplace, chat, payments, compute orchestration, and agent tools.
+The application layer of browsermesh. Its main entry is `createMeshNode()`, which wires an identity, discovery and a transport into a booted node. Around it sit the protocol channel that the other service packages build on (`browsermesh-mcp`, `-objects`, `-ingress`, `-egress`), the access registry (`PeerRegistry`: default deny, every grant lives there), and the application modules in the [table below](#modules): marketplace, chat, payments, compute and orchestration, storage and agent tools. The root and 11 subpaths are 12 [entry points](#entry-points).
 
 ## Contents
 
-- [Provenance](#provenance)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Entry points](#entry-points)
 - [Modules](#modules)
 - [GPU compute](#gpu-compute)
-- [Install](#install)
-- [Usage](#usage)
 - [Connecting a real mesh node: `createMeshNode()`](#connecting-a-real-mesh-node-createmeshnode)
   - [TURN server configuration](#turn-server-configuration)
 - [Sharing a `VirtualNetwork` with specific peers: mesh relay](#sharing-a-virtualnetwork-with-specific-peers-mesh-relay)
@@ -31,12 +31,84 @@ Application layer for BrowserMesh: marketplace, chat, payments, compute orchestr
   - [IoT tools (opt-in)](#iot-tools-opt-in)
 - [Runtime classes and placement lanes](#runtime-classes-and-placement-lanes)
 - [Pod host service: spawning and controlling hosted pods](#pod-host-service-spawning-and-controlling-hosted-pods)
+- [Provenance](#provenance)
+- [TypeScript](#typescript)
 - [License](#license)
 
-## Provenance
+## Install
 
-Extracted from a private monorepo (previously `packages/browsermesh-apps`), where it was manually published to npm, unscoped, as `browsermesh-apps@0.1.0` (2026-07-17) with no CI ever automating that publish. This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
+```bash
+npm install @johnhenry/browsermesh-apps @johnhenry/browsermesh-pod @johnhenry/browsermesh-primitives @johnhenry/browsermesh-sync
+```
 
+Needs Node 26 or later. `@johnhenry/browsermesh-pod`, `-primitives` and `-sync` are required peer dependencies. The others are optional peers, each needed only by the modules that import it, so install the ones you use:
+
+| Optional peer | Needed for |
+| --- | --- |
+| `@johnhenry/browsermesh-core` | the peer registry's parts (`MeshPeerManager`, `TrustGraph`, `MeshACL`), the node, key distribution, hardening and keepalive; the quick start below uses it |
+| `@johnhenry/browsermesh-transport` (`>=0.13.1 <1.0.0`) | `createMeshNode()` over WebRTC or a sealed wsh link (0.13.1 is the first release that passes `authorize(peer, { restricted: true })`, which link admission over wsh needs) |
+| `@johnhenry/browsermesh-discovery` | discovery in `createMeshNode()`, the DHT, swarm and WebSocket modules |
+| `@johnhenry/browsermesh-netway` | the relay, marketplace, mesh KV, CloudStorage and quota modules |
+| `@johnhenry/browsermesh-kernel` | the kernel-gated mesh capability |
+| `@johnhenry/browsermesh-realm` | `createMeshNode({ realm })` |
+| `@johnhenry/andbox` | the sandboxed serverless executor |
+
+## Quick start
+
+Two nodes in one process, on a bus that stands in for a real transport. Bob serves a protocol named `echo`; Alice can open it only because Bob's registry granted her `protocol:echo:open`. This is the seam `browsermesh-mcp`, `-objects`, `-ingress` and `-egress` are written against. A real node comes from [`createMeshNode()`](#connecting-a-real-mesh-node-createmeshnode), and [`examples/`](../../examples/) has runnable demonstrations of the modules below.
+
+```js
+// runnable
+import { PodIdentity } from '@johnhenry/browsermesh-primitives'
+import { MeshPeerManager, TrustGraph, MeshACL } from '@johnhenry/browsermesh-core'
+import { attachService, createMeshProtocolService, PeerRegistry, protocolScope } from '@johnhenry/browsermesh-apps'
+
+// Two in-process nodes joined by a bus that carries JSON text, as a real transport does.
+const nodes = new Map()
+async function createNode() {
+  const { podId } = await PodIdentity.generate()
+  const listeners = new Set()
+  const node = {
+    podId,
+    onIncomingData: (cb) => { listeners.add(cb); return () => listeners.delete(cb) },
+    sendTo: async (to, data) => {
+      const text = JSON.stringify(data)
+      queueMicrotask(() => { for (const cb of nodes.get(to).listeners) cb(podId, text) })
+    },
+    listeners,
+    registry: new PeerRegistry({ localPodId: podId, peerManager: new MeshPeerManager({}), trustGraph: new TrustGraph(), acl: new MeshACL({ owner: podId }) }),
+  }
+  nodes.set(podId, node)
+  return node
+}
+const [alice, bob] = [await createNode(), await createNode()]
+const aliceService = attachService(alice, undefined, createMeshProtocolService()).api
+const bobService = attachService(bob, undefined, createMeshProtocolService()).api
+
+// Bob serves a protocol named "echo"; opening it needs the scope protocol:echo:open (default deny).
+bobService.serveProtocol('echo', (channel) => channel.onRequest('say', ({ text }) => ({ heard: text })))
+bob.registry.grantCapabilities(alice.podId, [protocolScope('echo')])
+
+const channel = await aliceService.openProtocol(bob.podId, 'echo')
+console.log(await channel.request('say', { text: 'hello' }))   // { heard: 'hello' }
+```
+
+## Entry points
+
+| Import | What it is |
+| --- | --- |
+| `@johnhenry/browsermesh-apps` | everything: `createMeshNode()`, the registry, the services and the modules in the table below |
+| `.../compat` | `BrowserTool` and `BrowserToolRegistry`, the tool base class an agent loop dispatches through |
+| `.../mesh-rpc` | bounded request and response RPC over a mesh service |
+| `.../mesh-channel` | the message-oriented duplex channel (requests both ways, progress, cancel, credit-based flow control) |
+| `.../protocol-channel` | named, authorised protocols on a channel link: the seam layered protocols are written against |
+| `.../protocol-stream` | bodies larger than one message, bounded, backpressured and cancellable |
+| `.../protocol-roots` | per-root authorisation for a protocol with named roots |
+| `.../channel-advertisement` | say, and learn, which protocols a peer serves without opening a link |
+| `.../mesh-fetch` | `fetch()`-shaped access to a peer |
+| `.../mesh-service` | `attachService` and `MeshService`, the attach convention |
+| `.../lean-node` | `createLeanMeshNode`: the smallest connected node, for a page that reaches one pod (about a megabyte less than the root) |
+| `.../peer-registry` | `PeerRegistry` on its own |
 
 ## Modules
 
@@ -157,21 +229,6 @@ failure, let alone a graceful skip, so this tier cannot be safely made a
 required CI check today. It stays a real, valuable, but local-only/manual
 verification path until either the upstream binding fixes this, or a
 different Node WebGPU binding is adopted.
-
-## Install
-
-```bash
-npm install @johnhenry/browsermesh-apps @johnhenry/browsermesh-primitives @johnhenry/browsermesh-core @johnhenry/browsermesh-transport @johnhenry/browsermesh-sync @johnhenry/browsermesh-discovery
-```
-
-`@johnhenry/browsermesh-transport` is an optional peer, `>=0.13.1 <1.0.0` (0.13.1 is the first release that passes
-`authorize(peer, { restricted: true })`, which link admission over wsh needs).
-
-## Usage
-
-```js
-import { MeshChat, AppRegistry, MeshOrchestrator } from '@johnhenry/browsermesh-apps';
-```
 
 ## Connecting a real mesh node: `createMeshNode()`
 
@@ -1491,7 +1548,7 @@ A bridge or telemetry object missing one of those methods makes
 
 ## Verify argument order (caller-supplied callbacks)
 
-Every signature check in BrowserMesh takes `(identity, signature, data)`, the
+Every signature check in browsermesh takes `(identity, signature, data)`, the
 same as `crypto.subtle.verify`. This applies to the callbacks you hand in:
 
 | Where | Callback shape |
@@ -2084,6 +2141,14 @@ in a browser bundle merely by being imported.
 A runnable end-to-end walkthrough of both transports against the same host
 is
 [`examples/14-pod-host-over-mesh-fetch.mjs`](../../examples/14-pod-host-over-mesh-fetch.mjs).
+
+## Provenance
+
+Extracted from a private monorepo (previously `packages/browsermesh-apps`), where it was manually published to npm, unscoped, as `browsermesh-apps@0.1.0` (2026-07-17) with no CI ever automating that publish. This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
+
+## TypeScript
+
+This package ships no type declarations (it is plain ESM source). Each module's exports carry doc comments in source.
 
 ## License
 
