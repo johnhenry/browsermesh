@@ -195,6 +195,8 @@ no wsh (a test bundles it with esbuild and pins its size; the old recipe, `creat
 
 ## Library
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/egress.md).
+
 ```js
 import { attachService, createMeshProtocolService } from '@johnhenry/browsermesh-apps'
 import { createMeshEgress } from '@johnhenry/browsermesh-egress'

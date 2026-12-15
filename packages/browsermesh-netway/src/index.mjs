@@ -8,7 +8,7 @@
  * ## Quick start
  *
  * ```js
- * import { VirtualNetwork, CAPABILITY, GatewayBackend } from 'netway';
+ * import { VirtualNetwork, CAPABILITY, GatewayBackend } from '@johnhenry/browsermesh-netway';
  *
  * // 1. Create a network (comes with in-memory loopback for mem:// and loop://)
  * const net = new VirtualNetwork();

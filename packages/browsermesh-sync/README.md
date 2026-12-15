@@ -46,6 +46,8 @@ console.log(JSON.stringify(b.getState('config')) === JSON.stringify(a.getState('
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/sync.md).
+
 The package exports these modules, all re-exported from the package root:
 
 | Module | Key Exports |

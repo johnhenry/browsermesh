@@ -529,6 +529,8 @@ older releases.
 
 ## TypeScript
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/meshctl.md).
+
 This package ships no type declarations. It is a command line; its library entry (`src/index.mjs`) is for tests and embedding.
 
 ## License

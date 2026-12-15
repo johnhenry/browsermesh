@@ -95,6 +95,8 @@ console.log(await channel.request('say', { text: 'hello' }))   // { heard: 'hell
 
 ## Entry points
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/apps.md).
+
 | Import | What it is |
 | --- | --- |
 | `@johnhenry/browsermesh-apps` | everything: `createMeshNode()`, the registry, the services and the modules in the table below |

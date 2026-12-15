@@ -113,6 +113,8 @@ await pod.boot({
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/pod.md).
+
 ### Getters
 
 | Getter | Type | Description |

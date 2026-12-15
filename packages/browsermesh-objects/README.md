@@ -96,6 +96,8 @@ await on(roots.app.bus, 'ready', (data) => {})   // refused: the grant has no ob
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/objects.md).
+
 - `exposeObjectsOnMesh(target, opts)` returns `{ protocol, authorizer, stop(), sessions(), stats() }`.
   `target` is a mesh service (`attachService(node, undefined, createMeshProtocolService())`, or its `.api`) or a
   channel factory `(accept) => stop` for any other protocol host (then `authorizer` is required).

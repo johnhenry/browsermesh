@@ -10,6 +10,8 @@
   "scripts": {
     "test": "turbo run test --concurrency=4 --continue && npm run test:docs",
     "test:docs": "node --test scripts/*.test.mjs",
+    "docs:api": "node scripts/api-index.mjs --write",
+    "docs:api:check": "node scripts/api-index.mjs --check",
     "test:real-peer": "npm run test:real-peer --workspace=@johnhenry/browsermesh-transport && npm run test:real-peer --workspace=@johnhenry/browsermesh-apps && npm run test:real-peer --workspace=@johnhenry/browsermesh-core && npm run test:real-peer --workspace=@johnhenry/browsermesh-pod && npm run test:real-peer --workspace=@johnhenry/browsermesh-objects && npm run test:real-peer --workspace=@johnhenry/browsermesh-mcp && npm run test:real-peer --workspace=@johnhenry/browsermesh-ingress && npm run test:real-peer --workspace=@johnhenry/browsermesh-egress",
     "test:browser": "playwright test --config tests/browser/playwright.config.mjs",
     "test:real-gpu": "npm run test:real-gpu --workspace=@johnhenry/browsermesh-apps",

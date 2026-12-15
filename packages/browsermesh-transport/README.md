@@ -423,6 +423,8 @@ not a budget this repository enforces.
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/transport.md).
+
 The package root exports these modules:
 
 | Module | Key Exports |

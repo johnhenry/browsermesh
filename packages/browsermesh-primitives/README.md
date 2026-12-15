@@ -82,6 +82,8 @@ console.log(set.has('item')) // true
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/primitives.md).
+
 ### Constants & Errors
 
 - `MESH_TYPE` -- message type constants

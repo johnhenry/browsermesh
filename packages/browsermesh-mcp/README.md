@@ -130,6 +130,8 @@ the channel, aborts the tool's `signal`.
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/mcp.md).
+
 - `serveMcpOnMesh(service, { window | tools, allow, approve, prompt, capture, limits, authorize, onCall, onSession })`
   returns `{ sessions(), list(), closeSessions(reason, peer?), close() }`. `authorize(peer, tool, action)` replaces
   the registry-backed decision.
