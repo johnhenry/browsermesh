@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-apps",
-  "version": "0.30.3",
+  "version": "0.30.4",
   "description": "The application layer of browsermesh: createMeshNode(), the protocol channel and access registry that the service packages build on, and the marketplace, chat, payments, compute, orchestration, storage and agent-tool modules",
   "type": "module",
   "main": "./src/index.mjs",
@@ -78,8 +78,8 @@
   },
   "devDependencies": {
     "@johnhenry/andbox": ">=0.0.1 <1.0.0",
-    "@johnhenry/browsermesh-pod": "^0.6.0",
-    "@johnhenry/browsermesh-realm": ">=0.0.0 <1.0.0",
+    "@johnhenry/browsermesh-pod": "^0.6.1",
+    "@johnhenry/browsermesh-realm": ">=0.1.1",
     "fake-indexeddb": "^6.2.5",
     "node-datachannel": "^0.33.4",
     "webgpu": "^0.6.1",

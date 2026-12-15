@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-meshctl",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Command-line client for hosted pods: meshctl is itself a pod, joins the mesh (a sealed wsh link through a relay, or WebRTC through a signalling server) and spawns, lists, sends to, snapshots and drains pods on the hosts that allow it",
   "type": "module",
   "main": "./src/index.mjs",
@@ -62,12 +62,12 @@
     }
   },
   "devDependencies": {
-    "@johnhenry/browsermesh-primitives": ">=0.0.1 <1.0.0",
-    "@johnhenry/browsermesh-realm": ">=0.0.0 <1.0.0",
-    "@johnhenry/browsermesh-pod": ">=0.6.0",
-    "@johnhenry/browsermesh-core": ">=0.14.1",
-    "@johnhenry/browsermesh-apps": ">=0.30.3",
-    "@johnhenry/browsermesh-transport": ">=0.13.3",
+    "@johnhenry/browsermesh-primitives": ">=0.8.1",
+    "@johnhenry/browsermesh-realm": ">=0.1.1",
+    "@johnhenry/browsermesh-pod": ">=0.6.1",
+    "@johnhenry/browsermesh-core": ">=0.14.2",
+    "@johnhenry/browsermesh-apps": ">=0.30.4",
+    "@johnhenry/browsermesh-transport": ">=0.13.4",
     "@johnhenry/wsh": "^0.62.1"
   },
   "engines": {
