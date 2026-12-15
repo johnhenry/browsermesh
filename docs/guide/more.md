@@ -47,7 +47,7 @@ Things to know:
 
 `exposeObjectsOnMesh()` returns `{ protocol, authorizer, stop(), sessions(), stats() }`; `openObjectsOnMesh()` returns `{ roots, channel, peer, close() }` and rejects with `ObjectsOnMeshError` (`reason: 'not-served'`) for a peer that does not serve the protocol.
 
-Full reference: [packages/browsermesh-objects](../../packages/browsermesh-objects/README.md).
+Full reference: [packages/browsermesh-objects](../../packages/browsermesh-objects/README.md). Every export, by name: [`docs/api/objects.md`](../api/objects.md).
 
 ## Realm
 
@@ -98,7 +98,7 @@ Things to know:
 
 Where it is used: [`createMeshNode({ realm })`](apps.md#createmeshnode) wires the exchange into a node, and [`meshctl realm`](meshctl.md#realms) creates realms and signs credentials from the command line.
 
-Full reference: [packages/browsermesh-realm](../../packages/browsermesh-realm/README.md). Design: [`docs/design/realms.md`](../design/realms.md).
+Full reference: [packages/browsermesh-realm](../../packages/browsermesh-realm/README.md). Design: [`docs/design/realms.md`](../design/realms.md). Every export, by name: [`docs/api/realm.md`](../api/realm.md).
 
 ## Priority-mux
 
@@ -143,4 +143,4 @@ await new Promise((resolve) => setTimeout(resolve, 200))
 
 `browsermesh-transport`'s adapters have the shape the mux expects. A WebRTC link does not need it: that transport already has a separate [bulk lane](apps.md#sending-to-peers-wire-format-the-bulk-lane-and-broadcast).
 
-Full reference: [packages/browsermesh-priority-mux](../../packages/browsermesh-priority-mux/README.md).
+Full reference: [packages/browsermesh-priority-mux](../../packages/browsermesh-priority-mux/README.md). Every export, by name: [`docs/api/priority-mux.md`](../api/priority-mux.md).

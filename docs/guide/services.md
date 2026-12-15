@@ -65,7 +65,7 @@ Breaking across `core` 0.10 and 0.11, for anything that verifies a keyring recei
 
 `MeshIdentityManager` and `IdentityWallet` can derive an identity per realm from one random 32-byte seed (`createSeed()`, `deriveRealmIdentity(realmId)`, `exportSeed(passphrase)`, `importSeed(record, passphrase)`), so one backup recovers all of them and realms cannot correlate you by key. The seed is extractable: any script in the page can read it while it is loaded. The derived keys are not. This unlinks keys, not IP addresses.
 
-Full reference: [packages/browsermesh-core](../../packages/browsermesh-core/README.md).
+Full reference: [packages/browsermesh-core](../../packages/browsermesh-core/README.md). Every export, by name: [`docs/api/core.md`](../api/core.md).
 
 ## Transport
 
@@ -144,7 +144,7 @@ Traps:
 - `MeshWshBridge` converts between wsh's hex fingerprints and pod ids for one Ed25519 key. It is duck-typed and nothing in the package constructs it.
 - `MockMeshTransport` and `MockRelayServer` are on the main entry; there is no separate testing subpath.
 
-Full reference: [packages/browsermesh-transport](../../packages/browsermesh-transport/README.md).
+Full reference: [packages/browsermesh-transport](../../packages/browsermesh-transport/README.md). Every export, by name: [`docs/api/transport.md`](../api/transport.md).
 
 ## Sync
 
@@ -175,7 +175,7 @@ import { MeshSyncEngine, MeshFileTransfer, CollabSession } from '@johnhenry/brow
 
 **`YjsAdapter` falls back to a stub without telling you.** It does not bundle or fetch Yjs: its constructor takes an injected module, `new YjsAdapter(docId, { Y })`. Constructed without `Y`, it does not throw. It uses an internal stand-in that has the shape of a Yjs document and none of its merge guarantees. Always pass a real `Y`. Separately, `collab.mjs` marks itself experimental and not yet integrated; know that before depending on `CollabSession`.
 
-Full reference: [packages/browsermesh-sync](../../packages/browsermesh-sync/README.md).
+Full reference: [packages/browsermesh-sync](../../packages/browsermesh-sync/README.md). Every export, by name: [`docs/api/sync.md`](../api/sync.md).
 
 ## Discovery
 
@@ -202,4 +202,4 @@ import { DhtNode, DiscoveryManager, SwarmCoordinator } from '@johnhenry/browserm
 - **DHT stores can be signed** (`signDhtStore`, a `storePolicy` on the node), so a holder can refuse records it cannot attribute.
 - `MeshFetchRouter` passes binary response bodies through unchanged since `discovery` 0.0.5; before that it ran them through `JSON.stringify()`.
 
-Full reference: [packages/browsermesh-discovery](../../packages/browsermesh-discovery/README.md).
+Full reference: [packages/browsermesh-discovery](../../packages/browsermesh-discovery/README.md). Every export, by name: [`docs/api/discovery.md`](../api/discovery.md).

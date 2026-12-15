@@ -262,4 +262,4 @@ Two pairs of classes used to share a name, and one of each pair was unreachable.
 
 By default an inbound `ESCROW_CREATE` is only recorded; it debits nothing. To take real escrows from the wire, give the router a ledger hook: `router.attachEscrowLedger(createMultiPartyLedgerHook(ledger))`. The payer is then the authenticated sender, never a field of the message, and a repeat of the same escrow id is not charged twice.
 
-Full reference: [packages/browsermesh-apps](../../packages/browsermesh-apps/README.md), and for building services on it [`building-mesh-services.md`](../../packages/browsermesh-apps/docs/building-mesh-services.md). The repository's [`examples/`](../../examples/README.md) run most of what is on this page.
+Full reference: [packages/browsermesh-apps](../../packages/browsermesh-apps/README.md), and for building services on it [`building-mesh-services.md`](../../packages/browsermesh-apps/docs/building-mesh-services.md). The repository's [`examples/`](../../examples/README.md) run most of what is on this page. Every export, by name: [`docs/api/apps.md`](../api/apps.md).

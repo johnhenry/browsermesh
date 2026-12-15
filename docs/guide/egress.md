@@ -190,4 +190,4 @@ Only this package's exact scopes are accepted in a grant: a broad `egress:*` is 
 
 Connection reuse and HTTP/2 in the fetch form, IPv6 destinations, and UDP in a guest network backend.
 
-Full reference, including every refusal code, signed requests, liveness and the wire format: [packages/browsermesh-egress](../../packages/browsermesh-egress/README.md). Design: [`docs/design/egress.md`](../design/egress.md).
+Full reference, including every refusal code, signed requests, liveness and the wire format: [packages/browsermesh-egress](../../packages/browsermesh-egress/README.md). Design: [`docs/design/egress.md`](../design/egress.md). Every export, by name: [`docs/api/egress.md`](../api/egress.md).

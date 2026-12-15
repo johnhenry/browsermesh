@@ -66,4 +66,4 @@ A pattern worth copying when you wire the kernel into your own host: make every 
 
 In this family, [`browsermesh-apps`](apps.md) can gate a tenant's mesh capability behind the kernel (it loads this package lazily, as an optional peer).
 
-Full reference: [packages/browsermesh-kernel](../../packages/browsermesh-kernel/README.md).
+Full reference: [packages/browsermesh-kernel](../../packages/browsermesh-kernel/README.md). Every export, by name: [`docs/api/kernel.md`](../api/kernel.md).

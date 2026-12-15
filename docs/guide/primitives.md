@@ -121,7 +121,7 @@ A token is the portable thing you hand to another pod. Grants are the local, rev
 
 Everything built on `primitives` follows the same order: `core`'s `MeshIdentityManager#verify()` and `IdentityWallet#verify()` (breaking in `core` 0.5.0), the verification callbacks you hand to `browsermesh-apps` (see [the application layer](apps.md#verify-callbacks-take-the-webcrypto-order-too)), and [`dialback/browsermesh`](https://github.com/johnhenry/dialback)'s handshake. Any other code that calls `PodIdentity.verify()` positionally needs its last two arguments swapped.
 
-Full reference: [packages/browsermesh-primitives](../../packages/browsermesh-primitives/README.md).
+Full reference: [packages/browsermesh-primitives](../../packages/browsermesh-primitives/README.md). Every export, by name: [`docs/api/primitives.md`](../api/primitives.md).
 
 ## Netway
 
@@ -190,4 +190,4 @@ Add your own with `net.addBackend(scheme, backend)`. [`browsermesh-egress`](egre
 - **UDP is send-only.** `sendDatagram` sends one datagram and closes the flow; a reply is not read, and `bindDatagram` throws.
 - **Failure codes** follow wsh's numbering. `GATEWAY_ERROR.TIMEOUT` is `8` (it was `5` before netway 0.3.0) and is thrown as `OperationTimeoutError`. A received `5` is a `ConnectionRefusedError` that reads "the gateway is disabled, or a timeout from an older gateway".
 
-Full reference: [packages/browsermesh-netway](../../packages/browsermesh-netway/README.md).
+Full reference: [packages/browsermesh-netway](../../packages/browsermesh-netway/README.md). Every export, by name: [`docs/api/netway.md`](../api/netway.md).

@@ -143,4 +143,4 @@ meshctl realm export <realm> [--descriptor | --credential <serial>] [--out <file
 - **`watch` can miss short-lived pods.** It polls the host's list every 250 ms to learn of new pods; one that spawns and drains faster than that is not seen.
 - **How far it has been run.** The commands are tested against in-process hosts. The sealed relay path has been run once against a deployed relay and a pod host with the in-memory driver (2026-11-25). It has not been run against a host backed by a real VM or isolate runtime, and the WebRTC path (`--signaling`) is wired but was not exercised end to end.
 
-Full reference: [packages/browsermesh-meshctl](../../packages/browsermesh-meshctl/README.md). The design of hosted pods: [`docs/hosted-pods.md`](../hosted-pods.md).
+Full reference: [packages/browsermesh-meshctl](../../packages/browsermesh-meshctl/README.md). The design of hosted pods: [`docs/hosted-pods.md`](../hosted-pods.md). Every export, by name: [`docs/api/meshctl.md`](../api/meshctl.md).

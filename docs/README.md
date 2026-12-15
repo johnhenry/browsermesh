@@ -37,6 +37,7 @@ what to watch for, and links the package README for the full reference.
 
 ## Reference
 
+- [`api/README.md`](api/README.md): every export of every package, by name, kind and source file; generated.
 - [`security.md`](security.md): what each package protects and does not, written from the source; the status of every
   package; how each claim is verified.
 - [`capability-notation.md`](capability-notation.md): wsh key capabilities and mesh scopes, side by side, and where they

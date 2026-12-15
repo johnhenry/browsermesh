@@ -138,4 +138,4 @@ Exit status: 0 after `--help`, 2 on bad input, 1 if the node cannot start.
 
 WebSocket upgrades, routed delivery, TLS passthrough (which would let the pod terminate TLS so the operator relays bytes it cannot read), HTTP/2 and HTTP/3 listeners, request trailers, a bytes-per-second bound, caching and compression.
 
-Full reference, including signed requests and responses, several services on one pod, and the table of every failure: [packages/browsermesh-ingress](../../packages/browsermesh-ingress/README.md). Design: [`docs/design/http-ingress.md`](../design/http-ingress.md).
+Full reference, including signed requests and responses, several services on one pod, and the table of every failure: [packages/browsermesh-ingress](../../packages/browsermesh-ingress/README.md). Design: [`docs/design/http-ingress.md`](../design/http-ingress.md). Every export, by name: [`docs/api/ingress.md`](../api/ingress.md).

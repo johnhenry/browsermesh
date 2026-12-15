@@ -111,7 +111,7 @@ Since 0.3.0 a hosted pod has an owner, and a verb from another pod is refused. T
 
 Three hooks extend a pod without re-implementing boot: `_onInstallListeners(g)` (phase 1), `_onReady()` (boot complete), `_onMessage(msg)` (a targeted incoming message). `InjectedPod`, exported from this package, is the reference subclass: built for a browser extension or a bookmarklet, it adds page text extraction and a visual overlay.
 
-Full reference, including the hosted-pod drivers and the provenance of the package: [packages/browsermesh-pod](../../packages/browsermesh-pod/README.md). The design and state of hosted pods are in [`hosted-pods.md`](../hosted-pods.md).
+Full reference, including the hosted-pod drivers and the provenance of the package: [packages/browsermesh-pod](../../packages/browsermesh-pod/README.md). The design and state of hosted pods are in [`hosted-pods.md`](../hosted-pods.md). Every export, by name: [`docs/api/pod.md`](../api/pod.md).
 
 ## Embed
 
@@ -146,4 +146,4 @@ const { content, toolCalls } = await pod.sendMessage('Summarize this page')
 - `sendMessage()` throws if no agent is attached. Pass `agent`, or call `pod.setAgent(agent)`.
 - `BrowsermeshEmbed` is exported as an alias of `EmbeddedPod`. An alias under the package's earlier name is still exported and is deprecated. See [Upgrading](upgrading.md).
 
-Full reference: [packages/browsermesh-embed](../../packages/browsermesh-embed/README.md).
+Full reference: [packages/browsermesh-embed](../../packages/browsermesh-embed/README.md). Every export, by name: [`docs/api/embed.md`](../api/embed.md).

@@ -82,4 +82,4 @@ The serving side speaks two eras of MCP on one channel: the stateless one the pa
 - The typed client probes `server/discover` first and falls back to legacy after `probeTimeoutMs` (10 s). `initialize({ era: 'legacy' })` skips the probe; `{ era: 'modern' }` refuses the fallback.
 - An MCP SDK client through `client.transport` uses plain `initialize` by default, which works with every release of this package. The package README gives the SDK options for the modern era.
 
-Full reference: [packages/browsermesh-mcp](../../packages/browsermesh-mcp/README.md). Design: [`docs/design/mcp-over-mesh.md`](../design/mcp-over-mesh.md). A runnable version with no browser: [`examples/23-mcp-tools-over-mesh.mjs`](../../examples/23-mcp-tools-over-mesh.mjs).
+Full reference: [packages/browsermesh-mcp](../../packages/browsermesh-mcp/README.md). Design: [`docs/design/mcp-over-mesh.md`](../design/mcp-over-mesh.md). A runnable version with no browser: [`examples/23-mcp-tools-over-mesh.mjs`](../../examples/23-mcp-tools-over-mesh.mjs). Every export, by name: [`docs/api/mcp.md`](../api/mcp.md).
