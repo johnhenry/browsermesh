@@ -1,5 +1,9 @@
 # Documentation index
 
+**Start here:** [`getting-started.md`](getting-started.md) (an install to two pods talking, in four steps) and
+[`concepts.md`](concepts.md) (pod, pod id, link, mesh node, registry, grant, scope, realm and the other terms). The
+[root README](../README.md) says which package you need.
+
 - [`security.md`](security.md): what each package protects and does not, written from the source; the status of every
   package; how each claim is verified.
 - [`wsh-and-browsermesh.md`](wsh-and-browsermesh.md): wsh and browsermesh together: where they meet, how a capability and a
