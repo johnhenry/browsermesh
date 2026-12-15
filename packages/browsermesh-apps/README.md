@@ -1,7 +1,7 @@
 # browsermesh-apps
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-apps.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-apps)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-apps.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-apps.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-apps/LICENSE)
 
 The application layer of browsermesh. Its main entry is `createMeshNode()`, which wires an identity, discovery and a transport into a booted node. Around it sit the protocol channel that the other service packages build on (`browsermesh-mcp`, `-objects`, `-ingress`, `-egress`), the access registry (`PeerRegistry`: default deny, every grant lives there), and the application modules in the [table below](#modules): marketplace, chat, payments, compute and orchestration, storage and agent tools. The root and 11 subpaths are 12 [entry points](#entry-points).
 
@@ -55,7 +55,7 @@ Needs Node 26 or later. `@johnhenry/browsermesh-pod`, `-primitives` and `-sync` 
 
 ## Quick start
 
-Two nodes in one process, on a bus that stands in for a real transport. Bob serves a protocol named `echo`; Alice can open it only because Bob's registry granted her `protocol:echo:open`. This is the seam `browsermesh-mcp`, `-objects`, `-ingress` and `-egress` are written against. A real node comes from [`createMeshNode()`](#connecting-a-real-mesh-node-createmeshnode), and [`examples/`](../../examples/) has runnable demonstrations of the modules below.
+Two nodes in one process, on a bus that stands in for a real transport. Bob serves a protocol named `echo`; Alice can open it only because Bob's registry granted her `protocol:echo:open`. This is the seam `browsermesh-mcp`, `-objects`, `-ingress` and `-egress` are written against. A real node comes from [`createMeshNode()`](#connecting-a-real-mesh-node-createmeshnode), and [`examples/`](https://github.com/johnhenry/browsermesh/tree/main/examples) has runnable demonstrations of the modules below.
 
 ```js
 // runnable
@@ -403,7 +403,7 @@ await node.connectToPeer(providerPodId, { webrtc: providerPodId });             
 It has no wsh links, discovery strategies (a peer is reached by its pod id) or opt-in services, and it requires WebRTC to
 succeed: `connectToPeer` rejects with the negotiation's own error where `createMeshNode`'s default negotiator would fall through to a
 session with no transport. Its imports of `-core`, `-discovery` and `-transport` are static and named (they are optional peers of
-this package that this entry needs). [`browsermesh-egress`](../browsermesh-egress)'s `/browser` entry is built on it.
+this package that this entry needs). [`browsermesh-egress`](https://github.com/johnhenry/browsermesh/tree/main/packages/browsermesh-egress)'s `/browser` entry is built on it.
 
 ## Sealed, key-authenticated links: `createMeshNode({ wsh })`
 
@@ -411,8 +411,8 @@ Opt in (off by default) to carry mesh links on [wsh](https://github.com/johnhenr
 sessions: key login in both directions, the host key pinned to the pod id you
 meant to reach, and a session sealed end to end so the relay can read and alter
 nothing. Needs the optional peer `@johnhenry/wsh` and a wsh pipe relay; see
-[`browsermesh-transport`'s README](../browsermesh-transport/README.md#sealed-peer-links-over-wsh)
-and [`docs/security.md`](../../docs/security.md) for what it does and does not
+[`browsermesh-transport`'s README](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-transport/README.md#sealed-peer-links-over-wsh)
+and [`docs/security.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md) for what it does and does not
 protect.
 
 ```js
@@ -441,8 +441,8 @@ Opt in (off by default; without the option nothing changes). A link whose peer i
 **restricted state**: it counts against a cap, has a deadline, talks to ONE handler you supply and to nothing else, and is
 then promoted into a normal session or closed. The seam carries no policy and no realm logic: what the frames mean, and who
 is let in, is `decide` and `handler`. Design, states and the known gaps:
-[`docs/design/link-admission.md`](../../docs/design/link-admission.md); what is and is not protected:
-[`docs/security.md`](../../docs/security.md#link-admission).
+[`docs/design/link-admission.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/design/link-admission.md); what is and is not protected:
+[`docs/security.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md#link-admission).
 
 ```js
 import { createLinkAdmission, createMeshNode } from '@johnhenry/browsermesh-apps'
@@ -504,8 +504,8 @@ the seam (the handler is yours).
 
 Opt in (off by default; without the option behaviour is unchanged and the realm package is never loaded). A **realm** is a
 membership domain: a signed descriptor names the roles, and an issuer-signed credential says a key holds one. A node hosts and
-joins ONE realm (one node per realm). Design: [`docs/design/realms.md`](../../docs/design/realms.md); what is and is not
-protected: [`docs/security.md`](../../docs/security.md#realms).
+joins ONE realm (one node per realm). Design: [`docs/design/realms.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/design/realms.md); what is and is not
+protected: [`docs/security.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md#realms).
 
 `@johnhenry/browsermesh-realm` is published on npm (0.1.x, a preview: the API may change before 1.0), but apps does not depend on it: it is an optional peer dependency,
 `import()`ed lazily when `realm` is given (a missing package fails with "the realm option needs
@@ -557,9 +557,9 @@ and `renew(podId, credentialText, { timeoutMs? })`, both resolving `{ ok: true, 
   persisted: after a restart peers present again.
 
 Built and tested: all of the above over a real wsh link (in-process pipe relay) and over real WebRTC, `meshctl realm` (in
-`browsermesh-meshctl`), and runnable coverage in [`examples/26-realm-admission.mjs`](../../examples/26-realm-admission.mjs)
-(the exchange step by step, with the lower-level pieces) and [`examples/28-tour.mjs`](../../examples/28-tour.mjs) (a realm in
-one app with ingress, egress, mcp, objects and meshctl; guide: [`examples/TOUR.md`](../../examples/TOUR.md)). Not built:
+`browsermesh-meshctl`), and runnable coverage in [`examples/26-realm-admission.mjs`](https://github.com/johnhenry/browsermesh/blob/main/examples/26-realm-admission.mjs)
+(the exchange step by step, with the lower-level pieces) and [`examples/28-tour.mjs`](https://github.com/johnhenry/browsermesh/blob/main/examples/28-tour.mjs) (a realm in
+one app with ingress, egress, mcp, objects and meshctl; guide: [`examples/TOUR.md`](https://github.com/johnhenry/browsermesh/blob/main/examples/TOUR.md)). Not built:
 tickets and admitters, federation, several realms on one node, live peer listing.
 
 Two things that are easy to miss:
@@ -1681,7 +1681,7 @@ actually writes through it today, from both sides of a placement.
 `createPodHostService()` is the gated, audited mesh service for **hosted
 pods** — pods running on a machine someone else operates ([issue
 #185](https://github.com/johnhenry/browsermesh/issues/185),
-[`docs/hosted-pods.md`](../../docs/hosted-pods.md)). It serves one
+[`docs/hosted-pods.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/hosted-pods.md)). It serves one
 lane-agnostic verb set:
 
 ```
@@ -1868,7 +1868,7 @@ scoring rather than by the `listPodHosts()` fallback (kept for registries that
 do not expose candidates).
 
 A runnable end-to-end walkthrough is
-[`examples/13-pod-host-service.mjs`](../../examples/13-pod-host-service.mjs).
+[`examples/13-pod-host-service.mjs`](https://github.com/johnhenry/browsermesh/blob/main/examples/13-pod-host-service.mjs).
 
 ## Pod supervisor
 
@@ -1879,7 +1879,7 @@ last row of the control-surface table, `restart` policy + `status`/`spawn`/
 reinvented:
 
 - **links** — parent/child pod relationships that cascade on drain (a
-  general form of [§7](../../docs/hosted-pods.md#7-identity-trust-and-what-hosting-cannot-promise)'s
+  general form of [§7](https://github.com/johnhenry/browsermesh/blob/main/docs/hosted-pods.md#7-identity-trust-and-what-hosting-cannot-promise)'s
   "hosted pods are child-role pods of the host").
 - **monitors** — be told when a pod you care about dies, without taking
   responsibility for it.
@@ -1933,9 +1933,9 @@ it didn't need) to cascade-drain every pod that host supervises before the
 pre-existing mesh-peer drain logic runs. `meshctl_supervise`/
 `meshctl_supervised` (`orchestrator.mjs`) are the LLM-tool and
 `meshctl supervise`/`meshctl supervised` the text-command projections —
-see [`packages/browsermesh-meshctl`'s README](../browsermesh-meshctl/README.md#supervision)
+see [`packages/browsermesh-meshctl`'s README](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-meshctl/README.md#supervision)
 for the external-CLI surface, and
-[`examples/16-supervised-hosted-pods.mjs`](../../examples/16-supervised-hosted-pods.mjs)
+[`examples/16-supervised-hosted-pods.mjs`](https://github.com/johnhenry/browsermesh/blob/main/examples/16-supervised-hosted-pods.mjs)
 for a runnable walkthrough (crash a pod twice, watch backoff and two
 restarts, then drain the parent with cascade).
 
@@ -2142,7 +2142,7 @@ in a browser bundle merely by being imported.
 
 A runnable end-to-end walkthrough of both transports against the same host
 is
-[`examples/14-pod-host-over-mesh-fetch.mjs`](../../examples/14-pod-host-over-mesh-fetch.mjs).
+[`examples/14-pod-host-over-mesh-fetch.mjs`](https://github.com/johnhenry/browsermesh/blob/main/examples/14-pod-host-over-mesh-fetch.mjs).
 
 ## Provenance
 

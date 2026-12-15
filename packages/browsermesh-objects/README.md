@@ -1,7 +1,7 @@
 # browsermesh-objects
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-objects.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-objects)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-objects.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-objects.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-objects/LICENSE)
 
 [wsh](https://github.com/johnhenry/wsh)'s remote-object layer (`@johnhenry/wsh/objects`: values, events,
 handles, one-way callbacks) over a browsermesh protocol channel. A pod exposes named roots; another pod reaches
@@ -10,7 +10,7 @@ offers, by path) and the host's `PeerRegistry` grants for the channel's verified
 per root and per action).
 
 Peer dependencies: `@johnhenry/wsh` `>=0.49.0` (the floor and the reason for it are in the
-[version table](../../docs/wsh-and-browsermesh.md#versions)) and
+[version table](https://github.com/johnhenry/browsermesh/blob/main/docs/wsh-and-browsermesh.md#versions)) and
 `@johnhenry/browsermesh-apps` `>=0.21.0` (the protocol channel and `createRootAuthorizer`).
 Nothing is served unless `exposeObjectsOnMesh` is called, and nothing is allowed without a grant.
 
@@ -24,7 +24,7 @@ Needs Node 26 or later. `@johnhenry/wsh` and `@johnhenry/browsermesh-apps` are p
 
 ## Quick start
 
-Two nodes in one process on a bus that stands in for a real transport (the longer version, with events, revocation and a stranger refused, is [`examples/19-wsh-objects-over-protocol-channel.mjs`](../../examples/19-wsh-objects-over-protocol-channel.mjs)). The host offers one root, and the client reads and calls it only because the host's registry granted it.
+Two nodes in one process on a bus that stands in for a real transport (the longer version, with events, revocation and a stranger refused, is [`examples/19-wsh-objects-over-protocol-channel.mjs`](https://github.com/johnhenry/browsermesh/blob/main/examples/19-wsh-objects-over-protocol-channel.mjs)). The host offers one root, and the client reads and calls it only because the host's registry granted it.
 
 ```js
 // runnable

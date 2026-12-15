@@ -1,7 +1,7 @@
 # browsermesh-mcp
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-mcp.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-mcp)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-mcp.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-mcp.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-mcp/LICENSE)
 
 A page's WebMCP tools (or any explicit list of tools) reachable from **another
 browser** over a browsermesh protocol channel, with no wsh relay in between.
@@ -10,8 +10,8 @@ The far side speaks plain MCP JSON-RPC, so an MCP client library can be pointed
 at the channel through a tiny transport; a small typed client is included. The
 tool bridge is wsh's (`@johnhenry/wsh/page`), peer-depended on; wsh has no
 dependency on browsermesh. Design and rules:
-[`docs/design/mcp-over-mesh.md`](../../docs/design/mcp-over-mesh.md); threat
-model: [`docs/security.md`](../../docs/security.md#mcp-across-the-mesh).
+[`docs/design/mcp-over-mesh.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/design/mcp-over-mesh.md); threat
+model: [`docs/security.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md#mcp-across-the-mesh).
 
 ## Install
 
@@ -23,7 +23,7 @@ Needs Node 26 or later. `@johnhenry/wsh` and `@johnhenry/browsermesh-apps` are p
 
 ## Quick start
 
-Two nodes in one process, joined by a bus that stands in for a real transport (see [`examples/23-mcp-tools-over-mesh.mjs`](../../examples/23-mcp-tools-over-mesh.mjs) for the longer version). The serving side offers one tool; the caller may list and call it only because the serving registry granted it.
+Two nodes in one process, joined by a bus that stands in for a real transport (see [`examples/23-mcp-tools-over-mesh.mjs`](https://github.com/johnhenry/browsermesh/blob/main/examples/23-mcp-tools-over-mesh.mjs) for the longer version). The serving side offers one tool; the caller may list and call it only because the serving registry granted it.
 
 ```js
 // runnable
@@ -147,7 +147,7 @@ Nothing new on the link: the protocol name is `mcp` (version 1) on the existing 
 plain MCP JSON-RPC 2.0 objects in the channel's own messages (wsh's `serveMcpOverDuplex`). A peer without
 protocol support answers `mesh.protocol.open` with -32601; one that does not serve `mcp` answers -32003. Peer
 dependencies: `@johnhenry/wsh` >=0.49.0 (the floor and the reason for it are in the
-[version table](../../docs/wsh-and-browsermesh.md#versions)) and `@johnhenry/browsermesh-apps`.
+[version table](https://github.com/johnhenry/browsermesh/blob/main/docs/wsh-and-browsermesh.md#versions)) and `@johnhenry/browsermesh-apps`.
 
 **MCP revisions.** The serving side speaks both eras on one channel (the 2026-07-28
 surface is added in this package, around wsh's handler, so no wsh release is needed):

@@ -1,7 +1,7 @@
 # browsermesh-transport
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-transport.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-transport)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-transport.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-transport.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-transport/LICENSE)
 
 WebSocket, WebRTC, WebTransport, relay, and streaming adapters for browsermesh.
 
@@ -295,8 +295,8 @@ relay can neither read nor alter it. A pod's Ed25519 key is its wsh identity
 and the pod id a peer claims must be the hash of the key wsh authenticated, so
 the sender of every message on a link is that key. **Off by default**; nothing
 changes for code that does not ask for it. Design and threat model:
-[`docs/design/wsh-peer-link.md`](../../docs/design/wsh-peer-link.md); what is and
-is not protected: [`docs/security.md`](../../docs/security.md).
+[`docs/design/wsh-peer-link.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/design/wsh-peer-link.md); what is and
+is not protected: [`docs/security.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md).
 
 Import the link code from `@johnhenry/browsermesh-transport/wsh` and install the optional peer,
 `npm install @johnhenry/wsh` (0.45 or later for links, 0.50 or later for the services; tested against 0.54.1 to 0.62.1; a link ends when it reads the peer's end of stream, so wsh 0.57's half-close rule, which keeps a half-closed gateway connection open until both sides have finished or five minutes pass, does not hold a link open). wsh 0.54 closes a host connection that has not logged in 60 s after the host accepted it. A host half waiting at a relay is accepted long before anyone pairs with it, so from wsh 0.54.1 the link and services accept each waiting half with `waitForPeer` (the half dials with `?paired=1` and wsh counts the 60 s from the relay's paired signal, or from the peer's first byte on a relay that predates the signal): a half that waits is not closed, and a peer that pairs and never logs in is. With an older wsh the hosts for those halves are created with `loginTimeoutMs: 0` instead (a mesh channel keeps wsh's 60 s default either way). It is
@@ -350,7 +350,7 @@ then takes an `admission` option, a seam with `admit({ peerKey, transport, prove
 Its link is not a peer: no `peer-up`, no `message`, nothing in `peers()`. Its frames go to the seam, and `channel.adopt()`
 promotes it into a normal link. A restricted verdict with no `admission` configured is a refusal (`no-admission`), and a
 dialler whose `mesh` endpoint is refused by policy opens `mesh-admission`. Design:
-[`docs/design/link-admission.md`](../../docs/design/link-admission.md).
+[`docs/design/link-admission.md`](https://github.com/johnhenry/browsermesh/blob/main/docs/design/link-admission.md).
 
 `authorize` is called as `authorize(peer, { restricted: true })`. The second argument is a capability flag meaning "this
 transport understands the restricted verdict", and `WshPeerLinks.supportsRestrictedAdmission` is `true`. An authorizer that

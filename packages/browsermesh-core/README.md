@@ -1,7 +1,7 @@
 # browsermesh-core
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-core.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-core)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-core.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-core.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-core/LICENSE)
 
 Identity, crypto, peer management, and trust primitives for browsermesh.
 

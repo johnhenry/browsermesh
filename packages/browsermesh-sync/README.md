@@ -1,7 +1,7 @@
 # browsermesh-sync
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-sync.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-sync)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-sync.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-sync.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-sync/LICENSE)
 
 CRDT sync engine, delta sync, file transfer, and real-time collaboration for browsermesh.
 

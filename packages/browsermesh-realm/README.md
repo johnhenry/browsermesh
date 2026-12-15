@@ -1,9 +1,9 @@
-# @johnhenry/browsermesh-realm
+# browsermesh-realm
 
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-realm.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-realm)
-[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-realm.svg)](LICENSE)
+[![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-realm.svg)](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-realm/LICENSE)
 
-The pure-logic core of **realms** (design: [docs/design/realms.md](../../docs/design/realms.md)): signed realm descriptors,
+The pure-logic core of **realms** (design: [docs/design/realms.md](https://github.com/johnhenry/browsermesh/blob/main/docs/design/realms.md)): signed realm descriptors,
 root rotation, roles, issuer-signed credentials, and the issuer ledger.
 
 **Status: a preview, published to npm as 0.1.x.** The API may still change before 1.0. Tickets, admitters, federation and live peer listing are not built (see "Not here" below).
@@ -193,7 +193,7 @@ realm.
 ## Security stance and limits
 
 - Nothing here enforces a realm by itself: a host must opt in (`createMeshNode({ realm })`) and list the realm id and, per role,
-  the scopes it will honour in its `realmPolicy`. See [docs/security.md](../../docs/security.md), "Realms".
+  the scopes it will honour in its `realmPolicy`. See [docs/security.md](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md), "Realms".
 - Every verifier takes hostile input and returns `{ ok: false, reason }` rather than throwing; sizes, chain length, frame counts
   and adoption rate are capped (options: `now`, `skew` (max 300 s), `tracker`, `limits` on the descriptor store, `timeoutMs` on the prover).
 - Grants are in memory and lost on restart; revocation is by serial in the descriptor, expiry or an epoch bump; one realm per node.
