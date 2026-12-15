@@ -3,19 +3,78 @@
 [![CI](https://github.com/johnhenry/browsermesh/actions/workflows/ci.yml/badge.svg)](https://github.com/johnhenry/browsermesh/actions/workflows/ci.yml)
 [![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-primitives.svg)](LICENSE)
 
-Full documentation: [opensource.johnhenry.me/browsermesh](https://opensource.johnhenry.me/browsermesh/)
+Peer-to-peer mesh networking for browsers and Node: pods with Ed25519 identities find each other, link over WebRTC,
+WebSocket or a sealed [wsh](https://github.com/johnhenry/wsh) session, and share state, files, tools and network access
+under grants the holder of a resource writes. It is 17 npm packages, versioned independently; take only the ones you
+need.
 
-Documentation index: [`docs/README.md`](docs/README.md). wsh and browsermesh together: [`docs/wsh-and-browsermesh.md`](docs/wsh-and-browsermesh.md).
+Documentation: [opensource.johnhenry.me/browsermesh](https://opensource.johnhenry.me/browsermesh/), and the index in
+[`docs/README.md`](docs/README.md). Start with [`docs/getting-started.md`](docs/getting-started.md) and
+[`docs/concepts.md`](docs/concepts.md).
 
-Design docs: [`docs/hosted-pods.md`](docs/hosted-pods.md) — running `Pod` outside the browser in V8 isolates and Firecracker microVMs (tracks [#185](https://github.com/johnhenry/browsermesh/issues/185)).
+## Install
 
-Peer-to-peer mesh networking for browser environments: cryptographic
-identity, CRDTs, capabilities and trust (`@johnhenry/browsermesh-primitives`),
-a BSD-socket-style virtual network layer
-(`@johnhenry/browsermesh-netway`), a Pod base class for execution contexts
-(`@johnhenry/browsermesh-pod`), and the higher-level building blocks —
-identity/keyring, transport multiplexing, state sync, discovery, and app
-runtime — that sit on top of them.
+Node 26 or later, or a current browser. Packages are ES modules and ship source, so there is no build step.
+
+```bash
+npm install @johnhenry/browsermesh-pod @johnhenry/browsermesh-primitives
+```
+
+`browsermesh-pod` needs `browsermesh-primitives` as a peer; most other packages name their peers in their own README.
+Install the packages from "Which package do I need" below.
+
+## Quick start
+
+Two pods boot on a shared in-process bus, find each other with the real discovery handshake, and one sends the other a
+message. Swap the bus for a `WebSocketTransport`, a `BroadcastChannelTransport` or a `browsermesh-transport` link to run
+it across tabs or machines.
+
+```js
+// runnable
+import { Pod, EventEmitterTransport } from '@johnhenry/browsermesh-pod'
+
+// An in-process bus stands in for a real transport, so this runs in Node.
+const bus = EventEmitterTransport.createBus()
+const alice = new Pod()
+const bob = new Pod()
+await alice.boot({ transport: new EventEmitterTransport(bus), discoveryTimeout: 200 })
+await bob.boot({ transport: new EventEmitterTransport(bus), discoveryTimeout: 200 })
+
+// Boot ran the HELLO/HELLO_ACK handshake, so each pod knows the other.
+console.log(alice.peers.has(bob.podId)) // true
+
+bob.on('message', (msg) => {
+  console.log(msg.payload.text) // hello from alice
+  alice.shutdown()
+  bob.shutdown()
+})
+alice.send(bob.podId, { text: 'hello from alice' })
+```
+
+This is [`examples/02-two-pods-discover-and-message.mjs`](examples/02-two-pods-discover-and-message.mjs) without its
+assertions. [`docs/getting-started.md`](docs/getting-started.md) goes on from here, and
+[`docs/concepts.md`](docs/concepts.md) defines pod, pod id, link, mesh node, grant and the other terms.
+
+## Which package do I need
+
+| I want to | Install | Start at |
+| --- | --- | --- |
+| Sign messages, or give a context an identity | `browsermesh-primitives` | [README](packages/browsermesh-primitives/README.md) |
+| Have two tabs, workers or processes find each other and talk | `browsermesh-pod` (and `browsermesh-primitives`) | [README](packages/browsermesh-pod/README.md) |
+| Link two nodes over WebRTC or WebSocket, or end to end over wsh | `browsermesh-transport` | [README](packages/browsermesh-transport/README.md) |
+| Run a whole mesh node (peers, trust, services) with one call | `browsermesh-apps` (`createMeshNode()`) | [README](packages/browsermesh-apps/README.md) |
+| Keep state in sync between peers | `browsermesh-sync` | [README](packages/browsermesh-sync/README.md) |
+| Open sockets and streams between peers | `browsermesh-netway` | [README](packages/browsermesh-netway/README.md) |
+| Answer real HTTP requests with a pod | `browsermesh-ingress` | [README](packages/browsermesh-ingress/README.md) |
+| Let a pod lend its network (TCP, UDP, fetch, name lookups) to peers | `browsermesh-egress` | [README](packages/browsermesh-egress/README.md) |
+| Serve a page's tools, or objects, to another pod | `browsermesh-mcp`, `browsermesh-objects` | [mcp](packages/browsermesh-mcp/README.md), [objects](packages/browsermesh-objects/README.md) |
+| Run and control pods outside a browser | `browsermesh-meshctl` (CLI), `browsermesh-apps` | [meshctl](packages/browsermesh-meshctl/README.md), [hosted pods](docs/hosted-pods.md) |
+| Say who belongs to a mesh, with signed credentials | `browsermesh-realm` | [README](packages/browsermesh-realm/README.md) |
+| Put a pod-backed workspace on a web page | `browsermesh-embed` | [README](packages/browsermesh-embed/README.md) |
+
+The other packages are the layers these sit on: `browsermesh-core` (identity and peer management),
+`browsermesh-discovery`, `browsermesh-kernel` (tenants, capabilities, resource tables) and `browsermesh-priority-mux`.
+The full list is the next section.
 
 ## Packages
 
@@ -58,32 +117,6 @@ The wsh link is a mesh link carried on a sealed, key-authenticated
 [`docs/migration-wsh-peer-link.md`](docs/migration-wsh-peer-link.md). Example:
 `npm run example:18`.
 
-## Development
-
-npm workspaces + Turborepo. No build step — every package ships plain ESM
-source (`main`/`exports` point directly at `src/index.mjs`).
-
-```bash
-npm install
-npm test          # turbo run test across all packages
-npm run examples  # run the runnable examples/ (see examples/README.md)
-npm run test:browser  # the mesh in a real browser (Playwright; see tests/browser/README.md)
-```
-
-`test:browser` needs a browser once: `npx playwright install --with-deps chromium`.
-
-## Releasing
-
-Main is the release branch. Add a changeset with each change that should ship
-(`npx changeset`). On every push to `main`, `changesets/action` opens or updates
-a `chore: version packages` PR; merging it runs `scripts/staggered-publish.sh`,
-which publishes each workspace in dependency order (versions already on npm are
-skipped), and the action then pushes a tag and creates a GitHub Release per
-published package. Pushes with no pending changesets publish nothing. Do not
-create tags or GitHub Releases by hand: no workflow listens for them. To re-run
-a partial publish, use "Run workflow" on `release.yml` (Actions tab) against
-`main`. `ci.yml`'s `workflow-lint` job keeps the publish workflow on this model.
-
 ## Examples
 
 [`examples/`](examples/) has 28 self-contained, runnable demonstrations, in
@@ -94,7 +127,7 @@ convergence), then the mesh services built on them (relay, fetch and
 WebSocket over a mesh, cloud storage, KV, agent tool calling), hosted pods,
 the protocol channel and wsh peer link, and HTTP ingress and network egress, and a tour that wires the newer
 packages together in one app ([`examples/TOUR.md`](examples/TOUR.md)).
-Run one with `npm run example:01` (etc.), or all of them, in order, with
+Run one with `npm run example:01` to `npm run example:28`, or all of them, in order, with
 `npm run examples`; `examples/README.md` says what each covers.
 
 ## Honest limitations
@@ -121,26 +154,52 @@ Run one with `npm run example:01` (etc.), or all of them, in order, with
   behavior and is a stated, permanent limitation, not a backlog item. See
   `packages/browsermesh-apps/docs/building-mesh-services.md` §7.
 
-## Family
+## Development
 
-browsermesh isn't just a standalone mesh-networking stack -- two of its
-foundational packages are also consumed directly by a sibling repo outside
-this monorepo, as a drop-in transport upgrade.
+npm workspaces + Turborepo. No build step — every package ships plain ESM
+source (`main`/`exports` point directly at `src/index.mjs`).
 
-- **[`@johnhenry/dialback`](https://github.com/johnhenry/dialback)** --
-  dialback's built-in transport is a WebSocket plus one shared secret string.
-  Its optional `dialback/browsermesh` module swaps that for real, per-agent
-  Ed25519 identity, built directly on this monorepo's
-  [`@johnhenry/browsermesh-netway`](packages/browsermesh-netway) (virtual
-  networking: `StreamSocket`/`VirtualNetwork`/`Listener`) and
-  [`@johnhenry/browsermesh-primitives`](packages/browsermesh-primitives)
-  (`PodIdentity`, an Ed25519 keypair). Both are declared as optional
-  `peerDependencies` on dialback's side -- requiring plain `dialback` never
-  touches either package.
+```bash
+npm install
+npm test          # turbo run test across all packages
+npm run examples  # run the runnable examples/ (see examples/README.md)
+npm run test:browser  # the mesh in a real browser (Playwright; see tests/browser/README.md)
+```
+
+`test:browser` needs a browser once: `npx playwright install --with-deps chromium`.
+
+## Releasing
+
+Main is the release branch. Add a changeset with each change that should ship
+(`npx changeset`). On every push to `main`, `changesets/action` opens or updates
+a `chore: version packages` PR; merging it runs `scripts/staggered-publish.sh`,
+which publishes each workspace in dependency order (versions already on npm are
+skipped), and the action then pushes a tag and creates a GitHub Release per
+published package. Pushes with no pending changesets publish nothing. Do not
+create tags or GitHub Releases by hand: no workflow listens for them. To re-run
+a partial publish, use "Run workflow" on `release.yml` (Actions tab) against
+`main`. `ci.yml`'s `workflow-lint` job keeps the publish workflow on this model.
+
+## Related projects
+
+- [**wsh**](https://opensource.johnhenry.me/wsh/): authenticated, capability-scoped remote access to a machine or a
+  page over WebTransport or WebSocket. The sealed wsh link, `browsermesh-objects`, `browsermesh-mcp` and others build on
+  it; see [`docs/wsh-and-browsermesh.md`](docs/wsh-and-browsermesh.md).
+- [**browsermesh-servers**](https://github.com/johnhenry/browsermesh-servers): the signalling and relay servers the
+  WebSocket and WebRTC transports connect to; it also serves wsh's pipe relay.
+- [**dialback**](https://opensource.johnhenry.me/dialback/): a WebSocket HTTP proxy agent. Its optional
+  `dialback/browsermesh` module replaces its shared-secret transport with per-agent Ed25519 identity, built on
+  [`browsermesh-netway`](packages/browsermesh-netway) and [`browsermesh-primitives`](packages/browsermesh-primitives)
+  (both optional peers on its side).
+- [**keyvault**](https://github.com/johnhenry/keyvault): a WebCrypto key vault that turns a human secret into keys and
+  seals small secrets with them.
+- [**andbox**](https://opensource.johnhenry.me/andbox/): a sandboxed JavaScript runtime with Worker isolation, RPC and
+  timeouts.
+- [**raijin**](https://opensource.johnhenry.me/raijin/): a browser-native mesh rollup framework; it shares the
+  `sign`/`verify` argument order with `browsermesh-primitives`.
 
 ## Provenance
 
-This repo consolidates 11 previously-scattered packages into one family,
-following the `@johnhenry/*` scope-migration convention (imported packages
-restart their version at `0.0.0`). See each package's own README for its
-specific prior-publish history.
+The 11 packages this repository started with were previously scattered over separate repositories; they follow the
+`@johnhenry/*` scope-migration convention (imported packages restart their version at `0.0.0`). See each package's own
+README for its specific prior-publish history.
