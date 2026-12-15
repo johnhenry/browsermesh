@@ -4,8 +4,12 @@
   "description": "Capability-secure browser microkernel with resource handles, IPC, tracing, and chaos engineering",
   "type": "module",
   "main": "src/index.mjs",
+  "types": "./src/index.d.ts",
   "exports": {
-    ".": "./src/index.mjs"
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    }
   },
   "files": [
     "src/",

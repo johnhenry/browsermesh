@@ -13,16 +13,15 @@ Pods automatically generate an Ed25519 cryptographic identity, detect their exec
 
 - [Why this exists](#why-this-exists)
 - [Used by](#used-by)
-- [Provenance](#provenance)
 - [Install](#install)
-- [Quick Start](#quick-start)
-- [Boot Sequence](#boot-sequence)
-- [Boot Options](#boot-options)
+- [Quick start](#quick-start)
+- [Boot sequence](#boot-sequence)
+- [Boot options](#boot-options)
 - [API](#api)
   - [Getters](#getters)
   - [Methods](#methods)
   - [Events](#events)
-  - [Subclass Hooks](#subclass-hooks)
+  - [Subclass hooks](#subclass-hooks)
 - [Runtime Convenience Functions](#runtime-convenience-functions)
 - [Pod Kinds](#pod-kinds)
 - [Capabilities](#capabilities)
@@ -33,7 +32,8 @@ Pods automatically generate an Ed25519 cryptographic identity, detect their exec
 - [Pod host protocol](#pod-host-protocol)
   - [Browser lane drivers](#browser-lane-drivers)
 - [InjectedPod](#injectedpod)
-- [Peer Dependency](#peer-dependency)
+- [TypeScript](#typescript)
+- [Provenance](#provenance)
 - [License](#license)
 
 ## Why this exists
@@ -44,45 +44,43 @@ A mesh needs *something* to be the addressable unit -- the thing with an identit
 
 `@johnhenry/browsermesh-embed`'s `EmbeddedPod` extends `Pod` directly, layering a `sendMessage`/message-log widget on top of the same boot sequence and peer discovery this package provides -- see that package's README for what it adds.
 
-## Provenance
-
-Previously maintained as an independent, standalone repository and published to npm, unscoped, as `browsermesh-pod@0.2.1` (initial release `0.1.0`, 2026-03-15), with its own CI already wired up (tests, CodeQL, dependency review). Imported into the `@johnhenry/browsermesh` monorepo via `git subtree` -- preserving its full commit history -- and rescoped to `@johnhenry/browsermesh-pod`; the version restarts at `0.0.0` per family convention.
-
 ## Install
 
 ```bash
 npm install @johnhenry/browsermesh-pod @johnhenry/browsermesh-primitives
 ```
 
-`browsermesh-primitives` is a peer dependency (provides Ed25519 identity generation).
+`browsermesh-primitives` is a peer dependency: it provides the Ed25519 identity (`PodIdentity`), so install it alongside.
 
-## Quick Start
+## Quick start
 
 ```js
-import { Pod } from '@johnhenry/browsermesh-pod'
+// runnable
+import { Pod, EventEmitterTransport } from '@johnhenry/browsermesh-pod'
 
-const pod = new Pod()
-await pod.boot()
+// In a browser a Pod finds same-origin peers over BroadcastChannel by
+// itself. Elsewhere you hand it a transport: here, an in-process bus.
+const bus = EventEmitterTransport.createBus()
 
-console.log(pod.podId)      // base64url Ed25519 public key hash
-console.log(pod.kind)        // 'window', 'worker', 'iframe', etc.
-console.log(pod.role)        // 'autonomous', 'peer', or 'child'
-console.log(pod.peers.size)  // number of discovered peers
+const alice = new Pod()
+const bob = new Pod()
+await alice.boot({ transport: new EventEmitterTransport(bus), discoveryTimeout: 200 })
+await bob.boot({ transport: new EventEmitterTransport(bus), discoveryTimeout: 200 })
 
-pod.on('message', (msg) => {
-  console.log('Received:', msg.payload)
-})
+console.log(alice.podId)           // base64url hash of alice's Ed25519 public key
+console.log(alice.kind, alice.role) // execution context and role
+console.log(alice.peers.has(bob.podId)) // true: discovered during boot
 
-// Send to a specific peer
-pod.send(otherPodId, { text: 'hello' })
+bob.on('message', (msg) => console.log('bob received:', msg.payload))
+alice.send(bob.podId, { text: 'hello' }) // to one peer
+// alice.broadcast({ text: 'hello everyone' }) // to all peers
 
-// Broadcast to all peers
-pod.broadcast({ text: 'hello everyone' })
-
-await pod.shutdown()
+await new Promise((resolve) => setTimeout(resolve, 50))
+await alice.shutdown()
+await bob.shutdown()
 ```
 
-## Boot Sequence
+## Boot sequence
 
 The 6-phase boot sequence runs automatically when you call `pod.boot()`:
 
@@ -97,7 +95,7 @@ The 6-phase boot sequence runs automatically when you call `pod.boot()`:
 
 State transitions: `idle -> booting -> ready -> shutdown`
 
-## Boot Options
+## Boot options
 
 ```js
 await pod.boot({
@@ -151,7 +149,7 @@ await pod.boot({
 | `peer:lost` | `{ podId }` | Peer departed |
 | `message` | `{ type, from, to, payload, ts }` | Incoming message |
 
-### Subclass Hooks
+### Subclass hooks
 
 | Hook | Phase | Description |
 |------|-------|-------------|
@@ -830,13 +828,13 @@ console.log(pod.pageContext)    // { url, title, origin, favicon }
 console.log(pod.extractText())  // visible page text
 ```
 
-## Peer Dependency
+## TypeScript
 
-This package requires `browsermesh-primitives` as a peer dependency for Ed25519 identity generation (`PodIdentity`). Install it alongside:
+Ships declarations for both entry points: `types` points at `src/index.d.ts`, and `./node-runtimes` has `src/node-runtimes.d.ts`.
 
-```bash
-npm install @johnhenry/browsermesh-pod @johnhenry/browsermesh-primitives
-```
+## Provenance
+
+Previously maintained as an independent, standalone repository and published to npm, unscoped, as `browsermesh-pod@0.2.1` (initial release `0.1.0`, 2026-03-15), with its own CI already wired up (tests, CodeQL, dependency review). Imported into the `@johnhenry/browsermesh` monorepo via `git subtree` -- preserving its full commit history -- and rescoped to `@johnhenry/browsermesh-pod`; the version restarts at `0.0.0` per family convention.
 
 ## License
 

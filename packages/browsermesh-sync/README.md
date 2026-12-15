@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-sync.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-sync)
 [![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-sync.svg)](LICENSE)
 
-CRDT sync engine, delta sync, file transfer, and real-time collaboration for BrowserMesh.
+CRDT sync engine, delta sync, file transfer, and real-time collaboration for browsermesh.
 
 ## Why this exists
 
@@ -13,12 +13,40 @@ CRDT sync engine, delta sync, file transfer, and real-time collaboration for Bro
 
 `@johnhenry/browsermesh-apps` requires this package as a non-optional peer (unlike `browsermesh-core`/`browsermesh-transport`/`browsermesh-discovery`, which are optional there) -- it's load-bearing, not an add-on. `MeshSyncEngine`/`InMemorySyncStorage` back `mesh-sync.mjs` and `mesh-kv.mjs`'s replicated key-value store; `ChunkStore` backs `mesh-torrent.mjs` and `peer-ipfs.mjs`'s content-addressed chunk storage; and `IndexedDBChunkStore`/`IndexedDBSyncStorage` (this package's durable, browser-persisted storage adapters) back `cloud-storage-backend.mjs` and `manifest-sync.mjs`, the storage layer underneath `browsermesh-apps`'s `CloudStorage` SDK.
 
-## Provenance
+## Install
 
-Extracted from a private monorepo (previously `packages/browsermesh-sync`), where it was manually published to npm, unscoped, as `browsermesh-sync@0.1.0` (2026-07-17) with no CI ever automating that publish. This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
+```bash
+npm install @johnhenry/browsermesh-sync @johnhenry/browsermesh-primitives
+```
 
+## Quick start
 
-## Modules
+Two engines edit the same document, then merge each other's state:
+
+```js
+// runnable
+import { MeshSyncEngine } from '@johnhenry/browsermesh-sync'
+
+const a = new MeshSyncEngine({ nodeId: 'node-a' })
+const b = new MeshSyncEngine({ nodeId: 'node-b' })
+
+// Both sides create the document; each edits it independently.
+a.create('config', 'lww-map')
+b.create('config', 'lww-map')
+a.update('config', (map) => map.set('theme', 'dark', Date.now(), 'node-a'))
+b.update('config', (map) => map.set('lang', 'en', Date.now(), 'node-b'))
+
+// prepareSyncPayload() is plain JSON: send it over any transport.
+b.merge('config', a.prepareSyncPayload('config'))
+a.merge('config', b.prepareSyncPayload('config'))
+
+console.log(a.getState('config')) // { lang: 'en', theme: 'dark' }
+console.log(JSON.stringify(b.getState('config')) === JSON.stringify(a.getState('config'))) // true
+```
+
+## API
+
+The package exports these modules, all re-exported from the package root:
 
 | Module | Key Exports |
 |--------|-------------|
@@ -31,7 +59,7 @@ Extracted from a private monorepo (previously `packages/browsermesh-sync`), wher
 | collab-bridge | `CollabBridge`, `CollabManager` |
 | memory-sync | `AgentMemorySync`, `MemoryEntry`, `ConflictEntry` |
 
-## IPFS CIDv1 / UnixFS addressing (opt-in)
+### IPFS CIDv1 / UnixFS addressing (opt-in)
 
 `ChunkStore.computeCid(data)` still returns a SHA-256 hex digest by default.
 For real IPFS addresses (CIDv1, sha2-256, base32, raw leaves, dag-pb/UnixFS):
@@ -46,17 +74,13 @@ Output matches `ipfs add -r --cid-version=1 --raw-leaves` (256 KiB fixed
 chunks, balanced layout, 174 links max). Directories needing HAMT sharding
 (serialized node over 256 KiB) are rejected.
 
-## Install
+## TypeScript
 
-```bash
-npm install @johnhenry/browsermesh-sync @johnhenry/browsermesh-primitives
-```
+No bundled declarations: the package has no `types` entry, so TypeScript reports the module as untyped (implicit `any`) unless you declare it yourself.
 
-## Usage
+## Provenance
 
-```js
-import { MeshSyncEngine, MeshFileTransfer, CollabSession } from '@johnhenry/browsermesh-sync';
-```
+Extracted from an earlier monorepo, where it was published to npm unscoped as `browsermesh-sync@0.1.0` (2026-07-17). This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
 
 ## License
 

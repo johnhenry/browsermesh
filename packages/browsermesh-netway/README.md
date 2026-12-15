@@ -16,10 +16,6 @@ Browsers give code no raw sockets and no uniform way to say "this piece of code 
 - `@johnhenry/browsermesh-kernel`'s `Kernel#networkFor()` is the wired entry point: it wraps a caller-supplied network object (in practice, a `VirtualNetwork`) in a `ScopedNetwork` and hands it to sandboxed tenant code as `caps.net` -- `kernel.mjs`/`caps.mjs` have no static import of this package, so any object shaped like `VirtualNetwork` works, but `browsermesh-netway`'s own `VirtualNetwork`/`ScopedNetwork` are what satisfy that shape in practice.
 - `@johnhenry/browsermesh-apps` type-annotates several internals (`CloudStorageBackend`'s private local socket, `MeshRelayHost`/`MeshRelayBackend`) against this package's `VirtualNetwork`/`StreamSocket`/`Backend` types and tunnels real TCP-shaped traffic (e.g. an S3-compatible emulator) through a `GatewayBackend` -- but always receives the network instance from its caller rather than constructing or importing one itself.
 
-## Provenance
-
-Previously maintained as an independent, standalone repository and published to npm, unscoped, as `browsermesh-netway@0.1.1` (initial release `0.1.0`, 2026-03-15), with its own CI already wired up (tests, CodeQL, dependency review). Imported into the `@johnhenry/browsermesh` monorepo via `git subtree` -- preserving its full commit history -- and rescoped to `@johnhenry/browsermesh-netway`; the version restarts at `0.0.0` per family convention.
-
 ## Install
 
 ```bash
@@ -34,9 +30,10 @@ Or via CDN:
 </script>
 ```
 
-## Quick Start
+## Quick start
 
 ```js
+// runnable
 import { VirtualNetwork, CAPABILITY } from '@johnhenry/browsermesh-netway';
 
 // Create a network (comes with in-memory loopback for mem:// and loop://)
@@ -49,16 +46,19 @@ const server   = await listener.accept();
 
 await client.write(new TextEncoder().encode('hello'));
 const chunk = await server.read(); // Uint8Array: "hello"
+console.log(new TextDecoder().decode(chunk));
 
 // Scoped policy enforcement
 const sandbox = net.scope({ capabilities: [CAPABILITY.LOOPBACK] });
 await sandbox.connect('mem://localhost:8080'); // allowed
-// sandbox.connect('tcp://example.com:80');    // throws PolicyDeniedError
+await sandbox.connect('tcp://example.com:80').catch((err) => {
+  console.log(err.name) // PolicyDeniedError
+})
 
 await net.close();
 ```
 
-## API Overview
+## API
 
 ### Constants & Errors
 
@@ -153,6 +153,14 @@ is tested (a datagram reaches a real UDP socket).
 
 - `VirtualNetwork` -- top-level facade composing all of the above
 - `ScopedNetwork` -- capability-restricted view of a `VirtualNetwork`
+
+## TypeScript
+
+Ships declarations: `types` points at `src/index.d.ts`.
+
+## Provenance
+
+Previously maintained as an independent, standalone repository and published to npm, unscoped, as `browsermesh-netway@0.1.1` (initial release `0.1.0`, 2026-03-15), with its own CI already wired up (tests, CodeQL, dependency review). Imported into the `@johnhenry/browsermesh` monorepo via `git subtree` -- preserving its full commit history -- and rescoped to `@johnhenry/browsermesh-netway`; the version restarts at `0.0.0` per family convention.
 
 ## License
 

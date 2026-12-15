@@ -7,9 +7,45 @@ Capability-secure browser microkernel: resource handles, ByteStreams, IPC,
 service mesh, structured tracing, chaos engineering, and tenant isolation —
 zero npm dependencies, pure ES modules.
 
-## Provenance
+## Install
 
-Extracted from a private monorepo (previously `packages/browsermesh-kernel`), where it was manually published to npm, unscoped, as `browsermesh-kernel@0.1.0` (2026-07-17) with no CI ever automating that publish. This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
+```bash
+npm install @johnhenry/browsermesh-kernel
+```
+
+## Quick start
+
+```js
+// runnable
+import { Kernel, KERNEL_CAP, requireCap } from '@johnhenry/browsermesh-kernel'
+
+const kernel = new Kernel()
+
+// Two tenants with different grants.
+const trusted = kernel.createTenant({ capabilities: [KERNEL_CAP.CLOCK, KERNEL_CAP.RNG] })
+const restricted = kernel.createTenant({ capabilities: [KERNEL_CAP.RNG] })
+
+requireCap(trusted.caps, KERNEL_CAP.CLOCK) // granted: returns
+try {
+  requireCap(restricted.caps, KERNEL_CAP.CLOCK)
+} catch (err) {
+  console.log(err.name) // CapabilityDeniedError
+}
+
+// Resources are handles owned by a tenant. A tenant-scoped view refuses
+// handles that belong to someone else.
+const handle = kernel.resources.allocate('note', { text: 'hello' }, trusted.id)
+console.log(kernel.resourcesFor(trusted.id).get(handle).value) // { text: 'hello' }
+try {
+  kernel.resourcesFor(restricted.id).get(handle)
+} catch (err) {
+  console.log(err.name) // ResourceOwnershipError
+}
+
+kernel.destroyTenant(trusted.id)
+kernel.destroyTenant(restricted.id)
+kernel.close()
+```
 
 ## Cross-package relationship
 
@@ -18,8 +54,9 @@ Extracted from a private monorepo (previously `packages/browsermesh-kernel`), wh
 - `Kernel#networkFor()` accepts any object shaped like `@johnhenry/browsermesh-netway`'s `VirtualNetwork` and wraps it in a `ScopedNetwork` to hand a sandboxed tenant its `caps.net` view -- a real, wired integration point, but one that works with any conforming object, not specifically `browsermesh-netway`'s class.
 - `@johnhenry/browsermesh-apps`'s `kernel-mesh.mjs` lazily `import()`s this package's `Kernel` at runtime (an optional peer) to gate a tenant's mesh capability (`caps.mesh`) behind kernel-enforced permissions, composable alongside sync and mesh-relay on the same `PeerNode` -- see `browsermesh-apps`'s README, "Putting it all together."
 
+## API
 
-## Modules
+The package exports these modules, all re-exported from the package root:
 
 | Module | Key Exports |
 |--------|-------------|
@@ -37,45 +74,15 @@ Extracted from a private monorepo (previously `packages/browsermesh-kernel`), wh
 | signal / stdio | `SIGNAL`, `SignalController` (TERM/INT/HUP + `AbortSignal`), `Stdio` |
 | kernel | `Kernel` — the facade tying every subsystem together |
 
-## Install
+## TypeScript
 
-```bash
-npm install @johnhenry/browsermesh-kernel
-```
+Ships declarations: `types` points at `src/index.d.ts`.
 
-## Usage
+## Provenance
 
-```js
-import { Kernel, KERNEL_CAP } from '@johnhenry/browsermesh-kernel'
+Extracted from an earlier monorepo, where it was published to npm unscoped as `browsermesh-kernel@0.1.0` (2026-07-17). This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
 
-const kernel = new Kernel()
-
-// Create a tenant with scoped capabilities
-const tenant = kernel.createTenant({
-  capabilities: [KERNEL_CAP.CLOCK, KERNEL_CAP.IPC, KERNEL_CAP.STDIO],
-  env: { MODE: 'sandbox' },
-})
-
-// Use kernel subsystems
-const handle = kernel.resources.allocate('stream', myStream, tenant.id)
-kernel.tracer.emit({ type: 'custom', tenant: tenant.id })
-
-// Tenant-scoped resource access: get/getTyped/drop are bound to tenant.id and
-// throw ResourceOwnershipError if the handle belongs to a different tenant.
-const myResources = kernel.resourcesFor(tenant.id)
-myResources.get(handle)
-
-// Clean up
-kernel.destroyTenant(tenant.id)
-kernel.close()
-```
-
-## Origin
-
-Extracted from a private browser agent workspace, where it underpins workspace tenants, shell pipes, MCP
-service registration, provider cost tracing, sandboxed code execution, and
-daemon IPC — all as opt-in hooks in the host application that are
-no-ops when the kernel isn't active.
+In its original host application it underpinned workspace tenants, shell pipes, MCP service registration, provider cost tracing, sandboxed code execution and daemon IPC, all as opt-in hooks that are no-ops when the kernel is not active.
 
 ## License
 

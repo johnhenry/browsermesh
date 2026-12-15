@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-discovery.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-discovery)
 [![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-discovery.svg)](LICENSE)
 
-DHT, peer discovery, naming, swarm coordination, and stealth networking for BrowserMesh.
+DHT, peer discovery, naming, swarm coordination, and stealth networking for browsermesh.
 
 ## Why this exists
 
@@ -13,37 +13,37 @@ Identity (`browsermesh-primitives`/`browsermesh-core`) answers "who is this peer
 
 `@johnhenry/browsermesh-apps` treats this package as an optional peer: `mesh-bootstrap.mjs` lazily `import()`s it to wire a real DHT-backed discovery strategy into `createMeshNode()` (`mesh-dht.mjs`), and `serverless-fetch.mjs`'s `MeshFetchRouter` reuses this package's `parseMeshRequest()` directly to route `mesh://` URLs. Neither is a hard requirement -- `createMeshNode()` works with no discovery strategy at all, or with a caller-supplied one.
 
-## Provenance
-
-Extracted from a private monorepo (previously `packages/browsermesh-discovery`), where it was manually published to npm, unscoped, as `browsermesh-discovery@0.1.0` (2026-07-17) with no CI ever automating that publish. This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
-
-
-## Modules
-
-| Module | Key Exports |
-|--------|-------------|
-| dht | `DhtNode`, `RoutingTable`, `KBucket`, `GossipProtocol` |
-| discovery | `DiscoveryManager`, `DiscoveryStrategy`, `ServiceDirectory`, `BroadcastChannelStrategy` |
-| naming | `MeshNameResolver`, `NameRecord`, `parseMeshUri` |
-| swarm | `SwarmCoordinator`, `LeaderElection`, `TaskDistributor`, `SwimMembership` |
-| sw-routing | `MeshFetchRouter`, `parseMeshRequest` |
-| stealth | `StealthAgent`, `ShardDistributor`, `ShardCollector` |
-| owned stores (opt-in) | `signDhtStore`, `verifyDhtStore`, `deriveWriteSigner`, `canonicalJson`, `classifyStoreKey`, `DHT_STORE_REFUSALS` |
-| shard parity (opt-in, format 3) | `rsEncode`, `rsDecode`, `ParityError`, `MAX_RS_SHARDS`, `stealthShardChecksum` |
-| share release (opt-in) | `createShareHolder`, `requestShareRelease`, `createReleaseRequest`, `createReleaseResponse`, `stealthReleaseChannel`, `stealthReleaseTag`, `RELEASE_REFUSALS` |
-| stealth threshold (opt-in) | `dealStealthShares`, `reconstructStealthSecret`, `verifyStealthShare`, `thresholdEpochKeys`, `stealthEpochKeyId`, `stealthShareSigningBytes` |
-
 ## Install
 
 ```bash
 npm install @johnhenry/browsermesh-discovery @johnhenry/browsermesh-primitives
 ```
 
-## Usage
+## Quick start
+
+Two DHT nodes joined by an in-process wire: one stores a value and the other reads it back.
 
 ```js
-import { DhtNode, DiscoveryManager, SwarmCoordinator } from '@johnhenry/browsermesh-discovery';
+// runnable
+import { DhtNode } from '@johnhenry/browsermesh-discovery'
+
+// The wire is yours: here, delivery is a function call.
+const nodes = new Map()
+const sendFn = (from) => (to, msg) => { nodes.get(to).handleMessage(from, msg) }
+
+for (const id of ['node-a', 'node-b']) {
+  nodes.set(id, new DhtNode({ localId: id, sendFn: sendFn(id) }))
+}
+nodes.get('node-a').bootstrap([{ podId: 'node-b' }])
+nodes.get('node-b').bootstrap([{ podId: 'node-a' }])
+
+// node-a stores a record; it replicates to node-b.
+await nodes.get('node-a').store('greeting', { text: 'hello' })
+
+console.log(nodes.get('node-b').findValue('greeting')) // { found: true, value: { text: 'hello' } }
 ```
+
+For pluggable discovery (`DiscoveryManager`), swarms and stealth state, see the sections below.
 
 ## Swarm membership: `SwimMembership` feeds `SwarmCoordinator`
 
@@ -269,6 +269,31 @@ DHT under `stealth:<agentId>:shard:<i>`. It improves availability, not secrecy:
 
 If the state is sensitive, encrypt it before `hide()` and decrypt after
 `reconstitute()`; this package does not manage keys.
+
+## API
+
+The package root exports these modules:
+
+| Module | Key Exports |
+|--------|-------------|
+| dht | `DhtNode`, `RoutingTable`, `KBucket`, `GossipProtocol` |
+| discovery | `DiscoveryManager`, `DiscoveryStrategy`, `ServiceDirectory`, `BroadcastChannelStrategy` |
+| naming | `MeshNameResolver`, `NameRecord`, `parseMeshUri` |
+| swarm | `SwarmCoordinator`, `LeaderElection`, `TaskDistributor`, `SwimMembership` |
+| sw-routing | `MeshFetchRouter`, `parseMeshRequest` |
+| stealth | `StealthAgent`, `ShardDistributor`, `ShardCollector` |
+| owned stores (opt-in) | `signDhtStore`, `verifyDhtStore`, `deriveWriteSigner`, `canonicalJson`, `classifyStoreKey`, `DHT_STORE_REFUSALS` |
+| shard parity (opt-in, format 3) | `rsEncode`, `rsDecode`, `ParityError`, `MAX_RS_SHARDS`, `stealthShardChecksum` |
+| share release (opt-in) | `createShareHolder`, `requestShareRelease`, `createReleaseRequest`, `createReleaseResponse`, `stealthReleaseChannel`, `stealthReleaseTag`, `RELEASE_REFUSALS` |
+| stealth threshold (opt-in) | `dealStealthShares`, `reconstructStealthSecret`, `verifyStealthShare`, `thresholdEpochKeys`, `stealthEpochKeyId`, `stealthShareSigningBytes` |
+
+## TypeScript
+
+No bundled declarations: the package has no `types` entry, so TypeScript reports the module as untyped (implicit `any`) unless you declare it yourself.
+
+## Provenance
+
+Extracted from an earlier monorepo, where it was published to npm unscoped as `browsermesh-discovery@0.1.0` (2026-07-17). This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
 
 ## License
 

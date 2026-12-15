@@ -14,6 +14,59 @@ a stable embedding surface. The agent is duck-typed (`sendMessage`,
 `getEventLog().query()`, `run()`) — this package has no dependency on any
 specific agent implementation.
 
+## Install
+
+```bash
+npm install @johnhenry/browsermesh-embed @johnhenry/browsermesh-pod
+```
+
+## Quick start
+
+```js
+// runnable
+import { EmbeddedPod } from '@johnhenry/browsermesh-embed'
+
+// Any object with sendMessage(), getEventLog().query() and run() is an agent.
+// This one answers every message with a fixed reply.
+const events = []
+const agent = {
+  sendMessage: (text) => events.push({ type: 'user', text }),
+  getEventLog: () => ({ query: ({ type }) => events.filter((e) => e.type === type) }),
+  run: async () => ({ status: 1, data: 'Here is a summary.' }),
+}
+
+// In a page, add <div id="my-agent"></div> first: if the element exists, the
+// widget mounts on construction; otherwise call pod.mount() once it does.
+// Outside a browser, mount() is a no-op and the pod still works.
+const pod = new EmbeddedPod({
+  containerId: 'my-agent',
+  agent,
+  theme: { accent: '#7c3aed' },
+})
+
+// 'response' fires with the same object sendMessage() resolves with.
+pod.on('response', (msg) => console.log('event:', msg.content))
+
+const { content, toolCalls } = await pod.sendMessage('Summarize this page')
+console.log(content, toolCalls) // Here is a summary. []
+```
+
+`config.agent` accepts any object implementing `sendMessage(text, opts)`,
+`getEventLog().query({ type })`, and `run()`; see `src/index.mjs` for the
+exact contract `sendMessage()` relies on.
+
+## API
+
+`EmbeddedPod` extends `Pod` (all of `Pod`'s getters, `on`/`off` and lifecycle events apply).
+
+- `new EmbeddedPod(config)`: `config` takes `containerId` (default `browsermesh`), `agent`, `provider`, `model`, `tools`, and `theme` (`accent`, `bg`, `fg`).
+- `pod.mount()`: render the widget into the container; idempotent, and a no-op without a DOM.
+- `pod.sendMessage(text, opts)`: send text to the agent and resolve `{ content, toolCalls, usage, model }` (`error: true` when the run failed); also emits `'response'`.
+- `pod.setAgent(agent)` / `pod.agent`: attach or read the agent.
+- `pod.mounted`, `pod.config`: state and a copy of the resolved config.
+- `pod.emit(event, data)`: emit on the same bus `on` listens to.
+- Exports: `EmbeddedPod`, `BrowsermeshEmbed` (alias), `ClawserEmbed` (deprecated alias, see below).
+
 ## Widget
 
 Calling `mount()` (or just constructing `EmbeddedPod` when the container
@@ -33,46 +86,6 @@ Colors are themeable via `config.theme` (or the shadow DOM's CSS custom
 properties directly): `--bm-accent`, `--bm-bg`, `--bm-fg`. `theme: {}` (or
 omitting it entirely) falls back to sane defaults.
 
-## Provenance
-
-Extracted from a private monorepo (previously `packages/clawser-embed`), where it was manually published to npm, unscoped, as `clawser-embed@0.1.1` (2026-07-17) with no CI ever automating that publish. This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
-
-
-## Install
-
-```bash
-npm install @johnhenry/browsermesh-embed @johnhenry/browsermesh-pod
-```
-
-## Usage
-
-```html
-<div id="my-agent"></div>
-```
-
-```js
-import { EmbeddedPod } from '@johnhenry/browsermesh-embed'
-
-// If #my-agent already exists in the DOM, the widget mounts automatically.
-// Otherwise, call pod.mount() explicitly once the container exists (e.g. in
-// an SPA that creates it after this runs).
-const pod = new EmbeddedPod({
-  containerId: 'my-agent',
-  agent: myAgent,
-  theme: { accent: '#7c3aed' },
-})
-
-// 'response' fires with the same normalized object sendMessage() resolves
-// with — this is what the widget's own message log listens to internally.
-pod.on('response', (msg) => console.log(msg))
-
-const { content, toolCalls } = await pod.sendMessage('Summarize this page')
-```
-
-`config.agent` accepts any object implementing `sendMessage(text, opts)`,
-`getEventLog().query({ type })`, and `run()` — see `src/index.mjs` for the
-exact contract `sendMessage()` relies on.
-
 ## Backward compatibility
 
 `BrowsermeshEmbed` is exported as an alias of `EmbeddedPod`. The earlier
@@ -83,6 +96,14 @@ With no `containerId` the widget renders into `#browsermesh`. A page written
 for an earlier release, whose element is still `#clawser`, keeps working: when
 `#browsermesh` does not exist and `#clawser` does, that one is used (and
 `config.containerId` says so). An explicit `containerId` is never replaced.
+
+## TypeScript
+
+No bundled declarations: the package has no `types` entry, so TypeScript reports the module as untyped (implicit `any`) unless you declare it yourself.
+
+## Provenance
+
+Extracted from an earlier monorepo, where it was published to npm unscoped (0.1.1, 2026-07-17). This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
 
 ## License
 

@@ -20,6 +20,49 @@ scheduling; it's a much smaller, sender-side, WFQ-with-anti-starvation
 scheduler purpose-built for one already-open, ordered, message-boundary-
 preserving connection (WebSocket, but really anything shaped the same way).
 
+## Install
+
+```bash
+npm install @johnhenry/browsermesh-priority-mux
+```
+
+## Quick start
+
+```js
+// runnable
+import { PriorityMux } from '@johnhenry/browsermesh-priority-mux'
+
+// Any object with send(bytes) and on(event, cb) works. Here, two ends of an
+// in-memory pipe stand in for a WebSocket.
+function pipe() {
+  const handlers = [{}, {}]
+  const end = (me, other) => ({
+    send: (bytes) => queueMicrotask(() => handlers[other].message?.(bytes)),
+    on: (event, cb) => { handlers[me][event] = cb },
+    close() {},
+  })
+  return [end(0, 1), end(1, 0)]
+}
+
+const [left, right] = pipe()
+const sender = new PriorityMux(left, { chunkSize: 1024 })
+const receiver = new PriorityMux(right, { chunkSize: 1024 })
+
+receiver.on('message', (data, meta) => {
+  console.log('received', meta.priority, data.type ?? `${data.blob.length} bytes`)
+})
+
+// A big sync payload, queued first...
+sender.send({ blob: 'x'.repeat(100_000) }, { priority: 'low' })
+// ...does not delay this urgent ping.
+sender.send({ type: 'ping' }, { priority: 'high' })
+
+await new Promise((resolve) => setTimeout(resolve, 200))
+console.log(sender.getStats())
+```
+
+To put it in front of a real connection, wrap `@johnhenry/browsermesh-transport`'s `WebSocketTransport` the same way.
+
 ## Why this exists
 
 `@johnhenry/browsermesh-transport`'s `WebSocketTransport` is the real,
@@ -33,7 +76,7 @@ priority separation at all. A large sync payload sent right before a small
 urgent chat message will delay that chat message until the sync payload's
 bytes clear the socket.
 
-## Design
+## How it works
 
 ### Transport-agnostic adapter
 
@@ -101,33 +144,6 @@ new PriorityMux(adapter, {
 The classifier is entirely caller-supplied -- this package has no built-in
 knowledge of any particular ecosystem's message-type names.
 
-## Install
-
-```bash
-npm install @johnhenry/browsermesh-priority-mux
-```
-
-## Quick start
-
-```js
-import { PriorityMux } from '@johnhenry/browsermesh-priority-mux';
-import { WebSocketTransport } from '@johnhenry/browsermesh-transport';
-
-const transport = new WebSocketTransport({ url: 'wss://example.com' });
-await transport.connect();
-
-const mux = new PriorityMux(transport, { chunkSize: 16 * 1024 });
-
-mux.on('message', (data, meta) => {
-  console.log('received', meta.priority, data);
-});
-
-// A big sync payload...
-mux.send(bigSyncDelta, { priority: 'low' });
-// ...won't delay this urgent ping, even though it was queued first.
-mux.send({ type: 'ping' }, { priority: 'high' });
-```
-
 ## API
 
 - `new PriorityMux(adapter, opts)` -- `opts`: `chunkSize` (default 16384),
@@ -143,6 +159,10 @@ mux.send({ type: 'ping' }, { priority: 'high' });
 - `encodeChunkFrame`/`decodeChunkFrame`/`splitIntoChunks` -- wire framing.
 - `encodeEnvelope`/`decodeEnvelope` -- the transparent type-preserving
   message envelope.
+
+## TypeScript
+
+No bundled declarations: the package has no `types` entry, so TypeScript reports the module as untyped (implicit `any`) unless you declare it yourself.
 
 ## License
 
