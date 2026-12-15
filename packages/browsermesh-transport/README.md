@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/%40johnhenry%2Fbrowsermesh-transport.svg)](https://www.npmjs.com/package/@johnhenry/browsermesh-transport)
 [![license](https://img.shields.io/npm/l/%40johnhenry%2Fbrowsermesh-transport.svg)](LICENSE)
 
-WebSocket, WebRTC, WebTransport, relay, and streaming adapters for BrowserMesh.
+WebSocket, WebRTC, WebTransport, relay, and streaming adapters for browsermesh.
 
 ## Why this exists
 
@@ -13,42 +13,35 @@ A mesh peer needs to move bytes to another peer, but browsers offer several inco
 
 `@johnhenry/browsermesh-apps` treats this package as an optional peer, reaching for it lazily: `webrtc-negotiator.mjs` `import()`s `WebRTCTransportAdapter` at connection time, and `mesh-bootstrap.mjs` does the same to wire a real transport negotiator into `createMeshNode()`. `@johnhenry/browsermesh-priority-mux` is a different kind of companion -- it has no hard dependency on this package at all, but is purpose-built to wrap this package's `WebSocketTransport` (or anything shaped the same way) with application-level priority scheduling, since a WebSocket -- unlike the `WebRTCTransport` here, which gets a second data channel almost for free -- is one ordered byte stream with no way to stop a bulk transfer from blocking an urgent message behind it. See `browsermesh-priority-mux`'s README for the full rationale.
 
-## Provenance
-
-Extracted from a private monorepo (previously `packages/browsermesh-transport`), where it was manually published to npm, unscoped, as `browsermesh-transport@0.1.0` (2026-07-17) with no CI ever automating that publish. This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
-
-
-## Modules
-
-| Module | Key Exports |
-|--------|-------------|
-| transport | `MeshTransport`, `MockMeshTransport`, `MeshTransportNegotiator` |
-| websocket | `WebSocketTransport`, `WebRTCTransport`, `WebTransportTransport`, `NATTraversal`, `TransportFactory` |
-| wire-data | `encodeWireData`, `isWireNative` |
-| webrtc | `WebRTCPeerConnection`, `WebRTCMeshManager`, `WebRTCTransportAdapter` |
-| webtransport | `WebTransportBridge`, `WebTransportAdapterFactory` |
-| relay | `MeshRelayClient`, `MockRelayServer` |
-| gateway | `GatewayNode`, `GatewayDiscovery`, `RouteTable` |
-| streams | `MeshStream`, `StreamMultiplexer` |
-| cross-origin | `CrossOriginBridge`, `CrossOriginHandshake`, `RateLimiter` |
-| wsh-bridge | `MeshWshBridge` (syncs a `WshKeyStore` with a `MeshIdentityManager`; the link layer does not use it) |
-| wsh-frames | `encodeFrame`, `FrameDecoder`, `WshFrameError`, `DEFAULT_MAX_FRAME_BYTES` |
-| wsh-links (subpath `@johnhenry/browsermesh-transport/wsh`) | `WshPeerLinks`, `WshLink`, `WshLinkError`, `createWshTransportFactory`, `rendezvousId` |
-| wsh-services (subpath `/wsh`) | `WshServices`, `servicesRendezvousId`, `WSH_SERVICES_GRANTS` (a stock wsh client may use a pod's objects and MCP tools: off by default, permitted only by the registry; needs `@johnhenry/wsh` 0.50 or later; see `docs/design/wsh-services-on-a-pod.md`) |
-| wsh-relay (subpath `/wsh`) | `WshRelay`, `connectWshServicesViaRelay` |
-| wsh-pod-transport (subpath `/wsh`) | `WshPodTransport` (a `Pod` `TransportAdapter`) |
-| wsh-in-process (subpath `@johnhenry/browsermesh-transport/wsh-in-process`, **Node only**) | `createInProcessPipeRelay` (tests and examples) |
-
-`@johnhenry/browsermesh-transport/wsh` re-exports every `wsh-*` module above (the two that need no wsh as well).
-See [Bundling for the browser](#bundling-for-the-browser).
-| wisp | `WispTransport` |
-| channel-relay | `ChannelRelay` |
-
 ## Install
 
 ```bash
 npm install @johnhenry/browsermesh-transport @johnhenry/browsermesh-primitives
 ```
+
+## Quick start
+
+`MeshTransport` is the base class the negotiator hands back (`connect`, `send`, `onMessage`, `close`), and `MockMeshTransport` is its in-memory form, so this runs anywhere:
+
+```js
+// runnable
+import { MockMeshTransport } from '@johnhenry/browsermesh-transport'
+
+const a = new MockMeshTransport()
+const b = new MockMeshTransport()
+a.pair(b) // whatever one sends, the other receives
+
+await a.connect('mock://a')
+await b.connect('mock://b')
+
+b.onMessage((data) => console.log('b received:', data))
+a.send({ type: 'ping', n: 1 })
+
+a.close()
+b.close()
+```
+
+To pick the best available transport between two peers, use `MeshTransportNegotiator` or `TransportFactory` (order: WebRTC, then wsh over WebTransport, then wsh over WebSocket). The concrete classes (`WebSocketTransport`, `WebRTCTransport`, `WebTransportTransport`) take their configuration in the constructor and report events through `on(event, callback)`; see the sections below.
 
 ## Bundling for the browser
 
@@ -87,12 +80,6 @@ minor removes the root's `node` shim; change the import before then. Everything 
 unchanged (`MeshWshBridge`, `encodeFrame`, `FrameDecoder`, `WshFrameError`, `podIdToFingerprint`,
 `fingerprintToPodId` and `podIdFromRawKey` stay), and `TransportFactory.create('wsh', { links, peerPodId })` now
 builds the link through `links.link(peerPodId)` instead of importing it.
-
-## Usage
-
-```js
-import { MeshTransport, WebSocketTransport, StreamMultiplexer } from '@johnhenry/browsermesh-transport';
-```
 
 ## What `send()` puts on the wire
 
@@ -433,6 +420,43 @@ external), size of what is added:
 The wsh chunks load on the first `connect()` / `listen()`; a page that never
 links over wsh never fetches them. These are one-off measurements of wsh 0.45.0,
 not a budget this repository enforces.
+
+## API
+
+The package root exports these modules:
+
+| Module | Key Exports |
+|--------|-------------|
+| transport | `MeshTransport`, `MockMeshTransport`, `MeshTransportNegotiator` |
+| websocket | `WebSocketTransport`, `WebRTCTransport`, `WebTransportTransport`, `NATTraversal`, `TransportFactory` |
+| wire-data | `encodeWireData`, `isWireNative` |
+| webrtc | `WebRTCPeerConnection`, `WebRTCMeshManager`, `WebRTCTransportAdapter` |
+| webtransport | `WebTransportBridge`, `WebTransportAdapterFactory` |
+| relay | `MeshRelayClient`, `MockRelayServer` |
+| gateway | `GatewayNode`, `GatewayDiscovery`, `RouteTable` |
+| streams | `MeshStream`, `StreamMultiplexer` |
+| cross-origin | `CrossOriginBridge`, `CrossOriginHandshake`, `RateLimiter` |
+| wsh-bridge | `MeshWshBridge` (syncs a `WshKeyStore` with a `MeshIdentityManager`; the link layer does not use it) |
+| wsh-frames | `encodeFrame`, `FrameDecoder`, `WshFrameError`, `DEFAULT_MAX_FRAME_BYTES` |
+| wsh-links (subpath `@johnhenry/browsermesh-transport/wsh`) | `WshPeerLinks`, `WshLink`, `WshLinkError`, `createWshTransportFactory`, `rendezvousId` |
+| wsh-services (subpath `/wsh`) | `WshServices`, `servicesRendezvousId`, `WSH_SERVICES_GRANTS` (a stock wsh client may use a pod's objects and MCP tools: off by default, permitted only by the registry; needs `@johnhenry/wsh` 0.50 or later; see `docs/design/wsh-services-on-a-pod.md`) |
+| wsh-relay (subpath `/wsh`) | `WshRelay`, `connectWshServicesViaRelay` |
+| wsh-pod-transport (subpath `/wsh`) | `WshPodTransport` (a `Pod` `TransportAdapter`) |
+| wsh-in-process (subpath `@johnhenry/browsermesh-transport/wsh-in-process`, **Node only**) | `createInProcessPipeRelay` (tests and examples) |
+
+| wisp | `WispTransport` |
+| channel-relay | `ChannelRelay` |
+
+`@johnhenry/browsermesh-transport/wsh` re-exports every `wsh-*` module above (the two that need no wsh as well).
+See [Bundling for the browser](#bundling-for-the-browser).
+
+## TypeScript
+
+No bundled declarations: the package has no `types` entry, so TypeScript reports the module as untyped (implicit `any`) unless you declare it yourself.
+
+## Provenance
+
+Extracted from an earlier monorepo, where it was published to npm unscoped as `browsermesh-transport@0.1.0` (2026-07-17). This is its first release as part of the `@johnhenry/browsermesh` monorepo; the version restarts at `0.0.0` per family convention.
 
 ## License
 

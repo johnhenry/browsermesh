@@ -7,7 +7,7 @@ Shared primitives for browser mesh networking -- wire format, identity (Ed25519)
 
 ## Why this exists
 
-Every other package in this monorepo needs the same handful of building blocks -- an identity to sign with, a wire format to put bytes on the network, CRDTs that merge deterministically across peers, and a shared vocabulary for "does this peer have permission to do X." Reimplementing any of those per package would mean N slightly-different Ed25519 key derivations, N incompatible wire encodings, and no guarantee that two packages' capability tokens even mean the same thing. `browsermesh-primitives` exists to be that one shared, dependency-free floor: every downstream package imports its identity, CRDT, capability, or wire-format types directly rather than rolling its own, so two peers running different BrowserMesh packages built against the same primitives version can always talk to, sign for, and verify each other. It has zero dependencies of its own on purpose -- nothing downstream should have to worry about *this* package dragging in a second copy of anything.
+Every other package in this monorepo needs the same handful of building blocks -- an identity to sign with, a wire format to put bytes on the network, CRDTs that merge deterministically across peers, and a shared vocabulary for "does this peer have permission to do X." Reimplementing any of those per package would mean N slightly-different Ed25519 key derivations, N incompatible wire encodings, and no guarantee that two packages' capability tokens even mean the same thing. `browsermesh-primitives` exists to be that one shared, dependency-free floor: every downstream package imports its identity, CRDT, capability, or wire-format types directly rather than rolling its own, so two peers running different browsermesh packages built against the same primitives version can always talk to, sign for, and verify each other. It has zero dependencies of its own on purpose -- nothing downstream should have to worry about *this* package dragging in a second copy of anything.
 
 ## Used by
 
@@ -23,10 +23,6 @@ Every other package in this monorepo depends on `browsermesh-primitives` directl
 
 `browsermesh-kernel`, `browsermesh-netway`, and `browsermesh-priority-mux` are the exceptions: each is deliberately zero-dependency and imports nothing from this package.
 
-## Provenance
-
-Previously maintained as an independent, standalone repository and published to npm, unscoped, as `browsermesh-primitives@0.1.1` (initial release `0.2.0`, 2026-03-15), with its own CI already wired up (tests, CodeQL, dependency review). Imported into the `@johnhenry/browsermesh` monorepo via `git subtree` -- preserving its full commit history -- and rescoped to `@johnhenry/browsermesh-primitives`; the version restarts at `0.0.0` per family convention.
-
 ## Install
 
 ```bash
@@ -41,45 +37,50 @@ Or via CDN:
 </script>
 ```
 
-## Quick Start
+## Quick start
 
 ```js
+// runnable
 import {
   PodIdentity,
   VectorClock,
   ORSet,
-  CapabilityToken,
-  ACLEngine,
   encodeMeshMessage,
   decodeMeshMessage,
+  MESH_TYPE,
 } from '@johnhenry/browsermesh-primitives'
 
-// Generate an Ed25519 identity
+// An Ed25519 identity; the pod id is the base64url SHA-256 of the public key.
 const identity = await PodIdentity.generate()
-console.log(identity.podId) // base64url-encoded SHA-256 of public key
+console.log(identity.podId)
 
-// Sign and verify data
+// Sign and verify. The argument order is (publicKey, signature, data),
+// the same as crypto.subtle.verify.
 const data = new TextEncoder().encode('hello mesh')
 const sig = await identity.sign(data)
-// Argument order is (publicKey, signature, data) -- same as crypto.subtle.verify.
-// BREAKING in 0.2.0: earlier versions took (publicKey, data, signature); the old
-// order now throws a TypeError instead of silently returning false.
-const ok = await PodIdentity.verify(identity.keyPair.publicKey, sig, data)
+console.log(await PodIdentity.verify(identity.keyPair.publicKey, sig, data)) // true
 
-// CRDTs -- merge state across peers
-const clockA = new VectorClock()
-clockA.increment('node-a')
-const clockB = new VectorClock()
-clockB.increment('node-b')
-const merged = clockA.merge(clockB)
+// Put a message on the wire and read it back.
+const bytes = encodeMeshMessage({
+  type: MESH_TYPE.UNICAST,
+  from: identity.podId,
+  payload: { text: 'hi' },
+})
+console.log(decodeMeshMessage(bytes).payload) // { text: 'hi' }
 
-// Observed-Remove Set
+// CRDTs merge deterministically across peers.
+const a = new VectorClock()
+a.increment('node-a')
+const b = new VectorClock()
+b.increment('node-b')
+console.log(a.merge(b).toJSON()) // both entries survive
+
 const set = new ORSet()
 set.add('item', identity.podId)
 console.log(set.has('item')) // true
 ```
 
-## API Overview
+## API
 
 ### Constants & Errors
 
@@ -90,7 +91,7 @@ console.log(set.has('item')) // true
 ### Identity
 
 - `PodIdentity` -- Ed25519 key pair with sign/verify; also `fromCryptoKeyPair`, `fromJwk`, `fromPkcs8`, `fromSigner`, `generate({ extractable })` (see [Vault-friendly identity](#vault-friendly-identity-session-certificates-and-revocation))
-- `derivePodId(publicKey)` -- SHA-256 hash to base64url pod ID
+- `derivePodId(publicKey)` -- SHA-256 hash to base64url pod id
 - `encodeBase64url(bytes)` / `decodeBase64url(str)` -- URL-safe base64
 - One key, three names, explicitly (nothing calls these for you; read [One key in both worlds](../../docs/security.md#one-key-in-both-worlds) before listing a pod key on a machine): `podIdToFingerprint` / `fingerprintToPodId` (a pod id and wsh's hex fingerprint), `openSSHPublicKeyFromRaw`, `rawPublicKeyFromOpenSSH`, `podIdFromOpenSSHPublicKey`, `authorizedKeysLine`, and on a `PodIdentity` `toOpenSSHPublicKey()` and `toAuthorizedKeysLine({ capabilities, expires, comment })`. Public keys only: there is no OpenSSH private key parser (a private key crosses as PKCS#8).
 - Share code that names its key (nothing calls these for you): a short code (12 characters, 60 bits, `generateShareCode`) plus the **fingerprint** of the key that made it (28 characters, the first 140 bits of the sharer's pod id: `shareFingerprintOfPodId`, `shareFingerprintOfPublicKey`; no second hash). `formatShare({ code, fingerprint, origin | linkBase })` gives the full code `XXXX-XXXX-XXXX.XXXX-…` and the `?join=` link; `parseShareInput(text)` reads either (any case and spacing, I/L as 1, O as 0) and never throws, and **refuses the short half alone** (`reason: 'no-fingerprint'`, with a message that says to ask for the full share code or the link). Whoever joins checks the peer that answered with `podIdMatchesShareFingerprint(podId, fingerprint)` / `publicKeyMatchesShareFingerprint`, which compare all 140 bits (about 2^140 key generations to pass as the sharer). Also `normalizeShareCode`, `normalizeShareFingerprint`, `formatShareCode`, `formatShareFingerprint`, and `sanitizeLabel(text, max = 64)` for text a peer controls (escape sequences, control, bidi and zero-width characters, length). Details and the reasoning for the size: the header of `src/share-code.mjs`.
@@ -186,7 +187,7 @@ import { ACLEngine, grantFromToken } from '@johnhenry/browsermesh-primitives';
 
 const acl = new ACLEngine();
 
-// `token` is a CapabilityToken a peer presented; `sender` is the pod ID the
+// `token` is a CapabilityToken a peer presented; `sender` is the pod id the
 // transport authenticated for that peer.
 function accept(token, sender) {
   // 1. Verify the issuer's signature over token.toJSON() yourself
@@ -264,6 +265,14 @@ Revocations are idempotent and may arrive before the certificate. A certificate 
 - `LocalChannel` / `createLocalChannelPair()` -- in-memory transport
 - `TestMesh` -- lightweight mesh harness
 - `TESTMESH_LIMITS` -- default resource limits for test meshes
+
+## TypeScript
+
+Ships declarations: `types` points at `src/index.d.ts`, and `npm test` type-checks them.
+
+## Provenance
+
+Previously maintained as an independent, standalone repository and published to npm, unscoped, as `browsermesh-primitives@0.1.1` (initial release `0.2.0`, 2026-03-15), with its own CI already wired up (tests, CodeQL, dependency review). Imported into the `@johnhenry/browsermesh` monorepo via `git subtree` -- preserving its full commit history -- and rescoped to `@johnhenry/browsermesh-primitives`; the version restarts at `0.0.0` per family convention.
 
 ## License
 

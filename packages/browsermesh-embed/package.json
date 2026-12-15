@@ -2,6 +2,14 @@
   "name": "@johnhenry/browsermesh-embed",
   "version": "0.1.2",
   "description": "Embeddable browsermesh-pod-backed agent workspace widget — drop an interactive agent pod into any web app",
+  "keywords": [
+    "widget",
+    "embed",
+    "agent",
+    "pod",
+    "mesh",
+    "browser"
+  ],
   "type": "module",
   "main": "./src/index.mjs",
   "exports": {
