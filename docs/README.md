@@ -9,6 +9,25 @@
 
 ## Guides
 
+Reader-oriented walkthroughs of the packages, in the order to read them. Each says what the package is for, how to use it, and
+what to watch for, and links the package README for the full reference.
+
+- [`guide/tutorial.md`](guide/tutorial.md): two pods boot, discover each other and exchange one signed message, in plain Node.
+- [`guide/primitives.md`](guide/primitives.md): identity, session certificates, capabilities, CRDTs (`browsermesh-primitives`) and
+  the virtual network with its backends (`browsermesh-netway`).
+- [`guide/pod.md`](guide/pod.md): the `Pod` base class, signed messaging, transports, the pod host protocol, and the embed widget.
+- [`guide/services.md`](guide/services.md): `core`, `transport`, `sync` and `discovery`: identity and trust, WebRTC, WebSocket and
+  sealed wsh links, state sync, and peer discovery.
+- [`guide/apps.md`](guide/apps.md): `createMeshNode()`, the peer registry and its grants, protocol channels, storage, serverless sites,
+  payments and hosted pods.
+- [`guide/ingress.md`](guide/ingress.md), [`guide/egress.md`](guide/egress.md), [`guide/mcp.md`](guide/mcp.md),
+  [`guide/meshctl.md`](guide/meshctl.md): HTTP in, a pod's network lent to peers, a page's tools over the mesh, and the command
+  line for hosted pods.
+- [`guide/more.md`](guide/more.md): remote objects, realms (a preview) and priority scheduling for one ordered connection.
+- [`guide/kernel.md`](guide/kernel.md): the capability-secure microkernel, a sibling of the mesh stack.
+- [`guide/upgrading.md`](guide/upgrading.md): breaking changes and changed defaults since the 2026-10-07 releases, by package and
+  version.
+
 - [`wsh-and-browsermesh.md`](wsh-and-browsermesh.md): wsh and browsermesh together: which package needs which wsh, where they
   meet, how a capability and a key are written in both, how to run objects across the mesh, what is not shared, and what is
   not verified.
