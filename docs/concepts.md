@@ -2,7 +2,7 @@
 
 The terms this repository uses, in the order you meet them. The spellings are `browsermesh`, `wsh`, `Wisp`, `pod id` and
 `WebMCP`. The wsh side of the shared terms (host, client, session, channel, gateway, operator, sealed session) is in
-[the wsh repository](https://github.com/johnhenry/wsh); how the two projects fit
+[wsh's glossary](https://github.com/johnhenry/wsh/blob/main/docs/reference/api.md#glossary); how the two projects fit
 is in [`wsh-and-browsermesh.md`](wsh-and-browsermesh.md).
 
 ## Who
