@@ -36,7 +36,9 @@ export const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'))
 
 /** GitHub's heading slug, close enough for this repo's headings. */
 export function slug(heading) {
-  return heading.trim().toLowerCase().replace(/<[^>]+>/g, '').replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-')
+  let h = heading.trim().toLowerCase()
+  for (let prev = ''; prev !== h;) { prev = h; h = h.replace(/<[^<>]*>/g, '') } // tags first, to a fixed point
+  return h.replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-')
 }
 
 /** Fenced blocks: { lang, code, line } where line is the 1-based line of the opening fence. */
