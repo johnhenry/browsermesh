@@ -54,8 +54,8 @@ except where later decisions and the building replaced it:
 The mirror of [`@johnhenry/browsermesh-ingress`](http-ingress.md). A peer that cannot reach the open network (a browser tab:
 no raw sockets, bound by CORS) borrows the access of a peer that can (a pod in Node, or anywhere with sockets).
 
-How to read the marks. Every statement about code or tests that exist today ends with **(V)** if I read the lines named
-(or ran the thing, where the text says so) or **(I)** if it is inferred from reading around them, a document, or a name,
+How to read the marks. Every statement about code or tests that exist today ends with **(V)** if the lines named were read
+(or the thing was run, where the text says so) or **(I)** if it is inferred from reading around them, a document, or a name,
 and not checked in the code. A statement with no mark is a design decision or a requirement, not a fact about today's
 code. Line numbers are for `main` at the time of writing.
 
@@ -68,7 +68,7 @@ code. Line numbers are for `main` at the time of writing.
    wants to open TCP to any address.
 2. **The one piece that does take a destination, netway's `GatewayBackend`, could not carry real traffic against a current
    wsh host when this survey was made (issue #381, since fixed).** It ignored wsh's `gateway-credit` flow control, so a
-   connection stopped after 256 KiB received and closed after about 256 KiB sent. I ran this against the real in-memory wsh
+   connection stopped after 256 KiB received and closed after about 256 KiB sent. This was run against the real in-memory wsh
    0.54.1 host: 262 144 bytes arrived of 2 MiB, and an upload was closed by the host after 458 752 bytes had been written,
    262 144 received by the origin; the wsh client's own `openTcp` moved 2 MiB each way through the same host **(V, section
    1.1)**. Every real-host test then moved a few bytes, which is why nothing caught it. The fix honours the credit in both
@@ -114,7 +114,7 @@ this subsection is the survey as it was made, before the fix; what the backend d
 credit that the receiver returns as it consumes (`src/gateway-channel.mjs:1-25`) **(V)**. `GatewayBackend` drove the raw
 0x70-0x7e messages: it had no case for `GatewayCredit` and never sent one **(V)**. So a current host (a) stopped sending
 after 256 KiB per connection and (b)
-closed a connection whose client sent past the credit it was given (`gateway-channel.mjs:6-12`). I ran it: a scratch
+closed a connection whose client sent past the credit it was given (`gateway-channel.mjs:6-12`). It was run: a scratch
 script (not committed) built the same real host the netway real-host test builds (`createWshServer` with a gateway, joined
 to a real `WshClient` by an in-memory socket pair; `gateway-real-wsh.test.mjs:63-97`), a local TCP origin that sends 2 MiB,
 and compared `GatewayBackend.connect` with the client's own `openTcp`:
@@ -249,7 +249,7 @@ From the `@johnhenry/wsh` 0.54.1 README and source **(V, lines named)**:
   guest, not a service for peers, but it is the same list of address classes **(V)** and the right second layer under a provider
   run as a hosted pod **(I)**.
 - Wsh-server (Rust) is listed as doing "WISP bridging" (wsh README line 2403); what that covers (whether Wisp traffic meets the
-  gateway policy) is not stated and I did not determine it (section 7).
+  gateway policy) is not stated and was not determined (section 7).
 
 ### 1.7 What is missing for a mesh-native egress service
 
@@ -397,7 +397,7 @@ carries a wsh client and its sealing in the tab and must use `openTcp`, not `Gat
 strings with `*` and `*.suffix` hosts, so the "never a bare wildcard" rule must be enforced in the mapping rather than by
 construction; it reverses the written rule that gateway rights are never given from mesh trust (`capability-notation.md`),
 which would take a recorded decision to reverse; per-consumer byte, rate and time budgets and audit are still to build, so most of the work
-of (ii) remains. It is a reasonable second implementation; I do not recommend it first, because it asks more of the consumer
+of (ii) remains. It is a reasonable second implementation; it is not recommended first, because it asks more of the consumer
 and of the docs for less.
 
 ### 3.2 (ii) A thin `@johnhenry/browsermesh-egress`
@@ -454,7 +454,7 @@ function** (1.4). Two ways to get them:
 
 - **(A) The provider runs a wsh host with a gateway in its own process, reachable only by the egress package**: an
   in-memory socket pair, a throwaway key, `allow: ['*']` on a host no peer can reach, and the egress package checking every
-  grant BEFORE it calls `client.openTcp` (the credit-aware API; I showed it moves 2 MiB each way, 1.1; `GatewayBackend` now does too). The rebinding defence,
+  grant BEFORE it calls `client.openTcp` (the credit-aware API; it was shown to move 2 MiB each way, 1.1; `GatewayBackend` now does too). The rebinding defence,
   the address classes (including IPv4-mapped, NAT64, 6to4), UDP bounds and the Rust-parity rule are wsh's, kept in one place.
   This is the setup `gateway-real-wsh.test.mjs` builds (`:63-97`) **(V)**. Cost: a wsh server and client in the provider;
   `@johnhenry/wsh` becomes a provider dependency.
@@ -475,8 +475,8 @@ in v1, as ingress); (A) pulls wsh into the provider.
 ### 3.3 (iii) A Wisp-compatible provider
 
 A Wisp client speaks packets of a type, a stream id and a payload (connect with a stream type, port and host name; data;
-a flow-control "continue"; close), usually over a WebSocket URL. **I did not read the Wisp specification in this task; the
-description is from memory and must be checked before anything is built** **(I)**. What I did read: the consumer's backend is
+a flow-control "continue"; close), usually over a WebSocket URL. **The Wisp specification was not read for this design; the
+description is from memory and must be checked before anything is built** **(I)**. What was read: the consumer's backend is
 configured with a WebSocket URL, so a Wisp front end would need a WebSocket-shaped carrier (a shim object, a service worker,
 or the protocol channel's raw messages with a client that accepts a custom socket class; whether its client allows that was not
 determined). A Wisp server has no per-destination grants, only allow and deny lists, so the provider's policy would sit in
@@ -619,8 +619,8 @@ its own TLS, it should prefer it; I know of no page-side TLS client in this repo
 
 ### 4.6 Budgets: bytes, connections, rate and time, per consumer and global
 
-Every dimension is bounded and every bound has a named refusal or end reason, a default and a test. The numbers are my
-proposals from the closest existing defaults, and the first three rows are decisions (section 6.4); a limit may be
+Every dimension is bounded and every bound has a named refusal or end reason, a default and a test. The numbers are
+proposals taken from the closest existing defaults, and the first three rows are decisions (section 6.4); a limit may be
 lowered by an operator but a wide-mode provider may not set one to unlimited.
 
 | Dimension | Proposed default | Taken from |
@@ -757,7 +757,7 @@ package; the provider's address policy taken from the wsh gateway in-process (3.
 5. (iv) first would produce something the first consumer cannot use for its main need, and (iii) is for a consumer nobody has
    named.
 
-What I would **not** do: put the provider in the tab (impossible), accept a destination from a peer without a grant, or
+What not to do: put the provider in the tab (impossible), accept a destination from a peer without a grant, or
 re-export wsh's gateway through the mesh under a mesh scope without a recorded decision reversing the written rule.
 
 ### 6.2 Staged build plan, one worker per stage
@@ -810,13 +810,13 @@ existing `MeshRelayHost` path is to be fixed.
 1. **The package name.** `@johnhenry/browsermesh-egress` mirrors ingress and is what the issue says; an alternative is
    `-gateway` (collides in meaning with wsh's gateway).
 2. **Whether a wildcard destination mode exists at all.** Without it the first consumer gets only curated sets (registry and
-   package hosts); with it, a provider can be an open proxy for its grantees. My default: no wildcard in v1; sets only; if
+   package hosts); with it, a provider can be an open proxy for its grantees. Default: no wildcard in v1; sets only; if
    later, the acknowledgement of 4.2, never on by default, never overriding 4.3.
-3. **Default budgets** (4.6). My proposals are marked; the first three rows (connections, rates, per-consumer bytes) decide
+3. **Default budgets** (4.6). Proposals are marked; the first three rows (connections, rates, per-consumer bytes) decide
    how a provider is used.
-4. **Whether UDP is in the first version.** My default: no. The first consumer has no UDP, wsh over WebSocket carries
+4. **Whether UDP is in the first version.** Default: no. The first consumer has no UDP, wsh over WebSocket carries
    UDP on the reliable stream, and no layer has a real-host UDP test.
-5. **Whether the fetch form is in the first version.** My default: no, stage 3, because it changes what the provider sees.
+5. **Whether the fetch form is in the first version.** Default: no, stage 3, because it changes what the provider sees.
 6. **Reversing the "gateway rights never from mesh trust" rule**, narrowly, for `egress:*` scopes, in
    `docs/capability-notation.md` and `docs/wsh-and-browsermesh.md:107`. (ii) does not translate to wsh capabilities and so
    needs only a sentence saying egress is a new mesh scope; (i-b) would need it reversed.
@@ -825,18 +825,18 @@ existing `MeshRelayHost` path is to be fixed.
 9. ~~Whether to file the `GatewayBackend` flow-control finding as an issue and treat stage 0 as its own change.~~ Done: it
    is #381.
 
-## 7. What I could not determine by reading
+## 7. What could not be determined by reading
 
 - **Whether bulk transfer through a mesh data channel is fast enough** for an image pull, and how it behaves across NATs,
   with TURN, or on a relayed link. No benchmark of the protocol channel's throughput is in the repository.
 - **The Wisp protocol details** (packet layout, version 2 extensions, flow-control semantics) and whether the consumer's Wisp
-  client accepts a custom socket class. I did not read the specification or the client's source, and (iii) is written from
+  client accepts a custom socket class. Neither the specification nor the client's source was read, and (iii) is written from
   memory.
 - **What the Rust wsh-server's "WISP bridging" covers**, and whether Wisp traffic meets its gateway policy.
 - **Whether a composition of `WshRelay` to a machine wsh host with a gateway and `GatewayBackend` works end to end** (1.3),
   beyond the 256 KiB limit shown (since fixed); nobody has run it.
 - **UDP through a real wsh host from netway**: since the #381 fix one datagram sent through a real host is received by a
-  real UDP socket; replies are not read (send-only); wsh tests its own UDP, I did not run those.
+  real UDP socket; replies are not read (send-only); wsh tests its own UDP, and those tests were not run.
 - **Whether `client.openTcp` exposes the address the host dialled**, which the audit would like; the README does not say.
 - **Whether Node's HTTP client can be made to connect to exactly a checked address with TLS and a host name intact** for
   the fetch form: believed so through `lookup`, not tried.
