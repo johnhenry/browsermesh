@@ -1,6 +1,6 @@
 # HTTP ingress: real HTTP in, a mesh peer answers
 
-Package: `@johnhenry/browsermesh-ingress` (new, 0.1.0). Decided 2026-11-24.
+Status: **Built** (`@johnhenry/browsermesh-ingress`, since 0.1.0). Decided 2026-11-24.
 
 ## What it is
 

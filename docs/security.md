@@ -456,7 +456,7 @@ gives an indicator or says `unattended: true`.
 ### A relaying pod (wsh `--via` over the mesh)
 
 Package: `browsermesh-transport` (`WshRelay`, `connectWshServicesViaRelay`, `wsh-relay.mjs`). Design:
-[`design/wsh-over-mesh.md`](design/wsh-over-mesh.md) ("The relaying pod"); the owner decided to build it with a per-target
+[`design/wsh-over-mesh.md`](design/wsh-over-mesh.md) ("The relaying pod"); it was decided to build it with a per-target
 grant. A pod carries a requester's sealed wsh session to a target it can reach, without reading it. **Off:** nothing in the
 repository constructs it; `start()` needs an `indicator` or `unattended: true`.
 

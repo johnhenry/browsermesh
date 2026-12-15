@@ -1,6 +1,6 @@
 # Link admission: a restricted state for links whose peer is not yet known
 
-Status: implements the prerequisite in `realms.md` section 5.5 and section 11 (stage 2). It carries no realm logic: it is the
+Status: **Built** (`@johnhenry/browsermesh-apps`, since 0.29.0; over wsh from `browsermesh-transport` 0.13.1). Implements the prerequisite in `realms.md` section 5.5 and section 11 (stage 2). It carries no realm logic: it is the
 place where an unknown peer can be held, talk to ONE handler, and be promoted or dropped.
 
 ## The seam

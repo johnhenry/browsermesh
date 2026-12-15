@@ -1,6 +1,6 @@
 # Egress Wisp: the Wisp protocol over the egress channel, to a granted provider
 
-Status: **approved by the owner (comment on #488); implemented for [#487](https://github.com/johnhenry/browsermesh/issues/487) in `@johnhenry/browsermesh-egress` behind the relay policy format's field names, on this package's own guard and codec until `@johnhenry/wsh/wisp` is published.** Written
+Status: **Built** (`@johnhenry/browsermesh-egress`, since 0.4.0). Approved (comment on #488); implemented for [#487](https://github.com/johnhenry/browsermesh/issues/487) in `@johnhenry/browsermesh-egress` behind the relay policy format's field names, on this package's own guard and codec until `@johnhenry/wsh/wisp` is published.** Written
 2026-12-12 against `main` (`@johnhenry/browsermesh-egress` 0.3.4, `@johnhenry/browsermesh-apps` protocol channel and stream
 layer) and `@mercuryworkshop/wisp-js` 0.5.4. It builds on two wsh designs:
 
@@ -314,7 +314,9 @@ real WebRTC moving 4 MiB each way; `tests/browser/egress.spec.mjs` extended with
 **Docs:** the README scopes table gains `egress:wisp:open` (its `docs.test.mjs` checks that table), the defaults table gains the
 new limits, and `docs/security.md`'s status facts are refreshed.
 
-## 10. Open questions for the owner
+## 10. Questions the design asked
+
+Settled by the approval on #488 and the implementation; the egress README has the built defaults.
 
 1. **Framing:** an egress stream pair per session (this design), with a data channel carrier negotiated later only if the
    envelope cost is measured to matter, or a data channel per session from the start?

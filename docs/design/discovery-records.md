@@ -1,7 +1,7 @@
 # Discovery records: shard checksum, shard parity, who may store, on-demand share release
 
-Status: designed in this note; all four items are built in `@johnhenry/browsermesh-discovery` (each item's status is in
-"Staged order"). Tracking issue: #359 (left over from #328 / PR #357). The owner decided (2026-11-25) to build all four, each with
+Status: **Built** (`@johnhenry/browsermesh-discovery`, since 0.6.0; each item's state is in "Staged order"). Tracking issue: #359
+(left over from #328 / PR #357). Decided 2026-11-25: build all four, each with
 version negotiation so older peers keep working. Everything here is **off by default**: with no option set, every record, key,
 message and refusal is exactly what the package produced before.
 
@@ -104,7 +104,7 @@ the checksum still for?
 
 1. **Unsigned shards**: the plain `hide()` path (and `allowUnsigned` reads of older writers' shards) has nothing else; the
    char-code sum is its only integrity check and it is weak. The new checksum is a real corruption check there. It is not
-   authentication: anyone can recompute it. It says "these bytes were not damaged", not "the owner wrote them".
+   authentication: anyone can recompute it. It says "these bytes were not damaged", not "the writer wrote them".
 2. **A cheap pre-check, and a diagnosis, on the signed path**: the reader recomputes the checksum first (one hash) and only then
    verifies the signature. A mismatch is counted as `shardCorrupt` (damage, or a record that is not what its checksum says),
    a signature failure as `shardBadSignature` (not from a signer the reader trusts): corruption and forgery are told apart in the

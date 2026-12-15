@@ -1,9 +1,9 @@
 # StealthAgent: threshold sharing of the group secret
 
-Status: built, opt-in, in `@johnhenry/browsermesh-discovery` (`stealth-threshold.mjs`). Tracking issue: #328 (the rest of
+Status: **Built** (`@johnhenry/browsermesh-discovery`, since 0.4.0; opt-in; `stealth-threshold.mjs`). Tracking issue: #328 (the rest of
 #230). Signed shards and agent-anonymous DHT keys (`SHA-256(agentId, nonce, index)`, with `deriveStealthLookupNonce`) came
 first and are unchanged. The three decisions the issue left open were taken as its recommendations, conservatively; they
-are listed at the end so the owner can overrule any of them.
+are listed at the end so any of them can be overruled.
 
 ## Where things stand
 
@@ -18,7 +18,7 @@ change splits the secret so that no single member holds it.
 Nothing changes on the existing wire: shard records, DHT keys, the sealed envelope and `StealthAgent` are untouched. A new,
 separate module deals and recombines the **group secret** `K` (32 random bytes); `K` is then given to the existing
 `StealthKeyring.add(...)` and `deriveStealthLookupNonce(...)` exactly as a plain group secret would be. Off by default: no
-`StealthAgent` option changes, and nothing is dealt unless the owner calls `dealStealthShares`.
+`StealthAgent` option changes, and nothing is dealt unless the application calls `dealStealthShares`.
 
 - **Split.** Shamir secret sharing over GF(2^8) (reduction polynomial 0x11b), byte-wise, `t`-of-`n`, `2 <= t <= n <= 255`,
   from the audited library `shamir-secret-sharing` (below). Coefficients come from `crypto.getRandomValues` inside it.
@@ -108,7 +108,7 @@ The test vectors pin the field: a degree-1 and a degree-2 polynomial with fixed 
 independent multiplier in the test (checked against the known product 0x57 * 0x83 = 0xc1) and the library must recombine
 them.
 
-## Decisions taken (recommendations of the issue; the owner may overrule)
+## Decisions taken (recommendations of the issue; they can be overruled)
 
 1. **Dealer model (a)**: a trusted dealer, the agent's owner pod, hands shares to named holders at setup. The share-release
    API for on-demand recovery (b) is reserved as the protocol-channel name `stealth:<agentId>:share:release`, authorised per

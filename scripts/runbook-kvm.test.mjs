@@ -1,5 +1,5 @@
-// What only a KVM host can settle: one numbered list at the top of docs/hosted-pods.md, each step pointing at a section
-// of the runbook that exists, and the runbook itself naming only files and commands that exist.
+// The KVM runbook (docs/runbook-firecracker-kvm.md) names only files, scripts and commands that exist, and its rootfs
+// section matches the build script. The checklist that used to head docs/hosted-pods.md lives in issue #221.
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { access, readFile } from 'node:fs/promises'
@@ -7,37 +7,9 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
-const pods = await readFile(join(ROOT, 'docs', 'hosted-pods.md'), 'utf8')
 const runbook = await readFile(join(ROOT, 'docs', 'runbook-firecracker-kvm.md'), 'utf8')
 
-describe('the owner list in docs/hosted-pods.md', () => {
-  const start = pods.indexOf('## What only a KVM host can settle')
-  const end = pods.indexOf('\n## ', start + 5)
-  const section = pods.slice(start, end)
-
-  it('is the first section after the title, before Status', () => {
-    assert.ok(start > 0)
-    assert.ok(start < pods.indexOf('## Status'))
-    assert.equal(pods.slice(0, start).split('\n## ').length, 1, 'no other section comes first')
-  })
-
-  it('is a single numbered list, 1 to N with no gaps', () => {
-    const numbers = [...section.matchAll(/^(\d+)\. /gm)].map((m) => Number(m[1]))
-    assert.ok(numbers.length >= 7)
-    assert.deepEqual(numbers, numbers.map((_, i) => i + 1))
-  })
-
-  it('every runbook section it cites exists, and the real test command is the runbook\'s', () => {
-    const headings = new Set([...runbook.matchAll(/^## (\d+)\. /gm)].map((m) => m[1]))
-    const cited = [...section.matchAll(/(?<!#185 )section (\d+)/g)].map((m) => m[1])
-    assert.ok(cited.length >= 6)
-    for (const n of cited) assert.ok(headings.has(n), `runbook section ${n}`)
-    assert.match(section, /REQUIRE_REAL_FIRECRACKER=1 npm run test:real-firecracker/)
-    assert.match(runbook, /REQUIRE_REAL_FIRECRACKER=1[\s\S]*npm run test:real-firecracker/)
-  })
-})
-
-describe('the runbook stays exact', () => {
+describe('the KVM runbook stays exact', () => {
   it('every repository path it names exists', async () => {
     const missing = []
     const external = new Set(['docs/getting-started.md']) // Firecracker's own document, named as such
@@ -63,5 +35,17 @@ describe('the runbook stays exact', () => {
     assert.match(script, /ALPINE_VERSION="\$\{ALPINE_VERSION:-3\.20\}"/)
     assert.match(runbook, /ALPINE_VERSION=3\.23/)
     assert.match(runbook, /20\.15\.1/)
+  })
+})
+
+describe('the runbook\'s numbered sections and its real-test command', () => {
+  it('has sections 0 to 8 in order', () => {
+    const numbers = [...runbook.matchAll(/^## (\d+)\. /gm)].map((m) => Number(m[1]))
+    assert.deepEqual(numbers, numbers.map((_, i) => i))
+    assert.ok(numbers.length >= 9)
+  })
+
+  it('names the real-Firecracker test command', () => {
+    assert.match(runbook, /REQUIRE_REAL_FIRECRACKER=1[\s\S]*npm run test:real-firecracker/)
   })
 })

@@ -1,6 +1,6 @@
 # Confidentiality for routed messages: options
 
-Status: **built** (option 1, below, with the choices listed under "What was
+Status: **Built** (`@johnhenry/browsermesh-apps`, since 0.21.0; option 1, below, with the choices listed under "What was
 built"). The rest of this note is the analysis the choice was made from, kept
 as written. What is protected today, stated precisely:
 [`../security.md`](../security.md#multi-hop-forwarding).
