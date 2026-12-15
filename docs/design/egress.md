@@ -615,7 +615,7 @@ conditional and range headers, as ingress forwards); `Authorization` is forwarde
 host it trusts the provider with, and dropped on a redirect to another host (the consumer's registry proxy does this **(V)**);
 redirects are followed only to destinations that are themselves granted and address-checked, at most 5, https only;
 response headers pass through ingress's allow-list; size and time caps; no `Upgrade`. Where a page can use the TCP form with
-its own TLS, it should prefer it; I know of no page-side TLS client in this repository **(I)**.
+its own TLS, it should prefer it; this repository has no page-side TLS client **(I)**.
 
 ### 4.6 Budgets: bytes, connections, rate and time, per consumer and global
 
