@@ -1,27 +1,16 @@
 # Hosted pods: running `Pod` outside the browser
 
-## What only a KVM host can settle
+Status: **Partly built.** The control surface, the in-process, isolate and browser lanes and placement are built
+(`@johnhenry/browsermesh-pod`, `-apps`, `-meshctl`); the microVM lane has never booted a real VM, and nothing is deployed.
 
-Nothing on this list can run on a machine without `/dev/kvm` (it is absent in Docker Desktop's VM, checked), and each
-step is the owner's. [`runbook-firecracker-kvm.md`](runbook-firecracker-kvm.md) has the commands, the expected output
-and what to look for at each step; everything short of KVM already runs and is listed in its section 0.
+## Status of the microVM lane on real hardware
 
-1. Get a Linux/KVM host (x86_64 or arm64, root, cgroup v2) and set it up as the runbook's section 1 says.
-2. Install the pinned Firecracker and jailer (section 2).
-3. Get a guest kernel (section 3).
-4. Build the guest rootfs on that host with Alpine 3.23 (`ALPINE_VERSION=3.23`) and note which Node it installs; move the
-   script's default if it works (section 4; decision 6 of
-   [the open-decisions note](design/hosted-pods-open-decisions.md)). The packages declare Node 26.
-5. Run a signalling server the guest can reach (section 5).
-6. Run `REQUIRE_REAL_FIRECRACKER=1 npm run test:real-firecracker` (section 6): a jailed boot with an exec over vsock,
-   guest state kept across snapshot and restore (this is also the first check of `VmPod.restore()` against a real VMM),
-   no route to the metadata address or the host, and nothing left behind after drain. Record the three numbers it prints
-   (boot to exec, VMM memory, restore to exec) against issue #185 section 9's targets.
-7. Check that the guest registers over signalling and its pod id shows in `peers` (section 7; the test does not assert it).
-8. Report as section 8 lists, with the failing command and its output for anything the first run finds.
-
-Not KVM, still open: the Durable Object wake measurement (decisions note, sections 1 and 2). `meshctl` is published and
-has had one real run; see the Status table below.
+Nothing about a real microVM can be shown on a machine without `/dev/kvm`. The ordered checklist for a KVM host (set up
+the host, install Firecracker, get a kernel, build the rootfs, run `REQUIRE_REAL_FIRECRACKER=1 npm run
+test:real-firecracker`, record the three numbers, report) is kept in
+[#221](https://github.com/johnhenry/browsermesh/issues/221#issuecomment-7740389162); the commands, the expected output
+and what to look for are in [`runbook-firecracker-kvm.md`](runbook-firecracker-kvm.md). Everything short of KVM already
+runs and is listed in the runbook's section 0. `meshctl` is published and has had one real run; see the Status table below.
 
 ## Status
 
@@ -65,7 +54,7 @@ stand-ins for the isolate lane) are in `packages/browsermesh-pod`.
 | --- | --- |
 | Firecracker on a real host, full lifecycle | Needs a Linux/KVM host (none here; `/dev/kvm` is absent in Docker Desktop's VM, checked). Everything short of KVM now runs on Linux: the network policy against a real kernel, the guest's exec responder as a process, the whole spike suite. The steps for the rest are the list at the top of this document, with the commands in [`runbook-firecracker-kvm.md`](runbook-firecracker-kvm.md). |
 | `VmPod.restore()` bugs | Fixed in #243 against the fake API; confirmation against a real VMM is part of the runbook. |
-| Durable Object hibernation topology | Decided: cold boot is the sleep (option B). Built and tested in process behind the existing interfaces, see [4.4 Hibernation](#44-hibernation-cold-boot-as-sleep). Not run: a real Durable Object eviction, and the wake time on a deployed Worker (the owner's account). |
+| Durable Object hibernation topology | Decided: cold boot is the sleep (option B). Built and tested in process behind the existing interfaces, see [4.4 Hibernation](#44-hibernation-cold-boot-as-sleep). Not run: a real Durable Object eviction, and the wake time on a deployed Worker (it needs a deployed Cloudflare account). |
 | End to end across a relay | Done for the sealed path: `meshctl --wsh-relay` reaches a host through a pipe relay over a sealed, key-authenticated wsh link, with no signalling server or WebRTC, tested against the in-process pipe relay and a real pod-host service, and run once against a minimal deployed pod host (2026-11-25, the in-memory driver; see the [meshctl README's Status](../packages/browsermesh-meshctl/README.md)). The unsealed relay dialect is deliberately not used for pod-host traffic. `--signaling` (WebRTC) and VMM-backed hosts are not run against a deployment. |
 | Isolate hosts and the compute scorer | Done in #277. |
 | Publish meshctl | Done: `@johnhenry/browsermesh-meshctl` 0.1.0 is on npm (published 2026-11-25), public, in the release list, with a user README (decision 2 of [the decisions note](design/hosted-pods-open-decisions.md), option C). Packed, installed into an empty project and run from outside the repository against the in-process hosts, and run once against a deployed host (2026-11-25, `--wsh-relay`, a minimal host with the in-memory driver; a VMM-backed host and `--signaling` are still unrun). Starts without a repository checkout (#361); `vm` still needs one. |
@@ -448,7 +437,7 @@ existing lifecycle state `cold`, with an optional `sleeping: true` on its status
 | What survives? | The record: podspec and `podId`. The wake checks the pod comes back with the same `podId` and fails `identity-changed` if not (a Durable Object keeps its keypair in its storage). Anything only in memory does not: peers, open connections, in-flight work. A lane that can snapshot should use `snapshot`/`restore`, which keep memory. |
 | How is a sleeping pod found? | `status` and `list` answer from the record without waking it: `state: cold`, `sleeping: true`, `podId`, `sleptAt`, `wakes`. `describe()` states the host's `hibernation: {idleMs, wakeTimeoutMs, discoveryWindowMs}` (null elsewhere). A host's front door that receives mesh traffic for a pod id calls `driver.deliver(podIdOrName, msg)`. |
 | What wakes it? | `send`, `exec` (where the lane has it) and `deliver`, after the service's access checks, so only someone allowed to use a pod can wake it. Never `status`, `list` or `drain` (drain of a sleeper removes the record and reports `exit` `drained`, `restartable: false`). `snapshot`/`restore` of a sleeper are refused `EBUSY` (`asleep`). |
-| How long? | A caller waits at most `wakeTimeoutMs` (default 5 s) and then gets `ETIMEDOUT` (`details.reason: 'wake-timeout'`); the boot goes on, so the next call usually finds it awake. The booting pod waits only `discoveryWindowMs` (default 100 ms, passed as `spawn(spec, {wake})`; the isolate driver forwards it to the Durable Object, which may only shorten its 1.5 s window) to hear its peers. That default is a guess: the measurement is the owner's (see below). |
+| How long? | A caller waits at most `wakeTimeoutMs` (default 5 s) and then gets `ETIMEDOUT` (`details.reason: 'wake-timeout'`); the boot goes on, so the next call usually finds it awake. The booting pod waits only `discoveryWindowMs` (default 100 ms, passed as `spawn(spec, {wake})`; the isolate driver forwards it to the Durable Object, which may only shorten its 1.5 s window) to hear its peers. That default is a guess: the measurement needs a deployed Worker (see below). |
 | What does a caller see meanwhile? | `status` says `booting` with `waking: true`. Concurrent sends share one boot and reach the pod in the order they arrived (up to `maxQueuedPerPod`, default 32, then `EBUSY` `wake-queue-full`); at most `maxConcurrentWakes` (4) boots at once (`EBUSY` `wake-capacity`). The reply to a send that woke the pod carries `woke: true, wakeMs`. The relay does not queue messages for a sleeper, so the queue exists only on the host: a message sent straight to a sleeping pod's id over a relay is lost unless the host's front door calls `deliver`. |
 | A boot that fails? | The pod stays asleep with the failure on its record (`lastWakeError`); the caller gets `EBUSY` `wake-failed`. Nothing retries by itself; the next call tries again. |
 | Host restart? | The record is in the store, so a new driver over the same store lists and wakes its sleepers. Use a durable store (a Durable Object's `ctx.storage` behind the four-method `HibernationStore`); the in-memory one loses them. |
@@ -996,8 +985,7 @@ provides, not by browser same-origin policy.
 
 A third browser-lane driver, a Manifest V3 extension (a service worker driving
 `chrome.tabs` and `chrome.scripting.executeScript`), was written as a spike and
-only ever ran against a fake `chrome` object. It was retired on the owner's
-decision (#272, decision 3 of [the open-decisions note](design/hosted-pods-open-decisions.md))
+only ever ran against a fake `chrome` object. It was retired by decision (#272, decision 3 of [the open-decisions note](design/hosted-pods-open-decisions.md))
 and removed, with no archive copy.
 
 - **It did not run.** Loaded unpacked into a real Chromium (driven with

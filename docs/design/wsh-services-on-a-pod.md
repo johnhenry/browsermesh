@@ -1,13 +1,15 @@
 # wsh services on a pod
 
-Item 6 of [#334](https://github.com/johnhenry/browsermesh/issues/334), per the
-owner's decision of 2026-11-24: a stock wsh client (`wsh`, `wsh-mcp`, `WshClient`)
+Status: **Built** (`@johnhenry/browsermesh-transport`, since 0.8.0).
+
+Item 6 of [#334](https://github.com/johnhenry/browsermesh/issues/334), from the
+decision of 2026-11-24: a stock wsh client (`wsh`, `wsh-mcp`, `WshClient`)
 may use a pod's **objects** and **MCP tools**. Off by default; objects and MCP
 only (never exec, pty, files, the gateway, or any endpoint); opt-in per pod;
 permitted only by the pod's registry grants for the connecting key's pod id.
 Code: `packages/browsermesh-transport/src/wsh-services.mjs`.
 
-There is no open question for the owner here: every choice below is the
+There is no open question here: every choice below is the
 conservative one, and each says what the other choice would cost, so it can be
 changed without redoing the rest.
 

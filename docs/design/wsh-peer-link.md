@@ -1,6 +1,6 @@
 # wsh as a peer-link transport
 
-Status: implemented in `@johnhenry/browsermesh-transport` (`wsh-links.mjs`,
+Status: **Built** (`@johnhenry/browsermesh-transport`, since 0.6.0). Implemented in `@johnhenry/browsermesh-transport` (`wsh-links.mjs`,
 `wsh-pod-transport.mjs`, `wsh-frames.mjs`) and wired through the peer layer in
 `@johnhenry/browsermesh-apps` (`wsh-negotiator.mjs`, `createMeshNode({ wsh })`).
 Resolves issue #273 (option 1). Off by default. What it protects and does not:

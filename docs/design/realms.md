@@ -1,8 +1,8 @@
 # Realms: a portable way to say "this is the mesh, and this is who may be in it"
 
-Status: **partly built; no realm is enforced by a running node yet.** Written 2026-11-26 as a proposal (PR #406), revised the
+Status: **Partly built** (`@johnhenry/browsermesh-realm`, since 0.1.0); no realm is enforced by a running node yet. Written 2026-11-26 as a proposal (PR #406), revised the
 same day after a reverse review, and revised again after the first stages were built, so that the page matches the code.
-Section 2 is what the owner has decided, section 10 what is still open, section 11 the staged order with where each stage
+Section 2 is what has been decided, section 10 what is still open, section 11 the staged order with where each stage
 stands, section 12 what the review changed and section 13 what the implementation changed.
 
 - **Merged on `main`:** strict canonical JSON in primitives (#414); the wallet seed and per-realm identity derivation in
@@ -43,7 +43,7 @@ What is missing is the realm itself: its identity, its rendezvous information, i
 belongs. What the review found is also missing is **a place to present a credential** and **a grant source that does not
 collide with the operator's own grants** (sections 5.5 and 7).
 
-## 2. Decisions already made (owner, 2026-11-26)
+## 2. Decisions already made (2026-11-26)
 
 - Realms are **both public and private**.
 - An always-on peer is **optional, and the realm defines whether it has one**.
@@ -58,7 +58,7 @@ collide with the operator's own grants** (sections 5.5 and 7).
   in v1, and never a key derived straight from a passphrase.
 - Seed derivation is relied on only if it **passes in all three of Chromium, Firefox and WebKit** (the repo's required
   browser checks); if it fails in any, v1 takes the fallback above.
-- **Who persists the seed (decided by the owner while the wallet was built):** the **app** stores the passphrase-sealed seed
+- **Who persists the seed (decided while the wallet was built):** the **app** stores the passphrase-sealed seed
   export; the wallet does not persist the seed, and `save()` does not write derived identities (they are re-derived from
   the seed). Built that way (5.10).
 - A peer adopts a **higher-serial descriptor offered by another peer only after verifying it** end to end against the
@@ -326,7 +326,7 @@ Ed25519 key. The review checked this in Node 26: it works, the public key must b
   seed either; the app stores the passphrase-sealed export (section 2).
 - Existing random identities and external-signer identities cannot be derived.
 - The seed is the only secret to back up, so it is **extractable** in the sense that the manager holds plain bytes, and it
-  leaves only as `exportSeed(passphrase)`; there is **no unencrypted getter**. The cost, accepted by the owner: anything that
+  leaves only as `exportSeed(passphrase)`; there is **no unencrypted getter**. The cost, accepted: anything that
   can run in the page can read the seed while it is loaded. `createSeed` and `importSeed` replace any seed held; identities
   already derived from the old one stay registered.
 - A realm id must be a non-empty string without NUL. There is no length cap and no Unicode normalisation (two forms of the
@@ -476,7 +476,7 @@ TUI, server-side membership enforcement, and a keyless credential.
 
 ## 10. Open questions
 
-Settled by the owner on 2026-11-26 (now in section 2): seed extractable with a passphrase export; HKDF-SHA-256 derivation
+Settled on 2026-11-26 (now in section 2): seed extractable with a passphrase export; HKDF-SHA-256 derivation
 and an encrypted-file backup; derivation relied on only if it passes in Chromium, Firefox and WebKit; independent per-realm
 keys as the fallback; adoption of a descriptor only after verification.
 
@@ -557,12 +557,12 @@ and a node cannot keep an identity across a reload (5.10). Also: roles could sil
 against root compromise and does not (5.1); canonical JSON needed a strict profile (5.2); the encoder is not importable from
 core, so realm depends on primitives only (7); a bounded `revoked` list and renew-before-expiry were added (5.7);
 verifiers clamp lifetime (5.4); and the authority-less id no longer hashes rendezvous URLs (5.9). It also recommended cutting
-the keyless credential, which the owner accepted, and deferring rotation and seed derivation, which the owner chose to keep.
+the keyless credential, which was accepted, and deferring rotation and seed derivation, which was kept.
 
 ## 13. What the implementation changed
 
 Where the build departed from the first design, or settled something the first design left open. None of these changes an
-owner decision in section 2; where a built detail narrows a decision, it says so.
+decision in section 2; where a built detail narrows a decision, it says so.
 
 - **The credential subject is the pod id**, not the raw public key. A link exposes only `peerKey`, the pod id, and the
   exchange checks `checkSubject(credential, peerKey)`. (An earlier collected correction said "public key"; it was wrong, and

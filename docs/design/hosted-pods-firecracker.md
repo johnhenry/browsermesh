@@ -1,5 +1,8 @@
 # Hosted pods: the Firecracker (microVM) lane driver
 
+Status: **Partly built**. The driver and its tests run against a fake API and a real Firecracker API client; no real microVM
+has been booted in the jailer (see the box below).
+
 Part of [#185](https://github.com/johnhenry/browsermesh/issues/185). This is
 the specification of the microVM lane's host driver, written against the lane
 driver interface (`PodHostDriver`, `packages/browsermesh-pod/src/host-protocol.mjs`)

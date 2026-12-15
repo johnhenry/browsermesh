@@ -1,39 +1,31 @@
 # wsh and browsermesh
 
-[wsh](https://github.com/johnhenry/wsh) and browsermesh are two projects by the same author that overlap in
-a few places and are kept apart in the rest. This page says what each is, where the code meets, how a capability in one
-is written in the other, how a key relates, how to run objects across the mesh, what is deliberately not shared, and what
-has not been verified. It describes this repository at the time of writing; where it names a wsh version it means that was
-the version built and tested against. wsh's own view of the same boundary is
+[wsh](https://github.com/johnhenry/wsh) and browsermesh are two projects that overlap in a few places and are kept apart
+in the rest. This page says what each is, which package needs which wsh, where the code meets, how a capability in one is
+written in the other, how a key relates, how to run objects across the mesh, what is deliberately not shared, and what has
+not been verified. wsh's own view of the same boundary is
 [`spec/wsh-and-browsermesh.md`](https://github.com/johnhenry/wsh/blob/main/spec/wsh-and-browsermesh.md) in the wsh
-repository (written against wsh 0.52.0); the two pages describe one boundary and should agree.
+repository; the two pages describe one boundary and should agree. Terms (host, pod id, fingerprint, realm and the rest) are defined in [`concepts.md`](concepts.md).
 
 ## Versions
 
-The repository installs `@johnhenry/wsh` `^0.62.1` as a dev dependency (the root and `browsermesh-mcp`,
-`browsermesh-netway`, `browsermesh-objects`, `browsermesh-primitives`, `browsermesh-transport`, `browsermesh-egress` and
-`browsermesh-meshctl`), so what its tests ran against is wsh **0.62.1**. This table is the one place that says, for every
-package, what range it accepts as a peer and why; other pages point here.
+This table says, for every package that touches wsh, what range it accepts as a peer and why that floor. Other pages point
+here. A test (`scripts/wsh-boundary.test.mjs`) checks every row against the package's `package.json`, so a range changed
+there fails until this table says the same. The repository's own tests run against the one wsh release that the root
+`package.json` lists under `devDependencies`; no release number is typed on this page.
 
-| Package | wsh peer range | Floor, and why | Tested |
-| --- | --- | --- | --- |
-| `browsermesh-transport` | optional, `*` | Links (`WshPeerLinks`, `WshPodTransport`): 0.45, the release the link was built on (a named endpoint on a sealed session). `WshServices`, `WshRelay` and anything that serves a mesh channel: 0.50 (`onSealed`, `authorizesItself`, `@johnhenry/wsh/duplex`). The range is `*` on purpose: without `watchPairing` (an older wsh) hosts are created with `loginTimeoutMs: 0`, so an older wsh keeps behaving as before; see "Not verified" | links 0.45.0 to 0.48.0 when added, the whole suite on 0.45.0 and 0.49.0 (services excepted on 0.45), and the repository's installed releases 0.54.1 to 0.62.1 |
-| `browsermesh-objects` | required, `>=0.49.0 <1.0.0` | 0.49: wsh's transport-neutral caller identity (`who`) and the capability vectors the notation tests run against | 0.49.0 to 0.62.1 |
-| `browsermesh-mcp` | required, `>=0.49.0 <1.0.0` | 0.49: `serveMcpOverDuplex` with its `mcp-tool` / `mcp-call` hook, and the same `who` | 0.49.0 to 0.62.1 |
-| `browsermesh-egress` | optional, `>=0.55.0 <1.0.0` | 0.55: the address guard (`@johnhenry/wsh/address-guard`) that the provider's Node entry (`./node`) dials through; nothing else in the package loads wsh | 0.55.0 to 0.62.1 |
-| `browsermesh-meshctl` | optional, `>=0.55.0 <1.0.0` | Needed only for `--wsh-relay` and `--signaling`. The floor is the release the real-mesh path (and the transport's `/wsh` subpath it calls) was written and run against; it is not tested on older ones | 0.55.0 to 0.62.1 |
-| `browsermesh-netway` | none (dev only) | `GatewayBackend` takes a client you give it; nothing is imported | dev suite on 0.57.0 to 0.62.1 (the half-close rule is wsh 0.57's) |
-| `browsermesh-primitives` | none (dev only) | The key conversions are checked against `@johnhenry/wsh/identity` in tests only | dev suite on 0.62.1 |
+| Package | wsh peer range | Floor, and why |
+| --- | --- | --- |
+| `browsermesh-transport` | optional, `*` | Links (`WshPeerLinks`, `WshPodTransport`): 0.45, the release the link was built on (a named endpoint on a sealed session). `WshServices`, `WshRelay` and anything that serves a mesh channel: 0.50 (`onSealed`, `authorizesItself`, `@johnhenry/wsh/duplex`). The range is `*` on purpose: without `watchPairing` (an older wsh) hosts are created with `loginTimeoutMs: 0`, so an older wsh keeps behaving as before; see "Not verified" |
+| `browsermesh-objects` | required, `>=0.49.0 <1.0.0` | 0.49: wsh's transport-neutral caller identity (`who`) and the capability vectors the notation tests run against |
+| `browsermesh-mcp` | required, `>=0.49.0 <1.0.0` | 0.49: `serveMcpOverDuplex` with its `mcp-tool` / `mcp-call` hook, and the same `who` |
+| `browsermesh-egress` | optional, `>=0.55.0 <1.0.0` | 0.55: the address guard (`@johnhenry/wsh/address-guard`) that the provider's Node entry (`./node`) dials through; nothing else in the package loads wsh |
+| `browsermesh-meshctl` | optional, `>=0.55.0 <1.0.0` | Needed only for `--wsh-relay` and `--signaling`. The floor is the release the real-mesh path (and the transport's `/wsh` subpath it calls) was written and run against; it is not tested on older ones |
+| `browsermesh-netway` | none (dev only) | `GatewayBackend` takes a client you give it; nothing is imported. The half-close rule it follows is wsh 0.57's |
+| `browsermesh-primitives` | none (dev only) | The key conversions are checked against `@johnhenry/wsh/identity` in tests only |
 
 The other packages (`core`, `pod`, `apps`, `discovery`, `sync`, `kernel`, `embed`, `ingress`, `priority-mux`, `realm`) do
-not depend on wsh. "Tested" is what was run and passed, not a promise about the releases in between: 0.58.0 was never installed
-on its own (the repository went from 0.57.0 to 0.59.0, and then to 0.62.1: 0.60.0, 0.61.0 and 0.62.0 were never installed on their own). A range that admits a release is not a claim it was run; see "Not verified".
-
-No package here needs anything that is new in 0.56 (`client.forwardEndpoint`, the fixes to a local forward's `close()` and to a
-reverse forward, and a forward or the Node gateway's unix listener removing only the socket it made): none of them uses a wsh
-forward, so every peer range above is unchanged and still admits everything it did. Nor does any package need 0.57 (below): the
-half-close rule is a change in what a wsh host does, and every peer range keeps admitting the hosts it admitted. What 0.57 changed
-for the code here is under "Half-close".
+not depend on wsh. A range that admits a release is not a claim that the release was run; see "Not verified".
 
 ## Half-close (wsh 0.57)
 
@@ -156,13 +148,11 @@ The grants are the same scopes as above. Design: [`design/wsh-services-on-a-pod.
 
 ## Not verified
 
-* Built and run against wsh 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.54.0, 0.54.1, 0.55.0, 0.56.1, 0.57.0, 0.59.0 and 0.62.1 (tested range of `browsermesh-objects` and
-  `browsermesh-mcp`: 0.49.0 to 0.62.1, the peer range starts at 0.49.0; the earlier ones were run when they were the newest,
-  the last is what the repository now installs; 0.53.0, 0.56.0, 0.58.0, 0.60.0, 0.61.0 and 0.62.0 were never installed on their own, the repository went from
-  0.52.0 to 0.54.0, from 0.55.0 to 0.56.1, from 0.57.0 to 0.59.0 and from 0.59.0 to 0.62.1, so what those changed was run only as part of the next one). The unit suites of every
-  package, the real-peer suites (WebRTC), the examples and the browser specs were all run on 0.57.0 (see the pull request for which
-  browsers); on 0.59.0 the unit suites of `primitives`, `netway`, `pod`, `transport`, `objects`, `mcp`, `egress`, `ingress`, `meshctl`
-  and `apps` were run and pass (the real-peer, browser and example runs were not repeated on 0.59.0 for that change). On 0.62.1 the unit suites of every package that imports wsh, the real-peer suites of `transport`, `apps`, `objects`, `mcp`, `ingress` and `egress` and all the examples were run (the browser specs were not); the only failures were WebRTC data-channel and load flakes in tests that do not touch wsh (issue #430), and nothing that 0.60.0 to 0.62.1 changed (the gateway's `released` close, `relay-gateway`, an injected gateway network, grants that end gateway connections at expiry, #308) broke a test.
+* The repository installs one wsh release (the root `devDependencies` entry), and the unit suites of every package that
+  imports wsh, the real-peer suites and the examples run against it. Older releases inside a peer range were run when they
+  were the newest and are not re-run; what a release between two that were run changed was exercised only as part of the next
+  one. Browser specs are run on the release current at the time and are not repeated for every wsh release; the only failures
+  seen on recent runs were WebRTC data-channel and load flakes in tests that do not touch wsh (issue #430).
 * The half-close rule against a host that predates it (wsh 0.56 and earlier) is covered at the message level only (the mock host
   of `gateway-backend.test.mjs` and `gateway-half-close.test.mjs`), not against a real older host: the repository installs one wsh.
 * wsh 0.53.0 and 0.54.0 put two deadlines on a wsh host: a connection that has not completed its login `loginTimeoutMs`
@@ -202,7 +192,7 @@ The grants are the same scopes as above. Design: [`design/wsh-services-on-a-pod.
   about comments, does not check the capability vocabulary and refuses a duplicate) are listed in
   `packages/browsermesh-primitives/test/wsh-identity-parity.test.mjs`.
 * That an `rpc` channel works on a sealed session from wsh 0.46.0 is wsh's claim (johnhenry/wsh#191) and was not re-tested
-  here. The repository's own wsh link tests (116, plus example 18) pass on wsh 0.45.0, 0.46.0, 0.46.1, 0.47.0 and 0.48.0.
+  here. The wsh link tests (and example 18) were also run on wsh 0.45 to 0.48 when those were current and are not re-run.
 * The wsh peer link is tested over an in-process pipe relay and real wsh handshakes; it is not run in a browser, and
   not against the real relay server.
 * Objects over the mesh run in real Chromium, Firefox and WebKit over real WebRTC, but the page runs wsh's transport-neutral
@@ -223,7 +213,7 @@ The grants are the same scopes as above. Design: [`design/wsh-services-on-a-pod.
   256 KiB of credit granted); and one UDP datagram sent through the host reaches a real UDP socket (UDP is send-only: no
   reply is read). Against `createMemoryHost` it checks that TCP, DNS and listen are refused.
   The two hosts are the Node implementations joined to the client by an in-memory socket pair, not a network connection,
-  and the test skips when `@johnhenry/wsh` is not installed. It was written against wsh 0.52.0 and now runs against 0.54.1;
+  and the test skips when `@johnhenry/wsh` is not installed. It runs against the installed release;
   the Rust `wsh-server` was not run, a host from before `gateway-credit` was not run (that path is covered by
   `gateway-credit.test.mjs` against the mock only), no browser run covers the gateway path, and a gateway timeout (code 8)
   and an older gateway's 5 are checked only against the mock and wsh's exported code table (`gateway-parity.test.mjs`),

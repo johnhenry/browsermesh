@@ -1,5 +1,7 @@
 # MCP across the mesh
 
+Status: **Built** (`@johnhenry/browsermesh-mcp`, since 0.1.0).
+
 A page's WebMCP tools, and any explicit list of tools, reachable from another
 browser over a browsermesh protocol channel, with no wsh relay in between.
 Item 3 of [#334](https://github.com/johnhenry/browsermesh/issues/334). Code:

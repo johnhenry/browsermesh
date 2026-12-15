@@ -1,5 +1,8 @@
 # Hosted pods: what a pod can reach on its host (security review)
 
+Status: **Partly built**. The in-process and isolate lanes are built and their denials tested; the microVM lane has never
+booted a real VM, and its rows are marked as not tested.
+
 Part of [#185](https://github.com/johnhenry/browsermesh/issues/185). A review
 of what code running as a hosted pod can reach, per lane, with the tests that
 pin each denial that can be tested on a development machine, and a list of

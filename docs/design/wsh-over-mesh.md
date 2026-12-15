@@ -1,13 +1,15 @@
 # wsh over a mesh link
 
+Status: **Built** (`@johnhenry/browsermesh-transport`: the relaying pod since 0.10.0, services over a mesh channel since 0.9.0).
+
 Item 7 of [#334](https://github.com/johnhenry/browsermesh/issues/334): a pod serves, or dials, a wsh session over a
 channel between two pods instead of over a relay. Built on wsh 0.50's `@johnhenry/wsh/duplex` (`createDuplexSocket`,
 `serveWshOverDuplex`, `connectWshOverDuplex`) and its design note `spec/duplex-binding.md`, which this page does not repeat.
 
-## Decided (owner, 2026-11-24)
+## Decided (2026-11-24)
 
 The question this note asked was: should a pod relay a wsh session for a mesh peer (a mesh `--via`), and under which scope and
-bounds? The owner's answer: **yes, with a per-target grant.** Part (b) is specified below ("The relaying pod") and built in
+bounds? The answer: **yes, with a per-target grant.** Part (b) is specified below ("The relaying pod") and built in
 `packages/browsermesh-transport/src/wsh-relay.mjs`.
 
 - Off by default; nothing in the repository constructs it. A pod relays only when the embedder creates and starts a `WshRelay`

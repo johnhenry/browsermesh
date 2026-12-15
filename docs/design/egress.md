@@ -1,11 +1,11 @@
 # Egress: a pod that lends its network access to peers
 
-Status: research and design for [#379](https://github.com/johnhenry/browsermesh/issues/379), written 2026-11-25 against
+Status: **Built** (`@johnhenry/browsermesh-egress`, since 0.1.0). Research and design for [#379](https://github.com/johnhenry/browsermesh/issues/379), written 2026-11-25 against
 `main` and `@johnhenry/wsh` 0.54.1. **Option (ii) is built, stages 1 to 4**, as `@johnhenry/browsermesh-egress` (TCP connect
 and A lookup, grants, destination sets, wide mode, budgets, audit, metering, revocation, no chaining, a consumer with a netway
 backend; then the fetch form, UDP, the `browsermesh-egress` command and a browser spec); what the package does is in its README
 and in [security.md](../security.md#egress). The rest of this page is the design as it was written and is kept as it was,
-except where the owner's decisions and the building replaced it:
+except where later decisions and the building replaced it:
 
 - The package is `@johnhenry/browsermesh-egress`.
 - A wide "any public destination" mode exists, only behind the provider operator's explicit acknowledgement
@@ -24,7 +24,7 @@ except where the owner's decisions and the building replaced it:
   request authorised against the consumer's own fetch grants (so the redirect to a destination without a grant is
   `redirect-refused` before any lookup), GET and HEAD by default and POST and the other methods only when the operator lists
   them (CONNECT and TRACE never), and the headers are allow-lists in both directions.
-- **UDP, as built (stage 4, the owner wanted it):** one flow per destination as two streams carrying datagram frames (a
+- **UDP, as built (stage 4, decided to include it):** one flow per destination as two streams carrying datagram frames (a
   2-byte length and the payload), over a datagram socket connected to the checked address (wsh's `dialUdpChecked`: the kernel
   drops every other source). Datagram semantics are stated: over the mesh the flow is reliable and ordered, beyond the provider
   the network keeps UDP's, and the provider drops, silently and counted, what it will not pass on. The note's "wsh's bounds"
@@ -81,7 +81,7 @@ code. Line numbers are for `main` at the time of writing.
    protocol `egress` v1 on the protocol seam, per-destination grants in the registry, the provider's address policy taken
    from wsh's gateway rather than rewritten, off by default everywhere. Fix `GatewayBackend` separately (it matters today
    to `MeshRelayHost` users). The fetch form and UDP come later; a Wisp front end only if an existing Wisp client must be
-   served. Section 6 has the stages and the decisions that are the owner's.
+   served. Section 6 has the stages and the decisions that were open.
 
 ## 1. Survey: what gives a peer outbound network today
 
@@ -222,7 +222,7 @@ From the `@johnhenry/wsh` 0.54.1 README and source **(V, lines named)**:
   wsh's address rule gets it by running a wsh host, not by importing a function.
 - **Not mesh-granted today**: the capability table says `gateway:*` "is never granted from mesh trust" and has no mesh scope
   (`docs/capability-notation.md`, table last row; `docs/wsh-and-browsermesh.md:107`) **(V)**. Egress is a deliberate, narrow
-  new mesh scope (section 4), not a translation of those, and the owner should say so in those two pages when it is built.
+  new mesh scope (section 4), not a translation of those, and those two pages should say so when it is built.
 
 ### 1.5 Fetching: `createProxyHandler`, `ServerSharing`, `createBrowserMeshFetch`
 
@@ -329,7 +329,7 @@ name an IP was for. Three ways, in order of preference:
    consumer sent for a granted name. A program that connects to a literal IP (no lookup) has no name, and falls to way 2.
 2. **Grants and sets that name addresses** (`egress:tcp:203.0.113.7:443`, or a set with a CIDR): a connect to an IP literal
    is allowed only if an IP-literal grant or set entry covers it.
-3. **The "public internet" mode** (4.2), if the owner decides it exists: the provider checks every resolved address is public
+3. **The "public internet" mode** (4.2), if it is decided that it exists: the provider checks every resolved address is public
    and nothing more.
 Without 3 the first consumer can only do curated destinations (a registry mirror, a package host), which is a smaller product
 than "containers get a network"; this is the single decision that most decides whether the consumer finds egress useful.
@@ -396,7 +396,7 @@ UDP, DNS, flow control and the failure table are wsh's own; one session carries 
 carries a wsh client and its sealing in the tab and must use `openTcp`, not `GatewayBackend`; grants become wsh capability
 strings with `*` and `*.suffix` hosts, so the "never a bare wildcard" rule must be enforced in the mapping rather than by
 construction; it reverses the written rule that gateway rights are never given from mesh trust (`capability-notation.md`),
-which is the owner's to reverse; per-consumer byte, rate and time budgets and audit are still to build, so most of the work
+which would take a recorded decision to reverse; per-consumer byte, rate and time budgets and audit are still to build, so most of the work
 of (ii) remains. It is a reasonable second implementation; I do not recommend it first, because it asks more of the consumer
 and of the docs for less.
 
@@ -482,7 +482,7 @@ or the protocol channel's raw messages with a client that accepts a custom socke
 determined). A Wisp server has no per-destination grants, only allow and deny lists, so the provider's policy would sit in
 the front end and lose the registry's per-peer model unless the whole Wisp connection is one grant.
 
-**It is not needed by the first consumer**, which has its own backend slot and needs no Wisp. It matters if the owner wants
+**It is not needed by the first consumer**, which has its own backend slot and needs no Wisp. It matters if
 *existing unmodified Wisp clients* (other projects) to use a mesh peer. Then it is a thin extra front end over the (ii) core:
 a `wisp` protocol of raw messages that translates packets to `connect` and streams. Defer; build only on demand.
 
@@ -553,7 +553,7 @@ wildcard grants follows from `matchScope` **(I)**). If a probe is allowed and `w
 refused `wildcard-grant`, even if an exact grant would also cover it. A set containing a bare `*` host is refused at
 construction the same way, as `WshRelay` refuses a `*` target.
 
-**Deliberately allowing "the public internet" (if the owner decides it exists at all, section 6.4).** A wildcard is more
+**Deliberately allowing "the public internet" (if it is decided that it exists at all, section 6.4).** A wildcard is more
 dangerous here than in the relay: a relay wildcard lets a peer name any *pod*; an egress wildcard turns the provider into
 an open proxy for the whole network. So the acknowledgement is stronger than one boolean:
 `wideDestinations: { acknowledge: 'any-public-address', maxConsumers, ... }`, plus `start()` demanding an `indicator`
@@ -620,7 +620,7 @@ its own TLS, it should prefer it; I know of no page-side TLS client in this repo
 ### 4.6 Budgets: bytes, connections, rate and time, per consumer and global
 
 Every dimension is bounded and every bound has a named refusal or end reason, a default and a test. The numbers are my
-proposals from the closest existing defaults, and the first three rows are the owner's to set (section 6.4); a limit may be
+proposals from the closest existing defaults, and the first three rows are decisions (section 6.4); a limit may be
 lowered by an operator but a wide-mode provider may not set one to unlimited.
 
 | Dimension | Proposed default | Taken from |
@@ -758,7 +758,7 @@ package; the provider's address policy taken from the wsh gateway in-process (3.
    named.
 
 What I would **not** do: put the provider in the tab (impossible), accept a destination from a peer without a grant, or
-re-export wsh's gateway through the mesh under a mesh scope without the owner reversing the written rule.
+re-export wsh's gateway through the mesh under a mesh scope without a recorded decision reversing the written rule.
 
 ### 6.2 Staged build plan, one worker per stage
 
@@ -794,7 +794,7 @@ consumer); docs: README, a `docs/security.md` section with this threat table, th
 and response policy, streamed body, GET and HEAD, then `POST` only on request; hostile-destination tests (a redirect to a
 private address, a slow body, an oversize body, `Set-Cookie`, a response that lies about length); real two-peer and Chromium.
 
-**Stage 4: UDP, only if the owner wants it.** One destination per flow, replies read, wsh's bounds, datagram semantics
+**Stage 4: UDP, only if it is wanted.** One destination per flow, replies read, wsh's bounds, datagram semantics
 stated (a payload may be dropped); needs a real-host UDP test, which no layer has today. The first consumer does not need it.
 
 **Stage 5 (on demand): a Wisp front end** over the stage 1 core, if an unmodified Wisp client must be served. Needs the Wisp
@@ -802,10 +802,10 @@ specification read first.
 
 ### 6.3 Which stage gives the first consumer something to use
 
-Stage 2, with stage 1. Stage 0 is not on its path. It is useful *before* the consumer relies on the mesh only if the owner
-wants the existing `MeshRelayHost` path fixed.
+Stage 2, with stage 1. Stage 0 is not on its path. It is useful *before* the consumer relies on the mesh only if the
+existing `MeshRelayHost` path is to be fixed.
 
-### 6.4 Decisions that are the owner's
+### 6.4 Decisions
 
 1. **The package name.** `@johnhenry/browsermesh-egress` mirrors ingress and is what the issue says; an alternative is
    `-gateway` (collides in meaning with wsh's gateway).
