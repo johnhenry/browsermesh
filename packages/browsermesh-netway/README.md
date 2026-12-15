@@ -60,6 +60,8 @@ await net.close();
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/netway.md).
+
 ### Constants & Errors
 
 - `DEFAULTS` -- default configuration values

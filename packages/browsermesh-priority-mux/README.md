@@ -146,6 +146,8 @@ knowledge of any particular ecosystem's message-type names.
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/priority-mux.md).
+
 - `new PriorityMux(adapter, opts)` -- `opts`: `chunkSize` (default 16384),
   `tiers` (default `['high','normal','low']`), `starvationGuardInterval`
   (default 8), `priorityOf(data)`, `defaultPriority` (default `'normal'`),

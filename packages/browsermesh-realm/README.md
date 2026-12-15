@@ -215,6 +215,8 @@ hand); `vectors.test.mjs` fails if the committed files drift from what the gener
 
 ## TypeScript
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/realm.md).
+
 The package ships type declarations (`src/index.d.ts`, declared through `types`).
 
 ## License

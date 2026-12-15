@@ -57,6 +57,8 @@ exact contract `sendMessage()` relies on.
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/embed.md).
+
 `EmbeddedPod` extends `Pod` (all of `Pod`'s getters, `on`/`off` and lifecycle events apply).
 
 - `new EmbeddedPod(config)`: `config` takes `containerId` (default `browsermesh`), `agent`, `provider`, `model`, `tools`, and `theme` (`accent`, `bg`, `fg`).

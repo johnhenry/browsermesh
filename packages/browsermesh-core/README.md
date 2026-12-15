@@ -162,6 +162,8 @@ protection is provided.
 
 ## API
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/core.md).
+
 The package root exports these modules. A second entry point, `@johnhenry/browsermesh-core/compat`, exports the `BrowserTool` and `BrowserToolRegistry` shims that the tool classes below extend when used standalone (`BrowserTool#execute()` throws "not implemented" by design).
 
 | Module | Key Exports |

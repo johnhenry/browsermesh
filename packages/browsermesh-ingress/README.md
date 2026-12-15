@@ -182,6 +182,8 @@ byte-stream protocol with the same pin, caps and grants as `http` is the missing
 
 ## Library
 
+Every export, with its kind, signature and source file, is listed in the [generated API index](https://github.com/johnhenry/browsermesh/blob/main/docs/api/ingress.md).
+
 ```js
 import { attachService, createMeshProtocolService } from '@johnhenry/browsermesh-apps'
 import { createMeshIngress } from '@johnhenry/browsermesh-ingress'
