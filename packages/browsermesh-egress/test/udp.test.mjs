@@ -40,8 +40,10 @@ describe('a flow', () => {
     await flow.send(bytes(''))
     await flow.send(bytes('three'))
     const replies = await readN(flow, 3)
-    assert.deepEqual(replies.map(text), ['re:one', 're:', 're:three'])
-    assert.deepEqual(origin.received.map(text), ['one', '', 'three'])
+    // Compared as sets of payloads: UDP promises no order, and macOS hands an empty datagram to a loopback socket ahead of
+    // ones already queued there. (The order this package itself keeps is checked over the stream, in the next test.)
+    assert.deepEqual(replies.map(text).sort(), ['re:', 're:one', 're:three'])
+    assert.deepEqual(origin.received.map(text).sort(), ['', 'one', 'three'])
     assert.equal(origin.sources.size, 1)
     await flow.close()
     await until(() => audit.some((r) => r.event === 'egress-close'), 'the close to be audited')
