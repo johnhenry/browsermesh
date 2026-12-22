@@ -1172,27 +1172,30 @@ describe('HandshakeCoordinator glare (simultaneous bidirectional connectToPeer)'
     assert.equal(factoryHi.calls.create, 1)
   })
 
-  it('the designated-loser side falls back to its own offer if the winner never actually connects (no permanent hang)', async () => {
+  it('the designated-loser side times out, and never sends its own offer, if the winner is not there (no permanent hang)', async () => {
     const podLo = 'pod-aaaa'
     const podHi = 'pod-bbbb'
 
+    let sock
     const signalerHi = new SignalingClient({
       url: 'ws://mock/hi',
       localPodId: podHi,
-      _WebSocket: function () { return new MockWebSocket('ws://mock/hi') },
+      _WebSocket: function () { return (sock = new MockWebSocket('ws://mock/hi')) },
     })
     await signalerHi.connect()
 
     const factoryHi = createInstrumentedTransportFactory()
     const coordHi = new HandshakeCoordinator({ localPodId: podHi, signalingClient: signalerHi, transportFactory: factoryHi })
 
-    // podLo never actually calls connectToPeer() (offline, or simply never
-    // discovered podHi) -- so no offer will ever arrive. coordHi must not
-    // hang forever waiting for one; it should time out like the existing
-    // "Connection timeout" behavior on the offerer path.
+    // podLo is not online, so coordHi's request for an offer goes unanswered.
+    // coordHi must not hang forever waiting; it should time out like the
+    // existing "Connection timeout" behavior on the offerer path. (An online
+    // podLo that only listens: handshake-request-offer.test.mjs.)
     await assert.rejects(
       coordHi.connectToPeer(podLo, { timeout: 25 }),
       /Timed out waiting for .*offer|glare/i,
     )
+    assert.equal(factoryHi.calls.negotiate, 0, 'losing the tie-break never turns into an offer')
+    assert.equal(sock.sent.some((m) => m.type === 'offer'), false)
   })
 })

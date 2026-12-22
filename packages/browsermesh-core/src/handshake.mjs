@@ -139,6 +139,15 @@ const DEFAULT_MAX_CONSUMED_NONCES = 10_000
 /** Default connection timeout in milliseconds. */
 const DEFAULT_TIMEOUT_MS = 30_000
 
+/**
+ * What a pod that may not offer (it lost the glare tie-break) sends to ask the
+ * designated offerer for one. It travels as `{ type: 'signal', signal: 'request-offer' }`
+ * and not as a message type of its own: the signalling server forwards only
+ * offer / answer / ice-candidate / signal and refuses any other type, so this
+ * needs no server change, and a client that does not know it ignores it.
+ */
+const REQUEST_OFFER = 'request-offer'
+
 // ---------------------------------------------------------------------------
 // Signalling protocol 2 (authenticated registration) and the ICE-server fetch
 // ---------------------------------------------------------------------------
@@ -579,6 +588,25 @@ export class SignalingClient {
    */
   sendIceCandidate(remotePodId, candidate) {
     this.send(remotePodId, 'ice-candidate', { candidate })
+  }
+
+  /**
+   * Ask a remote peer to send us an offer (see `HandshakeCoordinator.connectToPeer`).
+   * @param {string} remotePodId
+   */
+  requestOffer(remotePodId) {
+    this.send(remotePodId, 'signal', { signal: REQUEST_OFFER })
+  }
+
+  /**
+   * Register callback for a peer asking us to send it an offer.
+   * @param {Function} cb - Receives (data, fromPodId)
+   * @returns {() => void} Unsubscribe
+   */
+  onRequestOffer(cb) {
+    return this.on('signal', (data, fromPodId) => {
+      if (data.signal === REQUEST_OFFER) cb(data, fromPodId)
+    })
   }
 
   /**
@@ -1134,6 +1162,7 @@ export class HandshakeCoordinator {
       this.#signalingClient.onOffer((data, fromPodId) => {
         this.#fire('incoming', { remotePodId: fromPodId, offer: data.offer })
       })
+      this.#signalingClient.onRequestOffer?.((_data, fromPodId) => this.#handleOfferRequest(fromPodId))
     }
   }
 
@@ -1163,6 +1192,12 @@ export class HandshakeCoordinator {
    *
    * Uses the transport factory to negotiate the best transport, passing
    * the signaling client as the signaler bridge.
+   *
+   * Only the lower pod id of a pair sends an offer. When the local id is the
+   * higher one this asks the remote pod for its offer and waits for it, so a
+   * pod that is online and only listening (`onIncomingConnection()`) can be
+   * reached from either side. A remote release that does not know the request
+   * ignores it, and the call times out unless that pod dials too.
    *
    * @param {string} remotePodId - Target peer identifier
    * @param {object} [opts]
@@ -1199,9 +1234,17 @@ export class HandshakeCoordinator {
       // whose ID sorts lower is always the designated offerer. We are not
       // it, so don't race our own offer -- wait for remotePodId's offer to
       // arrive over signaling and be handled by acceptConnection(), and
-      // adopt that session instead.
+      // adopt that session instead. remotePodId may only be listening, with
+      // no reason of its own to dial us, so ask it for that offer (#507).
       this.#onLog(2, `Deferring to ${remotePodId} as designated offerer (glare tie-break)`)
-      return this.#waitForPeerConnection(remotePodId, timeout)
+      const waiting = this.#waitForPeerConnection(remotePodId, timeout)
+      try {
+        this.#signalingClient.requestOffer?.(remotePodId)
+      } catch (e) {
+        // Not fatal: remotePodId may still dial us before the timeout.
+        this.#onLog(1, `Could not ask ${remotePodId} for an offer: ${e?.message ?? e}`)
+      }
+      return waiting
     }
 
     this.#onLog(2, `Initiating connection to ${remotePodId}`)
@@ -1255,10 +1298,12 @@ export class HandshakeCoordinator {
    * Accept an incoming connection from a remote peer.
    *
    * Handles an incoming WebRTC offer by creating a transport via the
-   * factory and invoking its handleOffer method.
+   * factory and invoking its handleOffer method. When `offer` is a request
+   * for one (`{ type: 'request-offer' }`, see onIncomingConnection), accepting
+   * means sending our own offer.
    *
    * @param {string} remotePodId - Initiating peer identifier
-   * @param {object} offer - SDP offer
+   * @param {object} offer - SDP offer, or the request as `incoming` delivered it
    * @param {object} [opts]
    * @param {object[]} [opts.iceServers] - Overrides the constructor default
    * @param {'all'|'relay'} [opts.iceTransportPolicy] - Overrides the constructor default
@@ -1271,6 +1316,10 @@ export class HandshakeCoordinator {
     if (!this.#signalingClient) {
       throw new Error('SignalingClient is required for acceptConnection')
     }
+
+    // The peer may not offer and asked us to. connectToPeer() reuses a
+    // negotiation that has started since, so a repeated request is harmless.
+    if (offer?.type === REQUEST_OFFER) return this.connectToPeer(remotePodId, opts)
 
     // Glare handling (#202): mirror connectToPeer()'s dedup.
     const existing = this.#peerConnections.get(remotePodId)
@@ -1424,7 +1473,11 @@ export class HandshakeCoordinator {
    * Register a callback for incoming connection requests.
    *
    * The callback receives ({ remotePodId, offer }) when another peer
-   * initiates a connection via the signaling server.
+   * initiates a connection via the signaling server. Pass both to
+   * `acceptConnection()` to accept; do nothing to decline.
+   *
+   * `offer` is an SDP offer, or `{ type: 'request-offer' }` (no `sdp`) when
+   * the caller has the higher pod id and so asks this pod to offer.
    *
    * @param {Function} cb
    */
@@ -1477,6 +1530,22 @@ export class HandshakeCoordinator {
    */
   #isDesignatedOfferer(remotePodId) {
     return this.#localPodId < remotePodId
+  }
+
+  /**
+   * A peer that may not offer asks for ours. It is a connection attempt like
+   * an incoming offer, so the application decides: it is announced as
+   * `incoming`, and acceptConnection() then sends the offer.
+   * @param {string} remotePodId
+   */
+  #handleOfferRequest(remotePodId) {
+    // Not ours to send: honouring it would bring glare back.
+    if (!remotePodId || !this.#isDesignatedOfferer(remotePodId)) return
+    if (this.#peerConnections.has(remotePodId)) {
+      this.#onLog(2, `Ignoring offer request from ${remotePodId}: already negotiating or connected`)
+      return
+    }
+    this.#fire('incoming', { remotePodId, offer: { type: REQUEST_OFFER } })
   }
 
   /**
@@ -1568,7 +1637,8 @@ export class HandshakeCoordinator {
   }
 
   /**
-   * Fire all listeners for a given event, swallowing listener errors.
+   * Fire all listeners for a given event, swallowing listener errors
+   * (thrown, or a rejection of the promise a listener returned).
    * @param {string} event
    * @param {*} data
    */
@@ -1576,7 +1646,17 @@ export class HandshakeCoordinator {
     const set = this.#listeners.get(event)
     if (!set) return
     for (const cb of set) {
-      try { cb(data) } catch (e) { silentCatch('handshake', 'swallow-listener-errors', e) }
+      try {
+        // `(e) => coord.acceptConnection(...)` returns a promise: a peer that
+        // goes away mid-negotiation must not become an unhandled rejection.
+        const result = cb(data)
+        if (typeof result?.then === 'function') {
+          result.then(undefined, (e) => {
+            this.#onLog(1, `'${event}' listener failed: ${e?.message ?? e}`)
+            silentCatch('handshake', 'swallow-listener-errors', e)
+          })
+        }
+      } catch (e) { silentCatch('handshake', 'swallow-listener-errors', e) }
     }
   }
 }
