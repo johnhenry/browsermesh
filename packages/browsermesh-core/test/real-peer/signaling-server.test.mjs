@@ -123,6 +123,15 @@ describe('real signalling server: open mode', { skip }, () => {
     assert.equal(a.isSourceVerified(d), false)
   })
 
+  it('forwards a request for an offer', async () => {
+    const a = track(new SignalingClient({ url: srv.wsUrl, localPodId: 'ask-a', waitForRegistration: true }))
+    const b = track(new SignalingClient({ url: srv.wsUrl, localPodId: 'ask-b', waitForRegistration: true }))
+    await a.connect(); await b.connect()
+    const asked = new Promise((resolve) => a.onRequestOffer((_data, from) => resolve(from)))
+    b.requestOffer('ask-a')
+    assert.equal(await asked, 'ask-b')
+  })
+
   it('a client with an identity falls back to the open flow, and says it is unverified', async () => {
     const identity = await PodIdentity.generate()
     const c = track(new SignalingClient({ url: srv.wsUrl, localPodId: identity.podId, identity, challengeWaitMs: 300 }))

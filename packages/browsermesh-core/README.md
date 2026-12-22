@@ -142,6 +142,20 @@ signaler.onOffer((data, from) => {
 
 `fetchIceServers({ url | signalingUrl, token })` calls the server's `GET /ice-servers`, which answers only a caller that sends `Authorization: Bearer <ICE_API_TOKEN>` or is the same origin as the server, and returns time-limited TURN credentials. The token is sent as a header only, never over plain `http` to a non-loopback host, and a redirect is never followed with it. Failures are named: `ice-unauthorized`, `ice-rate-limited`, `ice-bad-response`, `ice-insecure-token`. Pass the result as `iceServers` to `HandshakeCoordinator`.
 
+## Dialling through `HandshakeCoordinator`
+
+Either pod can call the other; the one that is called only has to listen:
+
+```js
+coordinator.onIncomingConnection(({ remotePodId, offer }) => {
+  if (isWelcome(remotePodId)) return coordinator.acceptConnection(remotePodId, offer)
+})
+```
+
+Only the lower pod id of a pair ever sends an offer, so two pods that dial each other at once end with one connection. When the higher id calls, it asks the other pod for its offer: the listener above then receives `offer` as `{ type: 'request-offer' }` (no `sdp`), and `acceptConnection()` sends the offer. A pod that does not accept sends nothing, and the caller times out.
+
+The request travels as `{ type: 'signal', signal: 'request-offer' }`, which existing signalling servers already forward. A pod on a release that predates it ignores it: the higher id's call then times out unless that pod dials too, as it always did.
+
 ## Padding group-key envelopes
 
 `GroupKeyManager.encrypt()` leaks the exact plaintext length to anything that
