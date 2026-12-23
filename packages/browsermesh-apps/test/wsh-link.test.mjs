@@ -164,6 +164,42 @@ describe('mesh nodes over a wsh link', () => {
     assert.equal(bob.sessionsFor(alice.podId)[0].transport, 'wsh')
   })
 
+  it('connecting again to a peer already linked does not deliver its messages twice', async () => {
+    const env = await createInProcessPipeRelay()
+    cleanups.push(() => env.close())
+    const alice = await makeNode(env, 'alice')
+    const bob = await makeNode(env, 'bob')
+    bob.registry.grantCapabilities(alice.podId, ['mesh:link:connect'])
+    alice.registry.grantCapabilities(bob.podId, ['mesh:link:connect'])
+    const got = []
+    alice.onIncomingData((from, data) => got.push(typeof data === 'string' ? data : dec.decode(data)))
+
+    const first = await alice.connectToPeer(bob.podId, { wsh: bob.podId })
+    await waitFor(() => bob.hasActiveSession(alice.podId), 4000, 'bob adopts the link')
+    // What a caller does after `peer:transport-close`, or just to be sure it is connected: connect again, and again.
+    const second = await alice.connectToPeer(bob.podId, { wsh: bob.podId })
+    const third = await alice.connectToPeer(bob.podId, { wsh: bob.podId })
+    assert.equal(second.sessionId, first.sessionId, 'the same link is the same session')
+    assert.equal(third.sessionId, first.sessionId)
+    assert.equal(alice.listSessions().filter((s) => s.pubKey === bob.podId).length, 1)
+
+    await bob.sendTo(alice.podId, 'once')
+    await waitFor(() => got.length >= 1)
+    await new Promise((r) => setTimeout(r, 100))
+    assert.deepEqual(got, ['once'])
+
+    // A link closed on purpose is finished; connecting after that is a new session, still delivering once.
+    alice.disconnectPeer(bob.podId)
+    await waitFor(() => !bob.wsh.links.isConnected(alice.podId), 4000, 'the link closes')
+    const fresh = await alice.connectToPeer(bob.podId, { wsh: bob.podId })
+    assert.notEqual(fresh.sessionId, first.sessionId)
+    await waitFor(() => bob.wsh.links.isConnected(alice.podId), 4000, 'the link is back')
+    await bob.sendTo(alice.podId, 'again')
+    await waitFor(() => got.length >= 2)
+    await new Promise((r) => setTimeout(r, 100))
+    assert.deepEqual(got, ['once', 'again'])
+  })
+
   it('carries raw PeerNode data both ways, with fromPubKey the authenticated key', async () => {
     const { alice, bob } = await pair()
     bob.registry.grantCapabilities(alice.podId, ['mesh:link:connect'])

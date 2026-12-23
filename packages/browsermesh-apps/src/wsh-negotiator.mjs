@@ -76,17 +76,34 @@ export function watchWshAccess({ registry, links, resource = WSH_LINK_RESOURCE, 
 /**
  * `'wsh'` adapter factory for `MeshTransportNegotiator`.
  *
+ * One transport object per peer: a second `connectToPeer()` to a peer whose link object is still in use gets that same
+ * object back. `links.link(podId)` returns a new view of the hub's one link each time, and every view delivers every
+ * frame from that peer; `PeerNode` keeps one session per transport object, so a second view meant a second session and
+ * every later message from the peer reaching `onIncomingData()` twice (a third view, three times). A wsh session
+ * outlives a dropped link (the link redials itself), so the second call is ordinary: a caller that connects again after
+ * `peer:transport-close`. A view that was closed (`disconnectPeer`) is finished and is replaced.
+ *
  * @param {{ link: (podId: string) => object }} links - a `WshPeerLinks`
  * @returns {(endpoint: string, auth?: object) => Promise<object>}
  */
 export function createWshAdapterFactory(links) {
   if (!links || typeof links.link !== 'function') throw new TypeError('createWshAdapterFactory: a WshPeerLinks is required')
+  /** podId -> the view handed out for it, while it is not closed. */
+  const views = new Map()
   return async (endpoint) => {
     const podId = typeof endpoint === 'string' ? endpoint : endpoint?.podId
+    const held = views.get(podId)
+    if (held && held.state !== 'closed') {
+      // Already a session's transport: a failed redial leaves it as it is (the hub keeps retrying), it is not disposed.
+      await held.connect()
+      return held
+    }
     const link = links.link(podId)
+    views.set(podId, link)
     try {
       await link.connect()
     } catch (err) {
+      if (views.get(podId) === link) views.delete(podId)
       link.dispose?.()
       throw err
     }

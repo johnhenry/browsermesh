@@ -15,6 +15,7 @@
 import { MeshTransport } from './transport.mjs'
 import { silentCatch } from './silent-catch.mjs'
 import { encodeWireData } from './wire-data.mjs'
+import { DataChannelSendQueue, resolveSendBuffer } from './data-channel-send-queue.mjs'
 import {
   BINDING_FRAME_TYPE, extractDtlsFingerprints, createBindingProof, verifyBindingProof,
   signDescription, verifyDescription,
@@ -307,6 +308,8 @@ export class WebRTCPeerConnection {
   #requireCertificateCheck = false
   #certificateCheck = null      // null | 'matched' | 'unavailable' | 'mismatch'
   #certificateDone = null       // promise: the check has finished (and failed the binding if it must)
+  #sendBuffer = null            // null (off) | { highWaterMark, lowWaterMark, maxQueuedBytes }
+  #sendQueues = new WeakMap()   // data channel -> DataChannelSendQueue, only with #sendBuffer
 
   /**
    * @param {object} opts
@@ -350,14 +353,25 @@ export class WebRTCPeerConnection {
    *   may sit in the transient `disconnected` state before it is reported
    *   through `onError()`. `failed` is reported immediately and is not
    *   subject to this delay.
+   * @param {{ highWaterMark: number, lowWaterMark?: number, maxQueuedBytes?: number }} [opts.sendBuffer] -
+   *   Off by default (`send()` hands every frame to the data channel at once). When given, a frame
+   *   is handed to a channel only while that channel's `bufferedAmount` is at or below
+   *   `highWaterMark` bytes; later frames are held here, in order, and sent when the channel fires
+   *   `bufferedamountlow` (`bufferedAmountLowThreshold` is set to `lowWaterMark`, default 0). Each
+   *   channel (control, bulk, named) has its own queue. Frames still held when a channel closes are
+   *   lost with it, like frames in the SCTP send buffer. `maxQueuedBytes` makes `send()` throw
+   *   `Send queue full` instead of holding more; without it the caller's flow control is the bound.
+   *   See `queuedSends` and `data-channel-send-queue.mjs`.
    */
   constructor({
     localPodId, remotePodId, iceServers, iceTransportPolicy, onLog, disconnectedGraceMs = 5000,
     identity, requirePeerBinding = true, bindingTimeoutMs = DEFAULT_BINDING_TIMEOUT_MS,
     requireSignedDescription = false,
     checkCertificate = true, requireCertificateCheck = false,
+    sendBuffer,
   } = {}) {
     if (!localPodId) throw new Error('localPodId is required')
+    this.#sendBuffer = resolveSendBuffer(sendBuffer)
     this.#requireSignedDescription = requireSignedDescription === true
     if (!remotePodId) throw new Error('remotePodId is required')
     this.#checkCertificate = checkCertificate !== false
@@ -421,6 +435,22 @@ export class WebRTCPeerConnection {
 
   /** Messages dropped because they arrived before the peer was verified. */
   get droppedUnbound() { return this.#droppedUnbound }
+
+  /**
+   * Frames accepted by `send()` that are still held on this side because a data channel's
+   * `bufferedAmount` is above the `sendBuffer` high-water mark, summed over the open channels.
+   * Always zero without the `sendBuffer` option.
+   * @returns {{ frames: number, bytes: number }}
+   */
+  get queuedSends() {
+    let frames = 0
+    let bytes = 0
+    for (const dc of [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()]) {
+      const queue = dc && this.#sendQueues.get(dc)
+      if (queue) { frames += queue.frames; bytes += queue.bytes }
+    }
+    return { frames, bytes }
+  }
 
   /** True when the DataChannel is open and usable. */
   get isOpen() {
@@ -779,7 +809,8 @@ export class WebRTCPeerConnection {
       throw new Error('Data channel not open')
     }
     const str = encodeWireData(data)
-    dc.send(str)
+    if (this.#sendBuffer) this.#sendQueueFor(dc).send(str)
+    else dc.send(str)
     this.#stats.bytesSent += str.length ?? str.byteLength ?? str.size ?? 0
     this.#stats.messagesOut += 1
   }
@@ -1016,6 +1047,16 @@ export class WebRTCPeerConnection {
   }
 
   // -- Internal helpers -----------------------------------------------------
+
+  /** The send queue in front of a data channel (only used with the `sendBuffer` option). */
+  #sendQueueFor(dc) {
+    let queue = this.#sendQueues.get(dc)
+    if (!queue) {
+      queue = new DataChannelSendQueue(dc, this.#sendBuffer, { onError: (err) => this.#fireError(err) })
+      this.#sendQueues.set(dc, queue)
+    }
+    return queue
+  }
 
   #ensureNotClosed() {
     if (this.#state === 'closed') {
@@ -1567,6 +1608,7 @@ export class WebRTCMeshManager {
   #maxReconnectAttempts
   #reconnectBaseDelayMs
   #disconnectedGraceMs
+  #sendBuffer
   #identity
   #requirePeerBinding
   #bindingTimeoutMs
@@ -1592,6 +1634,8 @@ export class WebRTCMeshManager {
    *   enable identity binding (see `WebRTCPeerConnection`). `requirePeerBinding` and
    *   `bindingTimeoutMs`, `requireSignedDescription`, `checkCertificate` and
    *   `requireCertificateCheck` are passed along with it.
+   * @param {{ highWaterMark: number, lowWaterMark?: number, maxQueuedBytes?: number }} [opts.sendBuffer] -
+   *   Passed to every connection (see `WebRTCPeerConnection`). Off by default.
    */
   constructor({
     localPodId, iceServers, iceTransportPolicy, onLog,
@@ -1599,8 +1643,10 @@ export class WebRTCMeshManager {
     identity, requirePeerBinding = true, bindingTimeoutMs = DEFAULT_BINDING_TIMEOUT_MS,
     requireSignedDescription = false,
     checkCertificate = true, requireCertificateCheck = false,
+    sendBuffer,
   } = {}) {
     if (!localPodId) throw new Error('localPodId is required')
+    this.#sendBuffer = resolveSendBuffer(sendBuffer)
     this.#requireSignedDescription = requireSignedDescription
     if (identity && identity.podId !== localPodId) throw new Error('identity.podId must equal localPodId')
     this.#checkCertificate = checkCertificate
@@ -1696,6 +1742,7 @@ export class WebRTCMeshManager {
       iceTransportPolicy: this.#iceTransportPolicy,
       onLog: this.#onLog,
       disconnectedGraceMs: this.#disconnectedGraceMs,
+      ...(this.#sendBuffer ? { sendBuffer: this.#sendBuffer } : {}),
       ...(this.#identity ? {
         identity: this.#identity,
         requirePeerBinding: this.#requirePeerBinding,
