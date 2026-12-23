@@ -1,6 +1,7 @@
 import { silentCatch } from './silent-catch.mjs'
 import { encodeWireData } from './wire-data.mjs'
 import { resolveIceTransportPolicy } from './webrtc.mjs'
+import { DataChannelSendQueue, resolveSendBuffer } from './data-channel-send-queue.mjs'
 import { padTo, unpad } from '@johnhenry/browsermesh-primitives';
 /**
 // STATUS: INTEGRATED — wired into the `Pod` lifecycle (@johnhenry/browsermesh-pod), proven via E2E testing
@@ -613,6 +614,12 @@ export class WebRTCTransport {
   /** @type {{ messagesSent: number, messagesReceived: number, bytesIn: number, bytesOut: number, iceState: string }} */
   #stats = { messagesSent: 0, messagesReceived: 0, bytesIn: 0, bytesOut: 0, iceState: 'new' };
 
+  /** `null` (off) or the resolved `sendBuffer` option. */
+  #sendBuffer = null;
+
+  /** Data channel -> DataChannelSendQueue, only with `sendBuffer`. */
+  #sendQueues = new WeakMap();
+
   /**
    * @param {object} opts
    * @param {string} opts.localPodId - Local pod identifier
@@ -624,9 +631,16 @@ export class WebRTCTransport {
    *   `'relay'` gathers TURN candidates only, so host and server-reflexive
    *   addresses are never disclosed; it requires a `turn:`/`turns:` entry in
    *   `config.iceServers` and throws otherwise.
+   * @param {{ highWaterMark: number, lowWaterMark?: number, maxQueuedBytes?: number }} [opts.sendBuffer] -
+   *   Off by default. When given, a frame is handed to a data channel only while its
+   *   `bufferedAmount` is at or below `highWaterMark` bytes; later frames are held in order and
+   *   sent on `bufferedamountlow` (threshold `lowWaterMark`, default 0). Frames held when a
+   *   channel closes are lost with it. `maxQueuedBytes` makes `send()` throw `Send queue full`.
+   *   See `data-channel-send-queue.mjs`.
    * @param {Function} [opts._RTCPeerConnection] - Injectable constructor
    */
   constructor(opts = {}) {
+    this.#sendBuffer = resolveSendBuffer(opts.sendBuffer);
     if (!opts.localPodId) throw new Error('localPodId is required');
     if (!opts.remotePodId) throw new Error('remotePodId is required');
     if (!opts.signaler) throw new Error('signaler is required');
@@ -922,9 +936,35 @@ export class WebRTCTransport {
       : this.#dataChannel;
     if (!dc) throw new Error('Not connected');
     const wire = encodeWireData(data);
-    dc.send(wire);
+    if (this.#sendBuffer) this.#sendQueueFor(dc).send(wire);
+    else dc.send(wire);
     this.#stats.messagesSent++;
     this.#stats.bytesOut += byteLength(wire);
+  }
+
+  /**
+   * Frames accepted by `send()` and still held on this side because a data channel is above the
+   * `sendBuffer` high-water mark. Always zero without the `sendBuffer` option.
+   * @returns {{ frames: number, bytes: number }}
+   */
+  get queuedSends() {
+    let frames = 0;
+    let bytes = 0;
+    for (const dc of [this.#dataChannel, this.#bulkChannel]) {
+      const queue = dc && this.#sendQueues.get(dc);
+      if (queue) { frames += queue.frames; bytes += queue.bytes; }
+    }
+    return { frames, bytes };
+  }
+
+  /** The send queue in front of a data channel (only used with the `sendBuffer` option). */
+  #sendQueueFor(dc) {
+    let queue = this.#sendQueues.get(dc);
+    if (!queue) {
+      queue = new DataChannelSendQueue(dc, this.#sendBuffer, { onError: (err) => this._fireEvent('error', err) });
+      this.#sendQueues.set(dc, queue);
+    }
+    return queue;
   }
 
   /**
