@@ -61,6 +61,8 @@ Breaking across `core` 0.10 and 0.11, for anything that verifies a keyring recei
 
 `fetchIceServers({ url, token })` fetches time-limited TURN credentials from the server's `/ice-servers`.
 
+`HandshakeCoordinator` lets only the lower pod id of a pair send an offer. Since `core` 0.14.3, when the higher id dials it asks for one: the `onIncomingConnection` listener then receives `offer` as `{ type: 'request-offer' }`, **with no `sdp`**, and `acceptConnection(remotePodId, offer)` sends the offer. Code that reads `offer.sdp` must allow for its absence. If you drive `SignalingClient` yourself, `requestOffer(remotePodId)` sends that request and `onRequestOffer((data, fromPodId) => {})` receives it (it returns an unsubscribe function). A pod on an older release ignores the request.
+
 ### One seed, one identity per realm
 
 `MeshIdentityManager` and `IdentityWallet` can derive an identity per realm from one random 32-byte seed (`createSeed()`, `deriveRealmIdentity(realmId)`, `exportSeed(passphrase)`, `importSeed(record, passphrase)`), so one backup recovers all of them and realms cannot correlate you by key. The seed is extractable: any script in the page can read it while it is loaded. The derived keys are not. This unlinks keys, not IP addresses.
@@ -90,8 +92,10 @@ import { MeshTransport, WebSocketTransport, StreamMultiplexer } from '@johnhenry
 | cross-origin | `CrossOriginBridge`, `CrossOriginHandshake`, `RateLimiter` |
 | wsh-bridge | `MeshWshBridge` |
 | wsh (subpath `./wsh`) | `WshPeerLinks`, `WshLink`, `WshPodTransport`, `createWshTransportFactory`, `WshServices`, `WshRelay` |
-| wisp | `WispTransport` |
+| wisp | `WispTransport` (not the standard Wisp protocol, see below) |
 | channel-relay | `ChannelRelay` |
+
+**`WispTransport` does not speak the standard [Wisp protocol](https://github.com/MercuryWorkshop/wisp-protocol).** It uses its own framing (a different `CONNECT` payload and close reasons), so it cannot talk to a standard Wisp server or client ([issue #489](https://github.com/johnhenry/browsermesh/issues/489)). The Wisp that [`browsermesh-egress`](egress.md) names is the real protocol, not this.
 
 ### What `send()` puts on the wire
 
@@ -200,6 +204,7 @@ import { DhtNode, DiscoveryManager, SwarmCoordinator } from '@johnhenry/browserm
 - **`SwarmCoordinator` has no wire of its own.** Membership comes from `SwimMembership`, which you run over your own transport (`sendFn` out, `handleMessage(fromId, msg)` in) and hand to the coordinator: `new SwarmCoordinator(localId, { swim })`. You start and stop SWIM; `swarm.stop()` only unhooks the coordinator. Membership and leader election are unauthenticated.
 - **`StealthAgent` is sharding, not secrecy.** By itself it splits a record across holders, who can read their shards. For secrecy derive a key and use the encrypted path: `deriveStealthKey(groupSecret, label)`, `new StealthAgent({ agentId, dhtNode, key })`, `agent.hideEncrypted(state)`. `StealthKeyring` adds rotation; `dealStealthShares` splits a key by threshold.
 - **DHT stores can be signed** (`signDhtStore`, a `storePolicy` on the node), so a holder can refuse records it cannot attribute.
+- **More strategies and helpers.** `PexStrategy` learns peers from peers you are already connected to (you call `addPeer(id, sendFn)` and `handleMessage(from, msg)`). `SharedWorkerRelayStrategy` finds same-origin peers through a `SharedWorker`; check `supportsSharedWorker()` first, since Android WebView has none. `rsEncode` / `rsDecode` are the Reed-Solomon parity helpers. `createShareHolder`, `createReleaseRequest` and `requestShareRelease` let holders of threshold shares release them to a member on request.
 - `MeshFetchRouter` passes binary response bodies through unchanged since `discovery` 0.0.5; before that it ran them through `JSON.stringify()`.
 
 Full reference: [packages/browsermesh-discovery](../../packages/browsermesh-discovery/README.md). Every export, by name: [`docs/api/discovery.md`](../api/discovery.md).

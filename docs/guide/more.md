@@ -87,6 +87,14 @@ const c = await verifyCredential(cred, v.descriptor, { now })
 console.log(v.ok, c.ok, checkSubject(c, member.podId).ok)   // true true true: the last is the key the link proved
 ```
 
+Beyond issuing and verifying a credential, the package exports:
+
+- **Root rotation**: `createRotation(fields, outgoing, successor)` (or `signRotation` then `countersignRotation`), checked with `verifyRotation` and `verifyChain`.
+- **Ledger**: `createLedger()` allocates serials and records revocations; `revokedSerials({ now })` feeds the descriptor's `revoked` list; `export()` and `importLedger(text)` save and restore it. It is in memory only.
+- **Stale-credential tracking**: `createCredentialTracker()` refuses an older serial or epoch than one it has seen.
+- **Open realms with no authority**: `createAuthorityless` / `verifyAuthorityless`, one `guest` role and no signature.
+- **The exchange over a link**: `createDescriptorStore`, `createRealmVerifier` and `createRealmProver`.
+
 Things to know:
 
 - **Verifiers do not throw on hostile input.** They return `{ ok: false, reason, detail }`. Builders throw a `RealmError` with a stable `code`.
@@ -139,6 +147,7 @@ await new Promise((resolve) => setTimeout(resolve, 200))
 - `send()` returns `{ msgId, total, priority }`. Bytes, strings and JSON values come out the other end as what was sent, and a message is never delivered in part.
 - Every eighth drain slot goes to the lowest non-empty tier, so a flood of high-priority sends cannot starve it.
 - **Both ends must run the mux.** What goes on the wire is its own binary frames, not your messages.
+- The parts are exported too: `PriorityScheduler`, `Reassembler`, `splitIntoChunks`, `encodeChunkFrame` / `decodeChunkFrame` and `encodeEnvelope` / `decodeEnvelope`.
 - It borrows the idea of favouring short messages from Homa. It does not implement Homa's wire protocol or congestion control.
 
 `browsermesh-transport`'s adapters have the shape the mux expects. A WebRTC link does not need it: that transport already has a separate [bulk lane](apps.md#sending-to-peers-wire-format-the-bulk-lane-and-broadcast).

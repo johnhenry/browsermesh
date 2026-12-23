@@ -110,7 +110,7 @@ Every export, with its kind, signature and source file, is listed in the [genera
 
 ### Capabilities
 
-- `CapabilityToken` -- signed-by-issuer capability with scopes and expiry (see [Capability tokens vs ACL grants](#capability-tokens-vs-acl-grants))
+- `CapabilityToken` -- capability with issuer, subject, scopes and expiry; it does not sign or verify (see [Capability tokens vs ACL grants](#capability-tokens-vs-acl-grants))
 - `parseScope(str)` / `matchScope(pattern, target)` -- scope parsing and matching
 
 ### Trust
@@ -178,11 +178,11 @@ The package ships two authorization models. They are not interchangeable and not
 | --- | --- | --- |
 | Shape | `scopes: ['namespace:resource:action']`, `issuer`, `subject`, `expiresAt` (seconds) | `permissions: [{ resource: 'mesh://ns/resource', actions }]`, `grantee`, `grantor`, `conditions` |
 | Matching | `covers()` / `matchScope()`, `*` per part | glob patterns (`*`, `**`, `?`), `*`/`admin` actions |
-| Signed | Yes, the issuer signs it | No, it is local state |
+| Signed | Not by the class: you sign and verify it | No, it is local state |
 | Revocable | No (only expires) | Yes, plus `maxUses`, time windows, usage counting |
 | Lives | travels with the holder, handed to a peer | in the enforcing pod, never leaves it |
 
-Use a token as the portable, verifiable thing you hand to another pod ("the issuer says you may do X"). Use grants as the local, revocable policy a pod keeps about who may touch what. To enforce a received token while keeping revocation, verify it, then convert it to a grant in your engine:
+Use a token as the portable thing you hand to another pod ("the issuer says you may do X"). **The class is an unsigned container:** it stores an optional `signature` you pass to the constructor, has no `sign()`, `verify()` or `fromJSON()`, and `toJSON()` leaves the signature out, so sign the JSON yourself, send the signature beside it, and verify it on arrival. Use grants as the local, revocable policy a pod keeps about who may touch what. To enforce a received token while keeping revocation, verify it, then convert it to a grant in your engine:
 
 ```js
 import { ACLEngine, grantFromToken } from '@johnhenry/browsermesh-primitives';

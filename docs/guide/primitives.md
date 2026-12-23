@@ -46,7 +46,7 @@ console.log(set.has('item')) // true
 - **One key, three names**: `podIdToFingerprint` / `fingerprintToPodId` (a pod id and wsh's hex fingerprint of the same key), `identity.toOpenSSHPublicKey()`, `identity.toAuthorizedKeysLine({ capabilities, expires, comment })`. Public keys only: there is no OpenSSH private key parser
 - **Share codes**: `generateShareCode`, `formatShare`, `parseShareInput`, `podIdMatchesShareFingerprint`: a short code plus a fingerprint of the key that made it, so whoever joins can check who answered
 - **Wire format**: `MESH_TYPE`, `messageTypeRegistry`, `encodeMeshMessage(msg)` / `decodeMeshMessage(bytes)`, `parseMeshRequest(url)` for `mesh://` addresses
-- **Capabilities**: `CapabilityToken` (signed by its issuer, scoped, expiring), `parseScope` / `matchScope`
+- **Capabilities**: `CapabilityToken` (a scoped, expiring container; it does not sign or verify), `parseScope` / `matchScope`
 - **Trust**: `createTrustEdge`, `computeTransitiveTrust(edges, source, target)`: a weighted trust graph, not an allow-list
 - **ACL**: `ACLEngine`, `Permission`, `AccessGrant`, `matchResourcePattern` (glob-style), `grantFromToken`
 - **CRDTs**: `VectorClock`, `LWWRegister`, `GCounter`, `PNCounter`, `ORSet`, `RGA`, `LWWMap`. All support `merge()`, `toJSON()`, `fromJSON()`
@@ -107,11 +107,11 @@ Nothing converts between them implicitly.
 | | `CapabilityToken` | `AccessGrant` / `ACLEngine` |
 | --- | --- | --- |
 | Shape | `scopes: ['namespace:resource:action']`, `issuer`, `subject`, `expiresAt` (seconds) | `permissions: [{ resource: 'mesh://ns/resource', actions }]`, `grantee`, `conditions` |
-| Signed | yes, by the issuer | no, it is local state |
+| Signed | not by the class: you sign and verify it | no, it is local state |
 | Revocable | no, it only expires | yes, plus `maxUses`, time windows, usage counting |
 | Lives | with the holder, handed to a peer | in the enforcing pod |
 
-A token is the portable thing you hand to another pod. Grants are the local, revocable policy a pod keeps. To enforce a received token and keep revocation, verify its signature yourself, then `acl.addGrant(grantFromToken(token))`. **`grantFromToken` does not verify the token.**
+A token is the portable thing you hand to another pod. Grants are the local, revocable policy a pod keeps. **`CapabilityToken` is an unsigned container.** It stores an optional `signature` that you give its constructor, has no `sign()`, `verify()` or `fromJSON()`, and `toJSON()` leaves the signature out. So the issuer signs the JSON (for example with `PodIdentity`), sends the signature beside it, and the receiver verifies it before trusting the token. Then, to enforce it and keep revocation, `acl.addGrant(grantFromToken(token))`. **`grantFromToken` does not verify the token.**
 
 `core` exports a different class that is also called `CapabilityToken`; see [Core](services.md#core).
 

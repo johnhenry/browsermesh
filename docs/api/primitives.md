@@ -19,7 +19,7 @@ Every runtime export of `@johnhenry/browsermesh-primitives`, one entry point, 10
 | `CANONICAL_MAX_INTEGER` | constant |  | _No doc comment._ | `src/canonical-json.mjs` |
 | `CERT_VERSION` | constant | `1` | _No doc comment._ | `src/session.mjs` |
 | `CanonicalJsonError` | class | `new CanonicalJsonError(code, message) extends Error` | Error codes (stable): `unsupported-type`, `number-not-integer`, `negative-zero`, `integer-out-of-range`, `leading-zero`, `key-not-ascii`, `duplicate-key`, `lone-surrogate`, `whitespace`, `not-canonical`, `depth`,… | `src/canonical-json.mjs` |
-| `CapabilityToken` | class | `new CapabilityToken({ issuer, subject, scopes, expiresAt, signature })` | Represents a capability token — a signed grant of specific permissions. | `src/capability.mjs` |
+| `CapabilityToken` | class | `new CapabilityToken({ issuer, subject, scopes, expiresAt, signature })` | A grant of specific permissions: issuer, subject, scopes and expiry. | `src/capability.mjs` |
 | `CredentialError` | class | `new CredentialError(code, message) extends Error` | Error thrown for every refusal; `code` says why. | `src/session.mjs` |
 | `DEFAULT_MAX_LIFETIME_SECONDS` | constant | `86400` | _No doc comment._ | `src/session.mjs` |
 | `DEFAULT_MAX_SEALED_BYTES` | constant | `256` | Largest plaintext sealed or opened unless the caller says otherwise. | `src/key-agreement.mjs` |
