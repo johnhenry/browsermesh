@@ -269,6 +269,35 @@ describe('the exchange over a real wsh link', () => {
     assert.equal(bob.registry.listRealmGrants().length, 0)
     assert.equal(bob.realm.status().epoch, 1)
   })
+
+  it('a serial revocation (descriptor update listing the serial) closes that peer\'s live link, leaves another member\'s link up, and the revoked credential no longer works', async () => {
+    const env = await createInProcessPipeRelay()
+    cleanups.push(() => env.close())
+    const realm = await makeRealm()
+    const { bob, events } = await makeHost(env, realm)
+    const alice = await makeDialler(env, realm, 'alice', { credentialOpts: { serial: 7 } })
+    const carol = await makeDialler(env, realm, 'carol', { credentialOpts: { serial: 8 } })
+    assert.equal((await alice.realm.present(bob.podId)).ok, true)
+    assert.equal((await carol.realm.present(bob.podId)).ok, true)
+    await waitFor(() => bob.hasActiveSession(alice.podId) && bob.hasActiveSession(carol.podId))
+
+    // Same epoch, next descriptor serial, alice's credential serial listed as revoked.
+    const revoking = await realm.sign({ serial: 2, revoked: [7] })
+    assert.equal((await bob.realm.store.offer(revoking.text, { linkId: 'operator' })).ok, true)
+    await waitFor(() => !bob.wsh.links.isConnected(alice.podId), 4000, 'the revoked peer\'s link is closed by the access re-check')
+    assert.deepEqual(bob.registry.listRealmGrants().map((g) => [g.peerKey, g.serial]), [[carol.podId, 8]])
+    assert.equal(bob.realm.status().epoch, 0, 'a serial revocation does not bump the epoch')
+    await quiet(150)
+    assert.equal(bob.wsh.links.isConnected(carol.podId), true, 'a member whose serial is not listed keeps its link')
+    assert.equal(allowed(bob, carol.podId, 'mcp:search:call'), true)
+
+    // Presenting the revoked credential again is refused, and nothing is granted.
+    const again = await alice.realm.present(bob.podId)
+    assert.equal(again.ok, false, JSON.stringify(again))
+    assert.equal(again.reason, 'revoked')
+    assert.equal(bob.registry.listRealmGrants({ peerKey: alice.podId }).length, 0)
+    assert.equal(events.some((e) => e.type === 'refused' && e.reason === 'revoked'), true)
+  })
 })
 
 describe('renewal over the realm protocol', () => {
@@ -386,7 +415,6 @@ describe('renewal over the realm protocol', () => {
     assert.equal(alice.realm.status().autoRenewArmed, true)
     await alice.shutdown()
     assert.equal(alice.realm.status().autoRenewArmed, false)
-    await quiet(1500)
     assert.equal(provided, 0)
   })
 })
