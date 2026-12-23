@@ -72,6 +72,15 @@
  *    real chance to resolve before concluding "not found" -- documented
  *    here as a deliberate collapsing of two cases into one bounded wait,
  *    not an oversight.
+ *    The bucket key is delivered separately from the manifest
+ *    (`key-distribution.mjs`), so an entry can be here before the key is.
+ *    `get()` gives the key the rest of the same bounded wait, and if it
+ *    still has not come throws a plain `Error` with
+ *    `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'`: the object exists, so this is
+ *    not a `CloudStorageNotFoundError`. Waiting never creates a key; only a
+ *    `put()` or a `grant()` does. A read that fails for any other reason
+ *    (a chunk that does not decrypt) is likewise thrown as a plain `Error`
+ *    carrying the backend's message.
  *
  * 3. **`becomeAdmin()` also self-grants `read`/`write`/`delete`/`list`**,
  *    not just the `admin` scope `GrantLog.bootstrapAdmin()` itself grants.
@@ -468,6 +477,21 @@ export class CloudStorage {
     }))
     this.#chunkReplicationApi = chunkReplicationHandle.api
 
+
+    // A peer asks for the bucket key once its own copy of the grant log has
+    // replayed the grant that admits it, and the key is sent in answer. So
+    // "key sent to P" is the one signal this side gets that P's registry
+    // now knows the grants, which is what P's manifest-sync gate checks
+    // before it accepts an entry. A manifest sent before that point was
+    // dropped there (see `grant()`'s KNOWN RACE note: its timed resends
+    // cover a short delay, this covers any delay). Send it again now; the
+    // merge is idempotent.
+    keyDistHandle.on('key-distribution:key-sent', ({ to }) => {
+      manifestSyncHandle.api.syncWith(to).catch((err) => {
+        this.#onLog('cloud-storage:manifest-resend-failed', { bucket, to, error: err?.message || String(err) })
+      })
+    })
+
     this.#handles = [keyDistHandle, grantLogHandle, manifestSyncHandle, chunkReplicationHandle]
   }
 
@@ -595,11 +619,11 @@ export class CloudStorage {
    *
    * @param {string} key
    * @param {number} waitMs
+   * @param {number} [deadline] - ms epoch; defaults to `waitMs` from now.
    * @returns {Promise<object>} the manifest registration entry
    * @throws {CloudStorageNotFoundError}
    */
-  async #awaitManifestEntry(key, waitMs) {
-    const deadline = Date.now() + waitMs
+  async #awaitManifestEntry(key, waitMs, deadline = Date.now() + waitMs) {
 
     let reg = null
     while (true) {
@@ -638,7 +662,8 @@ export class CloudStorage {
       throw new Error('CloudStorage.getObject: key is required and must be a non-empty string')
     }
     const waitMs = opts.manifestWaitMs ?? this.#manifestWaitMs
-    const reg = await this.#awaitManifestEntry(key, waitMs)
+    const deadline = Date.now() + waitMs
+    const reg = await this.#awaitManifestEntry(key, waitMs, deadline)
 
     // Ensure every chunk this entry references is present locally BEFORE
     // asking the backend to decrypt+assemble it -- the backend itself has
@@ -651,13 +676,28 @@ export class CloudStorage {
       }
     }
 
+    // The manifest entry and the bucket key arrive independently (manifest
+    // sync and key delivery are separate services), so the entry can be here
+    // first. Give the key the rest of the same bounded wait. The key is
+    // absent, not the object: this is not a `CloudStorageNotFoundError`.
+    while (!(await this.#backend.peekKeyRaw())) {
+      if (Date.now() >= deadline) {
+        const err = new Error(`CloudStorage.get: the key for bucket '${this.#bucket}' has not been delivered to this peer yet`)
+        err.code = 'CLOUD_STORAGE_KEY_UNAVAILABLE'
+        throw err
+      }
+      await new Promise((r) => setTimeout(r, MANIFEST_POLL_INTERVAL_MS))
+    }
+
     const res = await this.#sendCommand({ op: 'get', key })
-    if (res.error) {
-      // The manifest could have raced a concurrent delete between the check
-      // above and now -- surface it via the same not-found contract rather
-      // than a raw backend error string.
+    if (res.error === 'not found') {
+      // The manifest raced a concurrent delete between the check above and
+      // now -- surface it via the same not-found contract.
       throw new CloudStorageNotFoundError(key, { reason: 'deleted' })
     }
+    // Anything else (a chunk that failed to decrypt, a missing chunk) is a
+    // failed read of a key that exists, and is reported as what it is.
+    if (res.error) throw new Error(`CloudStorage.get: ${res.error}`)
     this.#events.emit('cloud-storage:get-completed', { bucket: this.#bucket, key })
     return { data: fromBase64(res.data), contentType: res.contentType, metadata: res.metadata }
   }
@@ -769,6 +809,11 @@ export class CloudStorage {
   async grant(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]
     await this.#grantLogApi.grant(pubKey, list)
+    // The grantee answers the grant by asking the admins for the bucket key
+    // (key-distribution.mjs's `announce`), and an admin with no key sends
+    // nothing and is not asked again. A bucket that has not been written to
+    // has no key yet, so create it now, before the grant leaves.
+    await this.#backend.exportKeyRaw()
     await this.#grantLogApi.syncWith(pubKey)
     this.#manifestSyncApi.watch(pubKey)
     // KNOWN RACE, worked around here rather than ignored: the recipient's
