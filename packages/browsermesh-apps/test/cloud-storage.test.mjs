@@ -73,10 +73,18 @@ async function createPeer(label) {
  * `mesh-service.mjs`'s `createServiceContext()` (and therefore this class)
  * needs: `podId`, `wallet`, `registry`, `sendTo()`, `onIncomingData()`.
  */
-function createBus() {
+function createBus({ hold } = {}) {
   const listenersByPod = new Map()
+  /** Sends `hold(toPodId, data)` kept back, in order, until `release()`. */
+  const held = []
+  let holding = typeof hold === 'function'
 
   return {
+    /** Stop holding, and deliver what was held. */
+    release() {
+      holding = false
+      for (const deliver of held.splice(0)) queueMicrotask(deliver)
+    },
     nodeFor(peer) {
       const { podId, wallet, registry } = peer
       if (!listenersByPod.has(podId)) listenersByPod.set(podId, new Set())
@@ -92,9 +100,11 @@ function createBus() {
         async sendTo(pubKey, data) {
           const set = listenersByPod.get(pubKey)
           if (!set) return
-          queueMicrotask(() => {
+          const deliver = () => {
             for (const cb of set) cb(podId, data)
-          })
+          }
+          if (holding && hold(pubKey, data)) held.push(deliver)
+          else queueMicrotask(deliver)
         },
       }
     },
@@ -198,6 +208,114 @@ describe('CloudStorage: end-to-end put/get across a granted peer', () => {
           return err instanceof CloudStorageNotFoundError && err.reason === 'deleted'
         }
       }, 2000, "bob's get() to observe the tombstone after alice's delete")
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// A granted peer whose manifest gets there before its bucket key (#516).
+// Manifest sync and key delivery are separate services and finish in either
+// order; under machine load the key was late often enough to fail the two
+// tests above. Here the bus holds the key back, so the order is certain.
+// ---------------------------------------------------------------------------
+
+describe('CloudStorage: the manifest entry arrives before the bucket key', () => {
+  it('get() reports the key as not delivered (never "deleted"), and returns the bytes once it is', async () => {
+    const alice = await createPeer('alice')
+    const bob = await createPeer('bob')
+    const isKeyForBob = (to, data) => to === bob.podId && data?.type === 'bucket-key' && data?.kind === 'deliver'
+    const bus = createBus({ hold: isKeyForBob })
+
+    const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice'), manifestWaitMs: 500 })
+    const storeB = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), manifestWaitMs: 1500 })
+
+    try {
+      await storeA.becomeAdmin()
+      markConnected(bob, alice)
+      await storeA.grant(bob.podId, ['read', 'list'])
+      await storeA.put('late-key.txt', 'readable once the key lands')
+
+      // The entry reaches bob; the key does not.
+      await waitFor(async () => (await storeB.list()).some((e) => e.key === 'late-key.txt'), 2000, "bob's manifest to list the key")
+
+      await assert.rejects(
+        () => storeB.get('late-key.txt', { manifestWaitMs: 100 }),
+        (err) => {
+          assert.ok(!(err instanceof CloudStorageNotFoundError), `an existing key must not be reported as ${err.reason || 'not found'}: ${err.message}`)
+          assert.equal(err.code, 'CLOUD_STORAGE_KEY_UNAVAILABLE')
+          return true
+        },
+      )
+
+      // Reading must not have made bob a key of his own: the real one is
+      // then refused, and bob can never read the bucket.
+      bus.release()
+      const bytes = await storeB.get('late-key.txt')
+      assert.equal(dec.decode(bytes), 'readable once the key lands')
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
+  it('a get() already waiting when the key is delivered returns the bytes', async () => {
+    const alice = await createPeer('alice')
+    const bob = await createPeer('bob')
+    const bus = createBus({ hold: (to, data) => to === bob.podId && data?.type === 'bucket-key' && data?.kind === 'deliver' })
+
+    const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice'), manifestWaitMs: 500 })
+    const storeB = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), manifestWaitMs: 5000 })
+
+    try {
+      await storeA.becomeAdmin()
+      markConnected(bob, alice)
+      await storeA.grant(bob.podId, ['read', 'list'])
+      await storeA.put('waited.txt', 'the wait covers the key too')
+      await waitFor(async () => (await storeB.list()).some((e) => e.key === 'waited.txt'), 2000, "bob's manifest to list the key")
+
+      const pending = storeB.get('waited.txt')
+      await new Promise((r) => setTimeout(r, 60))
+      bus.release()
+      assert.equal(dec.decode(await pending), 'the wait covers the key too')
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The other order a loaded machine produces (#516): the granted peer has not
+// finished replaying the grant log when the manifest reaches it, so its
+// manifest-sync gate drops the entry (the writer has no `write` there yet).
+// Nothing sent it again until the next write.
+// ---------------------------------------------------------------------------
+
+describe('CloudStorage: the manifest arrives before the grant log has been replayed', () => {
+  it('an entry dropped because the grant had not landed yet is sent again once it has', async () => {
+    const alice = await createPeer('alice')
+    const bob = await createPeer('bob')
+    const bus = createBus({ hold: (to, data) => to === bob.podId && data?.type === 'grant-log' })
+
+    const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice'), manifestWaitMs: 500 })
+    const storeB = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), manifestWaitMs: 1500 })
+
+    try {
+      await storeA.becomeAdmin()
+      markConnected(bob, alice)
+      // Every manifest grant() sends, and the one put() broadcasts, reach bob
+      // while he still knows no grant, and are refused.
+      await storeA.grant(bob.podId, ['read', 'list'])
+      await storeA.put('early.txt', 'sent before the grant landed')
+      await new Promise((r) => setTimeout(r, 30))
+      assert.deepEqual(await storeB.list(), [], 'bob must not accept an entry before he knows the grant')
+
+      bus.release()
+      const bytes = await storeB.get('early.txt')
+      assert.equal(dec.decode(bytes), 'sent before the grant landed')
     } finally {
       await storeA.close()
       await storeB.close()

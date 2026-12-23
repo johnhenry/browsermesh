@@ -320,7 +320,7 @@ describe('CloudStorageBackend', () => {
     // real (fake-indexeddb-backed) IndexedDB databases derived
     // deterministically from `bucket`, the fresh instance finds and reuses
     // the SAME already-persisted bucket key on its first op (see
-    // `#loadOrCreateKey`) rather than generating a new one -- this is how
+    // `#loadKey`) rather than generating a new one -- this is how
     // the bucket key persists across a reload in this single-peer phase.
     // (Cross-*peer* key distribution is Phase E's job, not this one's.)
     const backend2 = createCloudStorageBackend({ bucket })
@@ -344,5 +344,67 @@ describe('CloudStorageBackend', () => {
     const socket2 = await backend2.connect()
     const getRes = await send(socket2, { op: 'get', key: 'k' })
     assert.equal(getRes.error, 'not found')
+  })
+
+  // #516: a peer that is waiting to be sent a bucket's key reads, lists and
+  // merges the manifest first. None of that may give it a key of its own.
+  it('reading, listing, merging and deleting never create a bucket key; a put does', async () => {
+    const backend = createCloudStorageBackend({ bucket: freshBucket() })
+    const socket = await backend.connect()
+
+    await backend.getManifestSnapshot()
+    await backend.mergeManifestEntries({ entries: {} })
+    assert.equal((await send(socket, { op: 'get', key: 'k' })).error, 'not found')
+    assert.equal((await send(socket, { op: 'head', key: 'k' })).error, 'not found')
+    assert.deepEqual((await send(socket, { op: 'list' })).keys, [])
+    assert.equal((await send(socket, { op: 'delete', key: 'k' })).deleted, true)
+    assert.equal(await backend.peekKeyRaw(), null, 'no op that only reads or tombstones may create a key')
+
+    await send(socket, { op: 'put', key: 'k', data: toBase64(new TextEncoder().encode('x')) })
+    const key = await backend.peekKeyRaw()
+    assert.equal(key?.length, 32, 'the first put creates the key')
+    assert.deepEqual(await backend.exportKeyRaw(), key)
+  })
+
+  it('a key imported after the manifest was read is the key in use, also when the two overlap', async () => {
+    const writer = createCloudStorageBackend({ bucket: freshBucket() })
+    const writerSocket = await writer.connect()
+    const plaintext = new TextEncoder().encode('written under the real key')
+    await send(writerSocket, { op: 'put', key: 'k', data: toBase64(plaintext) })
+    const realKey = await writer.exportKeyRaw()
+    const manifest = await writer.getManifestSnapshot()
+    const [{ cid }] = manifest.entries.k.value.chunks
+    const ciphertext = await writer.getChunkRaw(cid)
+
+    for (const overlap of [false, true]) {
+      const reader = createCloudStorageBackend({ bucket: freshBucket() })
+      const socket = await reader.connect()
+      // The manifest and the chunk get there first...
+      const reading = reader.mergeManifestEntries(manifest)
+      if (!overlap) await reading
+      // ...then the key. Before the fix the read above had already made (or
+      // was about to make) another key, and this threw or was written over.
+      await reader.importKeyRaw(realKey)
+      await reading
+      await reader.putChunkRaw(cid, ciphertext)
+
+      assert.deepEqual(await reader.peekKeyRaw(), realKey)
+      const got = await send(socket, { op: 'get', key: 'k' })
+      assert.equal(got.error, undefined)
+      assert.deepEqual(fromBase64(got.data), plaintext)
+      await reader.close()
+    }
+  })
+
+  it('get for an entry whose key has not arrived says so, and is not a failed decryption', async () => {
+    const writer = createCloudStorageBackend({ bucket: freshBucket() })
+    const writerSocket = await writer.connect()
+    await send(writerSocket, { op: 'put', key: 'k', data: toBase64(new TextEncoder().encode('x')) })
+
+    const reader = createCloudStorageBackend({ bucket: freshBucket() })
+    const socket = await reader.connect()
+    await reader.mergeManifestEntries(await writer.getManifestSnapshot())
+    assert.equal((await send(socket, { op: 'get', key: 'k' })).error, 'bucket key not available')
+    assert.equal(await reader.peekKeyRaw(), null)
   })
 })

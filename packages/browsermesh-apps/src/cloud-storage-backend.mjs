@@ -26,6 +26,7 @@
  * Ops (S3-like semantics):
  *   - put    { key, data (base64), contentType?, metadata? } -> { stored: true, key, size }
  *   - get    { key }                                          -> { data (base64), size, contentType, metadata } | { error: 'not found' }
+ *                                                                | { error: 'bucket key not available' } (the entry is here, the key is not)
  *   - delete { key }                                          -> { deleted: true }
  *   - list   { prefix? }                                      -> { keys: [{ key, size, updatedAt }] }
  *   - head   { key }                                          -> { size, contentType, metadata, updatedAt, version } | { error: 'not found' }
@@ -183,6 +184,8 @@ const MANIFEST_DOC_ID = 'manifest'
 
 /** Fixed document id for the single bucket-key record persisted via its own local-only `IndexedDBSyncStorage`. */
 const KEY_DOC_ID = 'bucket-key'
+/** `get`'s error when the manifest entry is here and the bucket key is not (yet). */
+const KEY_NOT_AVAILABLE = 'bucket key not available'
 
 // ---------------------------------------------------------------------------
 // Crypto helpers -- same conventions as peer-encrypted-store.mjs (Node.js
@@ -504,7 +507,7 @@ function resolveCloudStorageBackendClass() {
     if (!cmd.key || typeof cmd.key !== 'string') return { error: 'key is required' }
     if (typeof cmd.data !== 'string') return { error: 'data (base64) is required' }
 
-    await this.#ensureReady()
+    await this.#ensureKey()
 
     const plaintext = fromBase64(cmd.data)
     const chunks = await this.#encryptAndChunk(plaintext)
@@ -550,6 +553,9 @@ function resolveCloudStorageBackendClass() {
 
     const entry = this.#manifest.get(cmd.key)
     if (!entry) return { error: 'not found' }
+    // The entry can be here before the key is: manifest sync and key
+    // delivery are independent. Say so rather than fail a decryption.
+    if (!this.#bucketKey) return { error: KEY_NOT_AVAILABLE }
 
     const plaintext = await this.#fetchAndDecrypt(entry)
     return {
@@ -652,19 +658,42 @@ function resolveCloudStorageBackendClass() {
   }
 
   // -----------------------------------------------------------------------
-  // Readiness: load manifest + load-or-create bucket key
+  // Readiness: load manifest + load the bucket key if one is stored
   // -----------------------------------------------------------------------
 
   /**
-   * Load the persisted manifest and bucket key on first use. Concurrent
-   * callers share the same in-flight bootstrap.
+   * Load the persisted manifest and, if one is stored, the bucket key, on
+   * first use. Concurrent callers share the same in-flight bootstrap.
+   *
+   * This never CREATES a key. Reading or merging the manifest, listing, and
+   * deleting need no key, and a peer that was granted access does all of
+   * those before the key it is waiting for has been delivered. Creating one
+   * here made such a peer mint its own key, after which `importKeyRaw()`
+   * refused the real one and nothing in the bucket could be decrypted. A key
+   * is created only by `#ensureKey()` (a `put`, or `exportKeyRaw()`).
    * @returns {Promise<void>}
    */
   async #ensureReady() {
     if (!this.#ready) {
-      this.#ready = Promise.all([this.#loadManifest(), this.#loadOrCreateKey()]).then(() => {})
+      this.#ready = Promise.all([this.#loadManifest(), this.#loadKey()]).then(() => {})
     }
     return this.#ready
+  }
+
+  /**
+   * As `#ensureReady()`, then create and persist a bucket key if this
+   * backend still holds none. For the paths that encrypt or hand the key
+   * out.
+   * @returns {Promise<void>}
+   */
+  async #ensureKey() {
+    await this.#ensureReady()
+    if (this.#bucketKey) return
+    // Set before the save's await: `peekKeyRaw()`/`importKeyRaw()` read
+    // `#bucketKey` first, so a key arriving during the save is compared
+    // with this one instead of being written over it.
+    this.#bucketKey = generateKey()
+    await this.#keyStorage.save([{ id: KEY_DOC_ID, key: toBase64(this.#bucketKey) }])
   }
 
   async #loadManifest() {
@@ -680,20 +709,17 @@ function resolveCloudStorageBackendClass() {
     await this.#manifestStorage.save([{ id: MANIFEST_DOC_ID, ...json }])
   }
 
-  async #loadOrCreateKey() {
-    // Idempotent guard: if `importKeyRaw()` (Phase E) already populated
-    // `#bucketKey` directly -- deliberately bypassing this method entirely,
-    // see that method's own doc comment -- never overwrite it with a freshly
-    // generated key just because `#ensureReady()` also happened to run.
+  async #loadKey() {
+    // `importKeyRaw()` (Phase E) sets `#bucketKey` directly, and may do so
+    // before this runs or while the load below is in flight: never replace
+    // a key that is already held.
     if (this.#bucketKey) return
     const docs = await this.#keyStorage.load()
+    if (this.#bucketKey) return
     if (docs && docs.length > 0) {
       const doc = docs.find((d) => d.id === KEY_DOC_ID) || docs[0]
       this.#bucketKey = fromBase64(doc.key)
-      return
     }
-    this.#bucketKey = generateKey()
-    await this.#keyStorage.save([{ id: KEY_DOC_ID, key: toBase64(this.#bucketKey) }])
   }
 
   // -----------------------------------------------------------------------
@@ -701,8 +727,8 @@ function resolveCloudStorageBackendClass() {
   // -----------------------------------------------------------------------
 
   /**
-   * Read the currently-persisted bucket key WITHOUT the auto-create side
-   * effect `#ensureReady()`/`#loadOrCreateKey()` has on first use. Returns
+   * Read the currently-persisted bucket key WITHOUT the create-if-missing
+   * side effect `put` and `exportKeyRaw()` (`#ensureKey()`) have. Returns
    * `null` if this backend has never created or received a key yet.
    *
    * This exists specifically so Phase E's key-distribution service can ask
@@ -725,8 +751,8 @@ function resolveCloudStorageBackendClass() {
 
   /**
    * Export this backend's raw 32-byte AES-256-GCM bucket key, generating one
-   * first via the normal `#ensureReady()` path if this backend has never
-   * been used yet (i.e. the same auto-create semantics every other op has).
+   * first if this backend holds none yet (the same create-if-missing
+   * `put` has; no other op creates a key).
    * Intended for a peer that legitimately already owns/administers this
    * bucket to hand its key to Phase E's key-distribution service for sending
    * to a newly-granted peer -- NOT for a receive-only instance to call before
@@ -737,20 +763,20 @@ function resolveCloudStorageBackendClass() {
    * @returns {Promise<Uint8Array>}
    */
   async exportKeyRaw() {
-    await this.#ensureReady()
+    await this.#ensureKey()
     return this.#bucketKey.slice()
   }
 
   /**
    * Adopt received raw key material (32 bytes), e.g. from Phase E's
    * key-distribution service after it decrypts a delivered bucket key --
-   * WITHOUT going through `#ensureReady()`/`#loadOrCreateKey()`'s
-   * auto-generate path, so a fresh `CloudStorageBackend` instance
+   * WITHOUT going through `#ensureKey()`'s
+   * create-if-missing path, so a fresh `CloudStorageBackend` instance
    * constructed purely to receive a key never races its own local
    * key-of-nothing generation against the key actually arriving. Persists
    * the imported key to this backend's own local key storage exactly like a
    * self-generated key, so it survives reload identically (see
-   * `#loadOrCreateKey`'s "reload" test coverage).
+   * `#loadKey`'s "reload" test coverage).
    *
    * Idempotent: importing the same key bytes that are already stored is a
    * silent no-op. By default, importing DIFFERENT key bytes than whatever is
