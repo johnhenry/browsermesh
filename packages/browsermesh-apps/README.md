@@ -250,6 +250,11 @@ const node = await createMeshNode({
 
 ### Keeping an identity across reloads: `identity`
 
+In Node, WebRTC needs an implementation: `npm install node-datachannel` and set `RTCPeerConnection`,
+`RTCSessionDescription` and `RTCIceCandidate` on `globalThis` from `node-datachannel/polyfill`. Without it, `connectToPeer()`
+on this node still resolves, with a session whose `transport` is `null`
+([details](https://github.com/johnhenry/browsermesh/blob/main/docs/guide/apps.md#in-node-install-a-webrtc-implementation)).
+
 By default `createMeshNode()` creates a fresh identity on every call. To keep
 one key, give it a manager that holds the identity (for example one backed by
 `IndexedDBIdentityStorage`, with the pod id remembered by your page) and name it:
@@ -889,7 +894,7 @@ const torrent = attachService(peerNode, undefined, createTorrentService({
   manifestStore: myManifestStore,
   // Who may fetch what. Return true to allow; false, a throw, or anything else denies.
   authorize: async (fromPubKey, { kind, magnetURI, infoHash, cid, chunkCid }) =>
-    registry.checkAccess(fromPubKey, `share:${cid}`, 'read'),
+    registry.checkAccess(fromPubKey, `share:${cid}`, 'read').allowed === true,
   maxConcurrentServes: 16,          // chunk-responses in flight, all peers (0 = unlimited)
   maxConcurrentServesPerPeer: 4,    // ... per requesting peer
   maxBytesPerPeerPerSec: 4 * 1024 * 1024, // served-bytes budget per peer (default 0 = unlimited)

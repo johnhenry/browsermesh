@@ -96,6 +96,7 @@ For peer scopes (`PeerRegistry.grantCapabilities`, `checkAccess`) see
 
 The packages above are layers. `createMeshNode()` in [`browsermesh-apps`](../packages/browsermesh-apps/README.md) wires
 identity, discovery, a registry, WebRTC and the application services into one node, given a signalling transport.
+Node has no WebRTC of its own: see [In Node: install a WebRTC implementation](guide/apps.md#in-node-install-a-webrtc-implementation).
 [Example 28](../examples/TOUR.md) is a tour that uses most of the newer packages in one program.
 
 ## Where to go next

@@ -76,6 +76,27 @@ node.registry.grantCapabilities(peerPodId, ['mesh:link:connect'])
 await node.connectToPeer(otherPodId, { webrtc: otherPodId })
 ```
 
+### In Node: install a WebRTC implementation
+
+Node has no `RTCPeerConnection`. Install one and set the three globals before you connect (a browser needs none of this):
+
+```sh
+npm install node-datachannel
+```
+
+```js
+import { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate } from 'node-datachannel/polyfill'
+
+Object.assign(globalThis, { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate })
+```
+
+**A failed negotiation does not reject by default.** `connectToPeer()` on a `createMeshNode()` node logs `peer-node:transport:negotiation-failed` (through `onLog`) and resolves with a session whose `transport` is `null`; `sendTo()` on it then throws `... has no transport.send`. Without the globals above, that is what every WebRTC connection does in Node. Check `session.transport`, or use [`createLeanMeshNode()`](#entry-points), which rejects instead.
+
+```js
+const session = await node.connectToPeer(otherPodId, { webrtc: otherPodId })
+if (!session.transport) throw new Error('no transport to ' + otherPodId)
+```
+
 - **A fresh identity on every call**, unless you pass `identityManager` (one that already holds the identity, for example backed by `core`'s `IndexedDBIdentityStorage`) and `identity: { podId }`.
 - **WebRTC identity binding is on by default.** Each side proves its pod key over the DTLS fingerprints, and nothing a peer sends is delivered before its proof verified. A peer on `transport` older than 0.6.0 sends no proof and is closed after `webrtcBindingTimeoutMs` (10 s) with `peer:binding-failed`. `webrtcAllowUnboundPeers: true` accepts such peers, unverified. `webrtcIdentityBinding: false` turns it off.
 - **No ICE servers by default.** Pass `iceServers` for peers on different networks; see [Transport](services.md#ice-servers-none-by-default).
@@ -200,6 +221,37 @@ consensus.wireTransport(broadcastFn, subscribeFn)
 ```
 
 Messages travel as `{ type: <wire type>, payload, from }`. The `fromPodId` a handler receives is the peer the message actually arrived from, not the envelope's own `from` field, which a remote peer could set to anything. `broadcastFn` never rejects, so it is safe to call fire-and-forget.
+
+## Service factories
+
+Besides the channel, pod-host and torrent services above, these factories make services for `attachService(peerNode, network, factory(options))`. "Registry check" is what the service itself asks `registry.checkAccess()` about an inbound peer, as resource and action; grant it as `resource:action`. A dash means the service makes no registry check of its own.
+
+| Factory | What it does | Registry check |
+| --- | --- | --- |
+| `createMeshRoutingService` | multi-hop routing, and server sharing when you pass `fetchFn` | shared server: `server-share:<name>`, `request`; routed envelopes are checked by signature |
+| `createSwarmService` | SWIM membership, leader election, task hand-off | `swarm`: `join`, `submit-task` |
+| `createOrchestratorService` | remote exec, deploy and drain | `orchestrator`: `exec`, `deploy`, `drain` |
+| `createAgentSwarmService` | dispatches subtasks to peers' agents (needs `agentProxy`) | `agent-swarm`: `execute` |
+| `createComputeService` | runs compute chunks for peers | `compute`: `execute` |
+| `createVerificationService` | runs verification jobs for a quorum | `verification`: `execute` |
+| `createTerminalService` | remote command execution (needs a `shell`) | `terminal`: `execute` |
+| `createFileShareService` | file read, write and delete (needs `fs` to host) | `files`: `read`, `write`, `delete` |
+| `createEscrowService` | escrow contracts between peers | `escrow`: `create`; then `escrow:<contractId>` per operation |
+| `createMeshKvService` | replicated key-value store (needs `storeId`) | `kv:<storeId>`: `write` |
+| `createManifestSyncService` | syncs a bucket's manifest (needs `bucketId`, `cloudStorageBackend`) | `s3:<bucketId>`: `write` |
+| `createChunkReplicationService` | pushes and fetches a bucket's chunks (needs `bucketId`, `cloudStorageBackend`) | `s3:<bucketId>`: `write` to push, `read` to fetch |
+| `createGrantLogService` | replicates signed grant records (needs `resource`) | - (a record takes effect only if signed by an admin of the resource) |
+| `createKeyDistributionService` | hands a resource's key to members | - (a delivery must be signed by a key that holds a grant on the resource) |
+| `createMeshWebSocketService` | `WebSocket`-shaped sessions | `accessResource`: `connect`, when you set it; otherwise `onConnection` decides, and with neither every session is refused |
+| `createChatService` | peer chat, optionally signed (`signFn`, `verifyFn`) | - |
+| `createMarketplaceNetworkService` | answers marketplace searches (needs `marketplace`) | - |
+| `createTimestampService` | collects witness timestamps | - |
+| `createQuotaReportingService` | records peers' usage reports (needs `enforcer`) | - |
+| `createIpfsService` | mesh-local content store; no wire protocol | - |
+| `createHealthMonitorService` | heartbeats and failure escalation | - |
+| `createMeshKeepaliveService` | transport health checks per connected peer | - |
+
+Options and the `api` each returns are in the [package README](../../packages/browsermesh-apps/README.md) and source comments.
 
 ## Torrent service: durable stores, authorization, and serve limits
 

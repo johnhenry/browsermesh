@@ -41,7 +41,9 @@ export function matchScope(granted, required) {
 }
 
 /**
- * Represents a capability token — a signed grant of specific permissions.
+ * A grant of specific permissions: issuer, subject, scopes and expiry. It does
+ * not sign or verify anything, and `toJSON()` leaves `signature` out: a caller
+ * that sends a token between peers signs and verifies it itself.
  *
  * @class
  */
@@ -52,7 +54,7 @@ export class CapabilityToken {
    * @param {string} opts.subject - Pod ID of the grantee
    * @param {string[]} opts.scopes - Granted scope strings
    * @param {number} opts.expiresAt - Unix timestamp (seconds) of expiry
-   * @param {Uint8Array} [opts.signature] - Ed25519 signature over the token
+   * @param {Uint8Array} [opts.signature] - A signature you made over the token; stored, never checked
    */
   constructor({ issuer, subject, scopes, expiresAt, signature }) {
     /** @type {string} */

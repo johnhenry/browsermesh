@@ -62,10 +62,10 @@ The package exports these modules, all re-exported from the package root:
 
 | Module | Key Exports |
 |--------|-------------|
-| constants / errors | `KERNEL_DEFAULTS`, `KERNEL_CAP`, `KERNEL_ERROR`, `KernelError` + 8 subclasses |
+| constants / errors | `KERNEL_DEFAULTS`, `KERNEL_CAP`, `KERNEL_ERROR`, `KernelError` + 9 subclasses |
 | resource-table | `ResourceTable` — handle-based `res_N` resource allocation |
 | byte-stream | `BYTE_STREAM`, `isByteStream`, `asByteStream`, `createPipe`, `pipe`, `devNull`, `compose` |
-| clock / rng | `Clock` (fixed for testing), `RNG` (seeded xorshift128+) |
+| clock / rng | `Clock` (real time by default; `Clock.fixed()` for tests), `RNG` (seeded xorshift128+) |
 | caps | `buildCaps`, `requireCap`, `CapsBuilder` — capability enforcement |
 | message-port | `KernelMessagePort`, `createChannel` — IPC |
 | service-registry | `ServiceRegistry` — `svc://` service lookup with `onLookupMiss` |
