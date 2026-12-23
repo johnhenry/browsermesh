@@ -1,6 +1,5 @@
 /**
- * serverless-functions.mjs -- Phase 3 of the BrowserMesh Serverless plan
- * (`/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`):
+ * serverless-functions.mjs -- Phase 3 of the BrowserMesh Serverless plan:
  * the backend-agnostic route matcher that adapts a pluggable `executor`
  * (`serverless-executor-andbox.mjs`'s light tier, or Phase 6's
  * `serverless-executor-wasmsandbox.mjs` heavier tier) into

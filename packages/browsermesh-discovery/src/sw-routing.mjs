@@ -14,7 +14,7 @@
  * itself used by `mesh-fetch.mjs` (its `Request`-in shape doesn't fit a
  * direct `browserMeshFetch(url, init)` call) -- it had no wired caller of
  * its own until `browsermesh-apps`' `serverless-fetch.mjs` (Phase 2 of
- * `/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`),
+ * the BrowserMesh Serverless plan),
  * which resolves the `podId` token to a site name (falling back to a
  * literal podId) before delegating to a `mesh-rpc` request. That phase also
  * fixed `route()`'s Response-building below to pass a binary

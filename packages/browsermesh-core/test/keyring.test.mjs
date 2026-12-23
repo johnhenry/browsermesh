@@ -1426,7 +1426,7 @@ describe('MeshKeyring.fromJSON preserves signed links', () => {
   });
 });
 
-/* ── p2pws#302: hardening of chain verification, context binding,
+/* ── Hardening of chain verification, context binding,
  *    signed revocation and succession ─────────────────────────────────── */
 
 /** A few identities plus a key lookup. */

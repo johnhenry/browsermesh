@@ -1,6 +1,5 @@
 /**
- * serverless-static.mjs -- Phase 1 of the BrowserMesh Serverless plan
- * (`/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`):
+ * serverless-static.mjs -- Phase 1 of the BrowserMesh Serverless plan:
  * static-site serving backed by `CloudStorage` (`cloud-storage.mjs`).
  *
  * Adapts `actually-serverless`'s `createFileSystemHandler.mjs` (File System

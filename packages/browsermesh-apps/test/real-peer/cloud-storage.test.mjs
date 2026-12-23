@@ -1,6 +1,5 @@
 // Two real PeerNodes, one Node process, no server: the capstone (Phase K)
-// real-WebRTC proof for the CloudStorage plan
-// (/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md).
+// real-WebRTC proof for the CloudStorage plan.
 //
 // Every one of Phase H's own tests (../cloud-storage.test.mjs) proves the
 // full B-G stack composes correctly -- grant, put, get, durability, revoke

@@ -1,6 +1,5 @@
 /**
- * serverless-router.mjs -- Phase 2 of the BrowserMesh Serverless plan
- * (`/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`):
+ * serverless-router.mjs -- Phase 2 of the BrowserMesh Serverless plan:
  * the per-site request handler that chains static -> functions -> proxy,
  * mirroring `actually-serverless`'s own handler precedence, and attaches
  * it over the mesh via a dedicated-envelope `mesh-rpc.mjs` service.

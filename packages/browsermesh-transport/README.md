@@ -75,8 +75,8 @@ Up to 0.10 the main entry also re-exported `WshPeerLinks`, `WshLink`, `WshLinkEr
 `WSH_RELAY_PROTOCOL`, `connectWshServicesViaRelay` and `WshPodTransport`. For one release (0.11) they still resolve
 from the package root **where the `node` export condition applies** (Node, and a bundler built for Node), so a
 Node program keeps working unchanged. Anywhere else (a bundler or import map for the browser, a vendored copy of
-`src/`) the root no longer carries them: import them from `@johnhenry/browsermesh-transport/wsh`. The next
-minor removes the root's `node` shim; change the import before then. Everything else on the main entry is
+`src/`) the root no longer carries them: import them from `@johnhenry/browsermesh-transport/wsh`. The root's
+`node` shim is still there in 0.13 and a later release removes it; change the import before then. Everything else on the main entry is
 unchanged (`MeshWshBridge`, `encodeFrame`, `FrameDecoder`, `WshFrameError`, `podIdToFingerprint`,
 `fingerprintToPodId` and `podIdFromRawKey` stay), and `TransportFactory.create('wsh', { links, peerPodId })` now
 builds the link through `links.link(peerPodId)` instead of importing it.
@@ -445,7 +445,6 @@ The package root exports these modules:
 | wsh-relay (subpath `/wsh`) | `WshRelay`, `connectWshServicesViaRelay` |
 | wsh-pod-transport (subpath `/wsh`) | `WshPodTransport` (a `Pod` `TransportAdapter`) |
 | wsh-in-process (subpath `@johnhenry/browsermesh-transport/wsh-in-process`, **Node only**) | `createInProcessPipeRelay` (tests and examples) |
-
 | wisp | `WispTransport` |
 | channel-relay | `ChannelRelay` |
 
