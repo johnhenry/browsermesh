@@ -1,6 +1,5 @@
 /**
- * serverless-proxy.mjs -- Phase 4 of the BrowserMesh Serverless plan
- * (`/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`):
+ * serverless-proxy.mjs -- Phase 4 of the BrowserMesh Serverless plan:
  * a reverse-proxy-to-external-URL handler, modeled directly on
  * `actually-serverless`'s `createProxyHandler.mjs` (plain `fetch()` to the
  * target, SPA index.html fallback on 404).

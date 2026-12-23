@@ -1,6 +1,5 @@
 /**
- * The developer-facing story the whole mesh-native-services plan
- * (/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md) was
+ * The developer-facing story the whole mesh-native-services plan was
  * building toward, end to end, in one script:
  *
  *   import { CloudStorage as s3 } from '@johnhenry/browsermesh-apps'

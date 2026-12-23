@@ -289,6 +289,12 @@ The package root exports these modules:
 | share release (opt-in) | `createShareHolder`, `requestShareRelease`, `createReleaseRequest`, `createReleaseResponse`, `stealthReleaseChannel`, `stealthReleaseTag`, `RELEASE_REFUSALS` |
 | stealth threshold (opt-in) | `dealStealthShares`, `reconstructStealthSecret`, `verifyStealthShare`, `thresholdEpochKeys`, `stealthEpochKeyId`, `stealthShareSigningBytes` |
 
+**`MeshFetchRouter` is addressing, not isolation.** It answers `mesh://` and `*.mesh.local` requests inside the app's own
+service worker, so what a peer returns is delivered on the app's origin. A peer's HTML or script that the page then renders
+runs with that origin (its storage, cookies and service worker). Route only sites the app trusts as much as its own code,
+and serve an untrusted peer's site from a separate origin. See the
+[security reference](https://github.com/johnhenry/browsermesh/blob/main/docs/security.md#service-worker-routing-mesh-meshlocal).
+
 ## TypeScript
 
 No bundled declarations: the package has no `types` entry, so TypeScript reports the module as untyped (implicit `any`) unless you declare it yourself.

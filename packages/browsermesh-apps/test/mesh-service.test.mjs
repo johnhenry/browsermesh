@@ -1,6 +1,5 @@
 /**
- * Unit-level tests for mesh-service.mjs (Phase C of the CloudStorage plan --
- * see /Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md,
+ * Unit-level tests for mesh-service.mjs (Phase C of the CloudStorage plan,
  * "MeshService attach convention").
  *
  * Deliberately NOT mocked at the layers where correctness actually lives: a

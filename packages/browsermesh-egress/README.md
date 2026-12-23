@@ -1060,7 +1060,7 @@ The forms and the command line of the first version are all here. What is left:
   that has no datagram method, so a guest's UDP cannot be routed through `link.udp` yet. That is upstream of this repository
   (the engine and its kernel); this package's UDP form works for a page's own code and for anything that can call it.
 - **An adapter for a container engine's own network backend** (a callback-style TCP backend with pause and resume, in the
-  engine's terms). What is built is the Node-side example below: a local TCP port whose connections go through the link.
+  engine's terms). What is built is the Node-side example above ([a local port that goes through a peer](#example-a-local-port-that-goes-through-a-peer)): a local TCP port whose connections go through the link.
 - **Connection reuse and HTTP/2 in the fetch form**: each fetch is one connection, HTTP/1.1, closed after the response.
 - **Changing the grants of a running command-line provider**: edit the file and restart (an embedder has the registry, which
   can grant and revoke live).

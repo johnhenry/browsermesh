@@ -1,6 +1,5 @@
 /**
- * serverless-sites.mjs -- Phase 5 of the BrowserMesh Serverless plan
- * (`/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`):
+ * serverless-sites.mjs -- Phase 5 of the BrowserMesh Serverless plan:
  * `SiteRegistry`, tracking which connected peers can serve a given site and
  * picking one per request via `serverless-peer-select.mjs`'s `selectPeer()`.
  *

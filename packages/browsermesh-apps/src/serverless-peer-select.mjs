@@ -1,6 +1,5 @@
 /**
- * serverless-peer-select.mjs -- Phase 5 of the BrowserMesh Serverless plan
- * (`/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`):
+ * serverless-peer-select.mjs -- Phase 5 of the BrowserMesh Serverless plan:
  * a small, pure "pick a peer for this request" function, extracted from
  * `scheduler.mjs`'s own inlined policy switch (`MeshScheduler#schedule()`,
  * around the `first-fit`/`round-robin`/`load-balanced`/`best-fit` cases).

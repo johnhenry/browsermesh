@@ -1,6 +1,6 @@
 /**
  * serverless-executor-andbox.mjs -- Phase 3 of the BrowserMesh Serverless
- * plan (`/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`):
+ * plan:
  * the light/default function-execution backend, built on `@johnhenry/andbox`'s
  * Worker-isolated JS runtime.
  *

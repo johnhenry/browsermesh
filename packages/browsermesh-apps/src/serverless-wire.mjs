@@ -1,8 +1,7 @@
 /**
  * serverless-wire.mjs -- shared binary-body encoding for the
  * BrowserMesh Serverless plan's `mesh-rpc` hop
- * (`/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`,
- * Phase 2).
+ * (Phase 2).
  *
  * `mesh-rpc.mjs`'s wire protocol treats a response's `body` as a plain
  * JSON-shaped envelope field (see that file's module doc comment: "typical

@@ -867,7 +867,7 @@ describe('CapabilityChain.verify resource and expiry narrowing', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Signed capability tokens (p2pws#302 item 5)
+// Signed capability tokens
 // ---------------------------------------------------------------------------
 
 describe('Signed CapabilityTokens', async () => {

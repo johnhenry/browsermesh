@@ -684,6 +684,31 @@ Package: `browsermesh-apps` (`ServerSharing`, `createProxyHandler`).
   (`server-sharing-target.test.mjs`, `peer-routing.test.mjs`). Never in a
   browser.
 
+## Service-worker routing (`mesh://`, `*.mesh.local`)
+
+Packages: `browsermesh-discovery` (`MeshFetchRouter`, `sw-routing.mjs`),
+`browsermesh-apps` (`createServerlessFetchRouter`).
+
+- **What it is.** An addressing layer. The router answers a `mesh://<pod>/path`
+  or `https://<pod>.mesh.local/path` request inside the app's own service
+  worker by asking a pod over `mesh-rpc`. It is not an isolation layer.
+- **Not protected.** The response is delivered to the page that asked, on the
+  app's origin. HTML or script from a peer that the app then renders or runs
+  (a navigation inside the worker's scope, an injected document, an imported
+  module) runs with the app's origin: its storage, its service worker, its
+  cookies and, where the page holds one, its pod identity. The `*.mesh.local`
+  host in the URL does not give the content an origin of its own; the name
+  never leaves the worker. The peer also chooses the status, the body and the
+  response headers, which are passed through unchanged.
+- **What to do.** Use the router for sites and pods the app trusts as much as
+  its own code. Serve a site from a peer you do not trust that far on a
+  separate origin (another registrable domain, or at least another host with
+  no shared cookies or storage), for example in a sandboxed `<iframe>` whose
+  document is served from that origin, and do not run the mesh node's identity
+  there.
+- **Verified.** Unit (`sw-routing.test.mjs`, `serverless-fetch.test.mjs`).
+  Never in a browser's service worker.
+
 ## mesh-rpc, the message channel and the protocol seam
 
 Package: `browsermesh-apps`.

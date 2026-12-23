@@ -1,8 +1,6 @@
 /**
  * Tests for serverless-static.mjs (Phase 1 of the BrowserMesh Serverless
- * plan -- see that file's own module doc comment, and
- * /Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md's
- * "Phase 1" section for the plan text this implements).
+ * plan -- see that file's own module doc comment).
  *
  * Exercises `createStaticHandler()` directly against a real, single-peer
  * `CloudStorage` bucket (matching cloud-storage.test.mjs's own fixture

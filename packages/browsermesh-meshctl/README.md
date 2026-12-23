@@ -489,8 +489,9 @@ and the spike's own test suite (`spikes/vm-pod-host/test/`) stays green.
   send pod-host traffic over. The relay path is `--wsh-relay` (above): a
   sealed, key-authenticated link, and only that. Accepting an unsealed relay
   path instead would be a decision for the owner, not a default.
-- **`--wsh-relay` is tested against the in-process pipe relay, not a
-  deployed one.** The pipe relay, the wsh handshake and the sealed session are
+- **The automated tests of `--wsh-relay` use the in-process pipe relay.** The
+  one run against a deployed relay is the manual run described above. In the
+  tests the pipe relay, the wsh handshake and the sealed session are
   the real ones; the relay's WebSocket is the in-process one from the transport
   package. The host must be a pod that listens on the same relay
   (`createMeshNode({ wsh: { relays } })`) and allows this identity to link

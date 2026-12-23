@@ -174,3 +174,30 @@ export function existsIn(root) {
 export function isDirIn(root) {
   return (p) => { try { return statSync(resolve(root, p)).isDirectory() } catch { return false } }
 }
+
+/**
+ * Table rows that are not part of a table: a run of lines starting with `|`
+ * whose second line is not a header separator (`| --- | --- |`). A blank line
+ * in the middle of a table does this to the rows after it, and they render as
+ * plain text. Returns "file:line: ..." strings.
+ */
+export function orphanTableRows(file, text) {
+  const problems = []
+  let fence = null
+  let run = []
+  const flush = () => {
+    if (run.length && !(run.length > 1 && /^\|(\s*:?-+:?\s*\|)+\s*$/.test(run[1].text))) {
+      problems.push(`${file}:${run[0].line}: ${run.length} table row(s) with no header and separator above them`)
+    }
+    run = []
+  }
+  text.split('\n').forEach((raw, i) => {
+    const open = raw.match(/^\s*(`{3,}|~{3,})/)
+    if (open && !fence) { fence = open[1][0]; flush(); return }
+    if (open && fence === open[1][0]) { fence = null; return }
+    if (!fence && raw.startsWith('|')) run.push({ line: i + 1, text: raw })
+    else flush()
+  })
+  flush()
+  return problems
+}

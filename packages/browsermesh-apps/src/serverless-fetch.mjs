@@ -1,6 +1,5 @@
 /**
- * serverless-fetch.mjs -- Phase 2 of the BrowserMesh Serverless plan
- * (`/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md`):
+ * serverless-fetch.mjs -- Phase 2 of the BrowserMesh Serverless plan:
  * the Service-Worker-facing half of site routing, finally giving
  * `@johnhenry/browsermesh-discovery`'s `sw-routing.mjs` its first real
  * caller (its own module doc comment has said "no wired caller of its own

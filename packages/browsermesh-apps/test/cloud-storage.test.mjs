@@ -1,9 +1,7 @@
 /**
  * End-to-end tests for cloud-storage.mjs (Phase H of the mesh-native-
  * services plan -- see that file's own module doc comment for the full
- * design rationale, and
- * /Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md's
- * "Phase H" section for the plan text this implements).
+ * design rationale).
  *
  * Deliberately exercises ONLY the public `CloudStorage` surface (`put`/
  * `get`/`delete`/`list`/`grant`/`revoke`/`designateReplica`/`becomeAdmin`),
@@ -208,8 +206,7 @@ describe('CloudStorage: end-to-end put/get across a granted peer', () => {
 })
 
 // ---------------------------------------------------------------------------
-// getObject()/stat(): Phase 0 of the BrowserMesh Serverless plan
-// (/Users/johnhenry/.claude/plans/at-some-point-within-joyful-dove.md) --
+// getObject()/stat(): Phase 0 of the BrowserMesh Serverless plan --
 // the backend's `get`/`head` ops already return `contentType`/`metadata`,
 // but the old public `get()` discarded everything except raw bytes. Confirm
 // the new accessors actually surface what `put()` stored, round-tripped
