@@ -919,7 +919,13 @@ or makes the bucket key, otherwise the one in the first grant log it is sent. So
 without it, who is heard first matters. Either way the founder is stored beside
 the bucket key and kept: no record that arrives later replaces it, and a restart
 does not ask again. A `founder` option that differs from the stored one replaces
-it (logged as `grant-log:founder-replaced`).
+it (logged as `grant-log:founder-replaced`), but not while a bucket key is stored:
+that key is for the other founder's bucket, so `founder()`, `becomeAdmin()` and
+`grant()` reject with `code: 'CLOUD_STORAGE_FOUNDER_MISMATCH'` and no grant is
+followed. Two buckets of the same name need a `dbName` each. A peer's own pod id
+always replaces it: a creator that comes back with a new identity passes
+`founder: node.podId` to go on with its stored bucket, and peers that hold the
+key under the old one join again with a new `dbName`.
 
 A bucket key stored by a release that did not keep the founder has none beside
 it. That peer goes on reading and writing, but sends the key to nobody until it

@@ -667,6 +667,19 @@ describe('GrantLog: the founder', () => {
     assert.equal(store.value, alice.podId)
   })
 
+  it('founderStore: a founder that another log stored meanwhile is followed, and nothing is granted for the other', async () => {
+    const store = storeWith()
+    store.save = async function (v, { replace }) { if (!this.value || replace) this.value = v; return this.value }
+    const log = logOf(bob, { founderStore: store })
+    await log.ready()
+    store.value = alice.podId
+    await log.mergeRemote(setOf(await bootstrapOf(carol, 0)))
+    assert.equal(log.founder(), alice.podId)
+    assert.deepEqual(log.effective(), { admins: [], grants: {} })
+    assert.equal(bob.registry.checkAccess(carol.podId, RESOURCE, 'admin').allowed, false)
+    await assert.rejects(() => log.grant(bob.podId, ['read']), (err) => err.message.includes(alice.podId))
+  })
+
   it('founderStore: an explicit `founder` replaces a different stored one, and says so', async () => {
     const store = storeWith(carol.podId)
     const logged = []

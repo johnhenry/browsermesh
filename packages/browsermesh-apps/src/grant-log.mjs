@@ -156,7 +156,8 @@
  *      depend on who is heard first: the creator passes its own podId, and
  *      every other peer the podId it was given together with the resource
  *      name (in the invite, over whatever channel that came through);
- *   2. the one kept in `founderStore` from an earlier run;
+ *   2. the one kept in `founderStore`, from an earlier run or by another log
+ *      on the same store (a second tab);
  *   3. otherwise the first bootstrap to take effect here, the local
  *      `bootstrapAdmin()` or one received from a peer (if one merge brings
  *      several, the first in the deterministic order).
@@ -348,8 +349,11 @@ export class GrantLog {
   /** @type {string|null} The only identity whose bootstrap counts, once known -- see "Founder" in the module doc comment. */
   #founder = null
 
-  /** @type {{load: () => Promise<string|null|undefined>, save: (podId: string) => Promise<void>}|null} */
+  /** @type {{load: () => Promise<string|null|undefined>, save: (podId: string, opts: {replace: boolean}) => Promise<string|null|void>}|null} */
   #founderStore = null
+
+  /** `#founder` is the `founder` option, which replaces a stored one. */
+  #founderGiven = false
 
   /** The founder is already in `#founderStore` (or there is no store). */
   #founderSaved = true
@@ -396,8 +400,11 @@ export class GrantLog {
    * @param {string} [opts.founder] - podId of the peer that created the
    *   resource. Recommended on every peer, the creator included -- see the
    *   module doc comment's "Founder" section.
-   * @param {{load: () => Promise<string|null|undefined>, save: (podId: string) => Promise<void>}} [opts.founderStore] -
-   *   Where the founder is kept between runs. Without one, and without
+   * @param {{load: () => Promise<string|null|undefined>, save: (podId: string, opts: {replace: boolean}) => Promise<string|null|void>}} [opts.founderStore] -
+   *   Where the founder is kept between runs. `replace` is `true` for the
+   *   `founder` option. If it is `false` and another founder has been stored
+   *   since `load()` (by a second tab), `save()` should keep that one and
+   *   return it; it is then the founder here too. Without a store, and without
    *   `founder`, a restarted peer learns it again from the first log it gets.
    */
   constructor({ resource, localPodId, wallet, registry, onLog, onGrantChange, founder, founderStore } = {}) {
@@ -429,6 +436,7 @@ export class GrantLog {
     this.#onLog = onLog || (() => {})
     this.#onGrantChange = typeof onGrantChange === 'function' ? onGrantChange : null
     this.#founder = founder ?? null
+    this.#founderGiven = this.#founder !== null
     this.#founderStore = founderStore || null
     this.#founderSaved = !this.#founderStore
   }
@@ -464,20 +472,19 @@ export class GrantLog {
   async #loadFounder() {
     if (!this.#founderStore) return
     const stored = await this.#founderStore.load()
-    if (stored) {
-      if (this.#founder !== null && this.#founder !== stored) {
-        this.#onLog('grant-log:founder-replaced', { resource: this.#resource, stored, founder: this.#founder })
-      } else {
-        this.#founder = stored
-        this.#founderSaved = true
-      }
+    const replaces = !!stored && this.#founder !== null && this.#founder !== stored
+    if (stored && !replaces) {
+      this.#founder = stored
+      this.#founderSaved = true
     }
     await this.#saveFounder()
+    if (replaces) this.#onLog('grant-log:founder-replaced', { resource: this.#resource, stored, founder: this.#founder })
   }
 
   async #saveFounder() {
     if (this.#founder === null || this.#founderSaved) return
-    await this.#founderStore.save(this.#founder)
+    const kept = await this.#founderStore.save(this.#founder, { replace: this.#founderGiven })
+    if (kept && !this.#founderGiven) this.#founder = kept
     this.#founderSaved = true
   }
 
@@ -534,7 +541,8 @@ export class GrantLog {
     if (!this.#effective.admins.has(adminPodId)) {
       throw new Error(
         `GrantLog: '${adminPodId}' is not a current admin of '${this.#resource}' -- ` +
-        'a record it signs would be rejected by every peer\'s replay anyway',
+        'a record it signs would be rejected by every peer\'s replay anyway' +
+        (this.#founder !== null && this.#founder !== adminPodId ? ` (its founder is '${this.#founder}', see the \`founder\` option)` : ''),
       )
     }
   }

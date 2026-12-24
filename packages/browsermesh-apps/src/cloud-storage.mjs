@@ -182,6 +182,13 @@
  *    grant log a peer sends it. Either way it is stored beside the bucket key
  *    and kept, so a restart does not ask the question again. See
  *    `grant-log.mjs`'s "Founder" section.
+ *    The key stored here belongs to the stored founder's bucket. If `founder`
+ *    names another peer while a key is stored, that is another bucket of the
+ *    same name: nothing is replaced, no grant is followed, and `founder()`,
+ *    `becomeAdmin()` and `grant()` reject with
+ *    `code: 'CLOUD_STORAGE_FOUNDER_MISMATCH'`. Give it a `dbName` of its own.
+ *    Only this peer's own podId replaces the stored founder then (the creator,
+ *    back with a new identity).
  *    A key stored by a release that did not keep the founder has none beside
  *    it. Then a founder learned from another peer is not stored, and this peer
  *    uses the key but sends it to nobody (logged as
@@ -266,6 +273,17 @@ function resourceFor(bucket) {
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
+
+/**
+ * @param {string} bucket @param {string} stored @param {string} given
+ * @returns {Error & {code: string}} See module doc comment, point 9.
+ */
+function founderMismatch(bucket, stored, given) {
+  const err = new Error(
+    `CloudStorage: the key stored here for '${bucket}' is for the bucket of founder '${stored}', not of '${given}': ` +
+    'open the other bucket with a `dbName` of its own')
+  return Object.assign(err, { code: 'CLOUD_STORAGE_FOUNDER_MISMATCH' })
+}
 
 /**
  * Thrown by `get()` when a key is not found locally after the bounded
@@ -526,12 +544,19 @@ export class CloudStorage {
     const keyDistHandle = attachService(node, network, createKeyDistributionService({
       resource: this.#resource,
       getEffective: () => grantLogApi.effective(),
+      // Only for the founder that is stored beside the key, read now: it may
+      // be missing (point 9), or a second tab may have stored another one.
       getLocalKey: async () => {
-        if (!(await this.#backend.holdsKeyWithoutFounder())) return this.#backend.peekKeyRaw()
+        const key = await this.#backend.peekKeyRaw()
+        if (!key || (await this.#backend.loadFounder()) === grantLogApi.founder()) return key
         this.#onLog('cloud-storage:key-withheld', { bucket, reason: 'the founder of this bucket is not confirmed: pass `founder`' })
         return null
       },
-      setReceivedKey: (bytes) => this.#backend.importKeyRaw(bytes),
+      setReceivedKey: async (bytes) => {
+        const stored = await this.#backend.loadFounder()
+        if (stored && stored !== grantLogApi.founder()) throw founderMismatch(bucket, stored, grantLogApi.founder())
+        await this.#backend.importKeyRaw(bytes)
+      },
       onLog: this.#onLog,
     }))
     const grantLogHandle = attachService(node, network, createGrantLogService({
@@ -539,10 +564,15 @@ export class CloudStorage {
       founder,
       founderStore: {
         load: () => this.#backend.loadFounder(),
-        save: async (podId) => {
-          // Learned from another peer, for a key that was here before (point 9).
-          const unconfirmed = podId !== node.podId && podId !== founder && await this.#backend.holdsKeyWithoutFounder()
-          if (!unconfirmed) await this.#backend.saveFounder(podId)
+        save: async (podId, { replace }) => {
+          if (podId !== node.podId) {
+            // Learned from another peer, for a key that was here before (point 9).
+            if (!replace && await this.#backend.holdsKeyWithoutFounder()) return null
+            // The key stored here is for another founder's bucket.
+            const stored = replace ? await this.#backend.loadFounder() : null
+            if (stored && stored !== podId && await this.#backend.peekKeyRaw()) throw founderMismatch(bucket, stored, podId)
+          }
+          return this.#backend.saveFounder(podId, { replace })
         },
       },
       onGrantChange: keyDistHandle.api.handleGrantChange,
@@ -1061,6 +1091,7 @@ export class CloudStorage {
    * Give it to a joining peer with the bucket name -- see module doc comment,
    * point 9.
    * @returns {Promise<string|null>}
+   * @throws {Error} `code: 'CLOUD_STORAGE_FOUNDER_MISMATCH'` if the key stored here is for the bucket of another founder than the one given.
    */
   async founder() {
     await this.#grantLogApi.ready()

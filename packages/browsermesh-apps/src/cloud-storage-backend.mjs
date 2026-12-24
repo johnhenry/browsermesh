@@ -370,15 +370,6 @@ function resolveCloudStorageBackendClass() {
   /** @type {Uint8Array|null} 32-byte AES-256-GCM bucket key */
   #bucketKey = null
 
-  /** @type {string|null} podId of the peer that created the bucket, stored beside the key -- see loadFounder() */
-  #founder = null
-
-  /** The stored key has no founder beside it: it was stored by an earlier release. */
-  #keyWithoutFounder = false
-
-  /** @type {Promise<void>|null} the one read of the key storage */
-  #keyDocsLoad = null
-
   /** @type {Promise<void>} tail of the key storage writes, so that the last one started is the last one stored */
   #keyDocsSave = Promise.resolve()
 
@@ -740,37 +731,32 @@ function resolveCloudStorageBackendClass() {
     await this.#manifestStorage.save([{ id: MANIFEST_DOC_ID, ...json }])
   }
 
-  /** Read the bucket key and the founder, once. A failed read is tried again by the next caller. */
-  #loadKey() {
-    this.#keyDocsLoad ??= (async () => {
-      const docs = (await this.#keyStorage.load()) || []
-      const founder = docs.find((d) => d.id === FOUNDER_DOC_ID)
-      this.#founder ??= founder?.podId ?? null
-      // Never replace a key that is already held.
-      const doc = findKeyDoc(docs)
-      if (doc) this.#bucketKey ??= fromBase64(doc.key)
-      this.#keyWithoutFounder = !!doc && this.#founder === null
-    })().catch((err) => {
-      this.#keyDocsLoad = null
-      throw err
-    })
-    return this.#keyDocsLoad
+  async #loadKey() {
+    // `importKeyRaw()` (Phase E) sets `#bucketKey` directly, and may do so
+    // before this runs or while the load below is in flight: never replace
+    // a key that is already held.
+    if (this.#bucketKey) return
+    const doc = findKeyDoc((await this.#keyStorage.load()) || [])
+    if (doc) this.#bucketKey ??= fromBase64(doc.key)
   }
 
   /**
    * Write what the key storage holds: the bucket key and the founder. `save()`
-   * replaces everything stored, so both are always written together. What this
-   * instance does not hold is kept as stored: another one on the same storage
-   * (a second tab) may have written it since `#loadKey()`.
+   * replaces everything stored, so both are always written together. The
+   * founder stays as stored unless `founder` is given, and so does a key this
+   * instance does not hold: another one on the same storage (a second tab) may
+   * have written either at any time.
+   * @param {{podId: string, replace: boolean}} [founder] - `replace`: also if another one is stored.
+   * @returns {Promise<string|null>} The founder now stored.
    */
-  #saveKeyDocs() {
+  #saveKeyDocs(founder) {
     const save = this.#keyDocsSave.then(async () => {
       const stored = (await this.#keyStorage.load()) || []
-      const docs = [
-        this.#bucketKey ? { id: KEY_DOC_ID, key: toBase64(this.#bucketKey) } : findKeyDoc(stored),
-        this.#founder ? { id: FOUNDER_DOC_ID, podId: this.#founder } : stored.find((d) => d.id === FOUNDER_DOC_ID),
-      ]
-      await this.#keyStorage.save(docs.filter(Boolean))
+      let founderDoc = stored.find((d) => d.id === FOUNDER_DOC_ID)
+      if (founder && (!founderDoc || founder.replace)) founderDoc = { id: FOUNDER_DOC_ID, podId: founder.podId }
+      const keyDoc = this.#bucketKey ? { id: KEY_DOC_ID, key: toBase64(this.#bucketKey) } : findKeyDoc(stored)
+      await this.#keyStorage.save([keyDoc, founderDoc].filter(Boolean))
+      return founderDoc?.podId ?? null
     })
     this.#keyDocsSave = save.catch(() => {})
     return save
@@ -782,27 +768,28 @@ function resolveCloudStorageBackendClass() {
 
   /**
    * The podId kept by `saveFounder()`, or `null`. It is stored with the bucket
-   * key, so the two are kept, and lost, together.
+   * key, so the two are kept, and lost, together. Read from the storage each
+   * time, as another instance on it (a second tab) may have written it.
    * @returns {Promise<string|null>}
    */
   async loadFounder() {
-    await this.#loadKey()
-    return this.#founder
+    const docs = (await this.#keyStorage.load()) || []
+    return docs.find((d) => d.id === FOUNDER_DOC_ID)?.podId ?? null
   }
 
   /**
-   * Keep the podId of the peer that created this bucket.
+   * Keep the podId of the peer that created this bucket. One that is already
+   * stored stays, unless `replace` is set.
    * @param {string} podId
-   * @returns {Promise<void>}
+   * @param {object} [opts]
+   * @param {boolean} [opts.replace=false]
+   * @returns {Promise<string>} The founder now stored.
    */
-  async saveFounder(podId) {
+  async saveFounder(podId, { replace = false } = {}) {
     if (!podId || typeof podId !== 'string') {
       throw new Error('CloudStorageBackend.saveFounder: podId is required and must be a non-empty string')
     }
-    await this.#loadKey()
-    this.#founder = podId
-    await this.#saveKeyDocs()
-    this.#keyWithoutFounder = false
+    return this.#saveKeyDocs({ podId, replace })
   }
 
   /**
@@ -811,8 +798,8 @@ function resolveCloudStorageBackendClass() {
    * @returns {Promise<boolean>}
    */
   async holdsKeyWithoutFounder() {
-    await this.#loadKey()
-    return this.#keyWithoutFounder
+    const docs = (await this.#keyStorage.load()) || []
+    return !!findKeyDoc(docs) && !docs.some((d) => d.id === FOUNDER_DOC_ID)
   }
 
   // -----------------------------------------------------------------------
@@ -904,7 +891,6 @@ function resolveCloudStorageBackendClass() {
       throw new Error('CloudStorageBackend.importKeyRaw: rawKeyBytes must be a 32-byte Uint8Array')
     }
 
-    await this.#loadKey() // the founder must be known before the save below
     const existing = await this.peekKeyRaw()
     if (existing && !overwrite) {
       if (!bytesEqual(existing, rawKeyBytes)) {

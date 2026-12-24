@@ -451,6 +451,20 @@ describe('CloudStorageBackend', () => {
     for (const b of [one, two, later]) await b.close()
   })
 
+  it('saveFounder keeps a founder that is already stored, unless told to replace it', async () => {
+    const bucket = freshBucket()
+    const [one, two] = [createCloudStorageBackend({ bucket }), createCloudStorageBackend({ bucket })]
+    assert.equal(await one.loadFounder(), null)
+    assert.equal(await two.saveFounder('pod-a'), 'pod-a')
+    assert.equal(await one.saveFounder('pod-b'), 'pod-a')
+    await one.exportKeyRaw()
+    assert.equal(await one.loadFounder(), 'pod-a')
+    assert.equal(await one.saveFounder('pod-b', { replace: true }), 'pod-b')
+    await two.importKeyRaw(await one.exportKeyRaw())
+    assert.equal(await two.loadFounder(), 'pod-b', 'a key write leaves it as stored')
+    for (const b of [one, two]) await b.close()
+  })
+
   it('a founder stored without a key is not taken for a key', async () => {
     const bucket = freshBucket()
     const first = createCloudStorageBackend({ bucket })

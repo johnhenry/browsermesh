@@ -1003,6 +1003,87 @@ describe('CloudStorage: the founder of a bucket', () => {
     }
   })
 
+  it('a second tab on the same storage keeps the stored founder, and does not send the key for another one', async () => {
+    const [alice, carol] = [await createPeer('alice'), await createPeer('carol')]
+    for (const heard of ['after', 'before']) { // carol is heard after, or before, the other tab creates the bucket
+      const dbName = freshDbName(`alice-${heard}`)
+      const [bus, otherBus] = [createBus(), createBus()]
+      const store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName })
+      const otherTab = new CloudStorage({ bucket: BUCKET, node: otherBus.nodeFor(alice), dbName, founder: alice.podId })
+      try {
+        assert.equal(await store.founder(), null)
+        if (heard === 'before') await bootstrapAndAsk(bus, carol, alice.podId)
+        await otherTab.becomeAdmin()
+        await otherTab.put('a.txt', 'a')
+        assert.deepEqual(await bootstrapAndAsk(bus, carol, alice.podId), [], heard)
+      } finally {
+        await store.close()
+        await otherTab.close()
+      }
+      const next = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(alice), dbName })
+      assert.equal(await next.founder(), alice.podId, heard)
+      await next.close()
+    }
+  })
+
+  it('an invite to another peer\'s bucket of the same name does not get the key stored here, or replace its founder', async () => {
+    const [alice, carol] = [await createPeer('alice'), await createPeer('carol')]
+    const dbName = freshDbName('alice')
+    const open = (bus, founder) => new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName, founder })
+    let store = open(createBus(), alice.podId)
+    await store.becomeAdmin()
+    await store.put('a.txt', 'a')
+    await store.close()
+
+    const bus = createBus()
+    store = open(bus, carol.podId)
+    try {
+      assert.deepEqual(await bootstrapAndAsk(bus, carol, alice.podId), [])
+      assert.deepEqual(store.effectiveGrants(), { admins: [], grants: {} })
+      await assert.rejects(() => store.founder(), (err) => err.code === 'CLOUD_STORAGE_FOUNDER_MISMATCH')
+    } finally {
+      await store.close()
+    }
+    store = open(createBus())
+    assert.equal(await store.founder(), alice.podId)
+    assert.equal(dec.decode(await store.get('a.txt')), 'a')
+    await store.close()
+  })
+
+  it('a founder learned without the option is replaced by the option while no key is held', async () => {
+    const [bob, carol, alice] = [await createPeer('bob'), await createPeer('carol'), await createPeer('alice')]
+    const dbName = freshDbName('bob')
+    const bus = createBus()
+    let store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName })
+    await bootstrapAndAsk(bus, carol, bob.podId)
+    assert.equal(await store.founder(), carol.podId)
+    await store.close()
+    for (const founder of [alice.podId, undefined]) {
+      store = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(bob), dbName, founder })
+      assert.equal(await store.founder(), alice.podId)
+      await store.close()
+    }
+  })
+
+  it('a creator with a new identity continues its stored bucket by passing itself as `founder`', async () => {
+    const [before, now] = [await createPeer('before'), await createPeer('now')]
+    const dbName = freshDbName('alice')
+    let store = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(before), dbName })
+    await store.becomeAdmin()
+    await store.put('a.txt', 'a')
+    await store.close()
+
+    store = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(now), dbName })
+    await assert.rejects(() => store.becomeAdmin(), (err) => err.message.includes(before.podId) && err.message.includes('founder'))
+    await store.close()
+
+    store = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(now), dbName, founder: now.podId })
+    await store.becomeAdmin()
+    assert.deepEqual(store.effectiveGrants().admins, [now.podId])
+    assert.equal(dec.decode(await store.get('a.txt')), 'a')
+    await store.close()
+  })
+
   describe('a key stored by a release that did not keep the founder', () => {
     /** Key storage as such a release left it. */
     function oldKeyStorage() {
