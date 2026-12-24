@@ -141,6 +141,25 @@ describe('GrantLog (direct)', () => {
     assert.equal(alice.registry.checkAccess(bob.podId, 'objects:docs', 'fly').allowed, false)
   })
 
+  it('founder(): the first effective bootstrap, kept when its admin scope is revoked, the same on every peer', async () => {
+    const aliceLog = new GrantLog({ resource: RESOURCE, localPodId: alice.podId, wallet: alice.wallet, registry: alice.registry })
+    const bobLog = new GrantLog({ resource: RESOURCE, localPodId: bob.podId, wallet: bob.wallet, registry: bob.registry })
+    assert.equal(aliceLog.founder(), null)
+
+    await aliceLog.bootstrapAdmin()
+    await aliceLog.grant(bob.podId, ['admin'])
+    await bobLog.mergeRemote(aliceLog.toJSON())
+    await bobLog.bootstrapAdmin() // no effect, an admin exists
+    assert.equal(bobLog.founder(), alice.podId)
+
+    await bobLog.revoke(alice.podId, ['admin'])
+    await aliceLog.mergeRemote(bobLog.toJSON())
+    assert.deepEqual(aliceLog.effective().admins, [bob.podId])
+    assert.equal(aliceLog.founder(), alice.podId)
+    assert.equal(bobLog.founder(), alice.podId)
+    assert.deepEqual(Object.keys(aliceLog.effective()).sort(), ['admins', 'grants'])
+  })
+
   it('a non-admin cannot locally construct a grant (rejected before it is even signed)', async () => {
     const log = new GrantLog({ resource: RESOURCE, localPodId: bob.podId, wallet: bob.wallet, registry: bob.registry })
     // Bob never bootstrapped himself as admin.

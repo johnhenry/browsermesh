@@ -78,7 +78,8 @@
  *    still has not come throws a plain `Error` with
  *    `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'`: the object exists, so this is
  *    not a `CloudStorageNotFoundError`. Waiting never creates a key; only a
- *    `put()` or a `grant()` does. A read that fails for any other reason
+ *    `put()` or a `grant()` does, and only on the peer that created the
+ *    bucket (point 8). A read that fails for any other reason
  *    (a chunk that does not decrypt) is likewise thrown as a plain `Error`
  *    carrying the backend's message.
  *
@@ -155,12 +156,29 @@
  *    `PeerNode`. A real `PeerNode` (from `createMeshNode()`) satisfies this
  *    surface too; this class does not care which.
  *
+ * 8. **Who creates the bucket key**: one peer, the bucket's founder -- the
+ *    identity whose `becomeAdmin()` is the first in the grant log
+ *    (`GrantLog.founder()`). Every other peer, a second admin included, gets
+ *    that key by delivery. If such a peer calls `put()` or `grant()` before
+ *    the key has reached it, the call waits for it, up to `manifestWaitMs`,
+ *    and then throws the same `CLOUD_STORAGE_KEY_UNAVAILABLE` error as
+ *    `get()`, having written or granted nothing. Making a key instead would
+ *    leave the bucket with two: the delivered one is refused as different,
+ *    and nobody else can read what was written. `CloudStorageBackend` asks
+ *    the same question itself (`setKeyCreationGuard()`), so a `put` over its
+ *    raw socket is refused too.
+ *    A peer that knows of no admin for the bucket still creates a key on its
+ *    first `put()`: that is a bucket of its own, used locally (and the
+ *    unauthorized peer below). From there it cannot tell that a grant is on
+ *    its way, so a peer that is to be granted a bucket must not write to it
+ *    before `effectiveGrants()` shows the grant.
+ *
  * ---------------------------------------------------------------------------
- * KNOWN LIMITATION -- an unauthorized peer's `put()`: because `put()`'s
- * local write can never fail (Phase G's durability contract: the local
- * write is already durable before any replication is attempted), an
- * unauthorized peer's OWN `CloudStorage` instance for the SAME bucket name
- * always resolves `put()` successfully (`{stored: true, durability:
+ * KNOWN LIMITATION -- an unauthorized peer's `put()`: replication never
+ * fails a `put()` (Phase G's durability contract: the local write is already
+ * durable before any replication is attempted), and a peer nobody granted
+ * anything knows of no admin (point 8), so an unauthorized peer's OWN
+ * `CloudStorage` instance for the SAME bucket name always resolves `put()` successfully (`{stored: true, durability:
  * 'local-only', replicatedTo: []}`) against its OWN, disconnected local
  * copy -- there is no central arbiter anywhere in this design that could
  * reject it up front. This is architecturally correct, not a bug: that
@@ -208,6 +226,7 @@
 
 import { attachService, createEventBus } from './mesh-service.mjs'
 import { createCloudStorageBackend } from './cloud-storage-backend.mjs'
+import { KEY_NOT_AVAILABLE } from './internal/bucket-key-error.mjs'
 import { readJsonMessage } from './internal/json-message.mjs'
 import { createGrantLogService } from './grant-log.mjs'
 import { createKeyDistributionService } from './key-distribution.mjs'
@@ -323,7 +342,7 @@ export class CloudStorage {
   /** @type {Promise<void>} tail of the local-socket command queue -- see #sendCommand() */
   #socketQueue = Promise.resolve()
 
-  /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, effective: Function, toJSON: Function}} set synchronously during construction */
+  /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, effective: Function, founder: Function, toJSON: Function}} set synchronously during construction */
   #grantLogApi
 
   /** @type {{resource: string, handleGrantChange: Function, localEncryptionPublicKey: Function}} */
@@ -461,6 +480,7 @@ export class CloudStorage {
     // grant-log.mjs's own doc comment on why it must), so `grantLogApi` is
     // already assigned by the time `attachService()` returns.
     this.#grantLogApi = grantLogApi
+    this.#backend.setKeyCreationGuard(() => this.#mayCreateKey())
     this.#keyDistApi = keyDistHandle.api
 
     const manifestSyncHandle = attachService(node, network, createManifestSyncService({
@@ -570,6 +590,36 @@ export class CloudStorage {
   }
 
   // -----------------------------------------------------------------------
+  // Bucket key
+  // -----------------------------------------------------------------------
+
+  /** Whether this peer may create the bucket's key -- see module doc comment, point 8. @returns {boolean} */
+  #mayCreateKey() {
+    const founder = this.#grantLogApi.founder()
+    return founder === null || founder === this.#node.podId
+  }
+
+  /**
+   * Wait for the bucket key to be held here.
+   * @param {string} op - For the error message.
+   * @param {number} deadline - ms epoch
+   * @param {object} [opts]
+   * @param {boolean} [opts.orCreatable=false] - Also return if this peer may create the key itself.
+   * @returns {Promise<void>}
+   * @throws {Error} `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` at the deadline.
+   */
+  async #awaitBucketKey(op, deadline, { orCreatable = false } = {}) {
+    while (!(orCreatable && this.#mayCreateKey()) && !(await this.#backend.peekKeyRaw())) {
+      if (Date.now() >= deadline) {
+        const err = new Error(`CloudStorage.${op}: the key for bucket '${this.#bucket}' has not been delivered to this peer yet`)
+        err.code = 'CLOUD_STORAGE_KEY_UNAVAILABLE'
+        throw err
+      }
+      await new Promise((r) => setTimeout(r, MANIFEST_POLL_INTERVAL_MS))
+    }
+  }
+
+  // -----------------------------------------------------------------------
   // Object operations
   // -----------------------------------------------------------------------
 
@@ -580,25 +630,39 @@ export class CloudStorage {
    * admin-designated replica peers in time, never whether the local write
    * itself succeeded.
    *
+   * On a peer that did not create the bucket and has not been sent its key
+   * yet, this waits for the key first and stores nothing if it does not come
+   * (see module doc comment, point 8).
+   *
    * @param {string} key
    * @param {Uint8Array|ArrayBuffer|string} data
    * @param {object} [opts]
    * @param {string} [opts.contentType]
    * @param {object} [opts.metadata]
+   * @param {number} [opts.manifestWaitMs] - Overrides the constructor default for this call only.
    * @returns {Promise<{stored: true, key: string, size: number, durability: 'local-only'|'replicated', replicatedTo: string[]}>}
+   * @throws {Error} `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` if the bucket key was not delivered in time.
    */
   async put(key, data, opts = {}) {
     if (!key || typeof key !== 'string') {
       throw new Error('CloudStorage.put: key is required and must be a non-empty string')
     }
     const bytes = toUint8Array(data)
-    const res = await this.#sendCommand({
+    const cmd = {
       op: 'put',
       key,
       data: toBase64(bytes),
       contentType: opts.contentType ?? null,
       metadata: opts.metadata ?? {},
-    })
+    }
+    const deadline = Date.now() + (opts.manifestWaitMs ?? this.#manifestWaitMs)
+    let res
+    do {
+      await this.#awaitBucketKey('put', deadline, { orCreatable: true })
+      res = await this.#sendCommand(cmd)
+      // The backend asks again: the grant that shows another peer created
+      // this bucket can land between the check above and the command.
+    } while (res.error === KEY_NOT_AVAILABLE)
     if (res.error) throw new Error(`CloudStorage.put: ${res.error}`)
     const durability = res.durability === 'replicated' ? 'replicated' : 'local-only'
     this.#events.emit('cloud-storage:put-completed', { bucket: this.#bucket, key: res.key, size: res.size, durability })
@@ -680,14 +744,7 @@ export class CloudStorage {
     // sync and key delivery are separate services), so the entry can be here
     // first. Give the key the rest of the same bounded wait. The key is
     // absent, not the object: this is not a `CloudStorageNotFoundError`.
-    while (!(await this.#backend.peekKeyRaw())) {
-      if (Date.now() >= deadline) {
-        const err = new Error(`CloudStorage.get: the key for bucket '${this.#bucket}' has not been delivered to this peer yet`)
-        err.code = 'CLOUD_STORAGE_KEY_UNAVAILABLE'
-        throw err
-      }
-      await new Promise((r) => setTimeout(r, MANIFEST_POLL_INTERVAL_MS))
-    }
+    await this.#awaitBucketKey('get', deadline)
 
     const res = await this.#sendCommand({ op: 'get', key })
     if (res.error === 'not found') {
@@ -802,12 +859,19 @@ export class CloudStorage {
    * Requires this instance's identity to currently be an authorized admin
    * of this bucket (enforced by `GrantLog.grant()` itself). See module doc
    * comment, point 4, for why this also drives manifest visibility/sync.
+   * An admin that did not create the bucket and has not been sent its key yet
+   * waits for the key first, and grants nothing if it does not come (point 8).
    * @param {string} pubKey
    * @param {string|string[]} scopes
    * @returns {Promise<void>}
+   * @throws {Error} `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` if the bucket key was not delivered in time.
    */
   async grant(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]
+    // Only for an admin: anyone else is refused by the grant log, at once.
+    if (this.#grantLogApi.effective().admins.includes(this.#node.podId)) {
+      await this.#awaitBucketKey('grant', Date.now() + this.#manifestWaitMs, { orCreatable: true })
+    }
     await this.#grantLogApi.grant(pubKey, list)
     // The grantee answers the grant by asking the admins for the bucket key
     // (key-distribution.mjs's `announce`), and an admin with no key sends

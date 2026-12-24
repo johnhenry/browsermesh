@@ -324,8 +324,8 @@ export class GrantLog {
   /** @type {ORSet} Element type: canonical-JSON-stringified signed records. */
   #orSet = new ORSet()
 
-  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>}} Last replayed snapshot. */
-  #effective = { admins: new Set(), grants: new Map() }
+  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null}} Last replayed snapshot. */
+  #effective = { admins: new Set(), grants: new Map(), founder: null }
 
   /**
    * The largest `at` this instance has ever issued locally. `Date.now()`'s
@@ -638,7 +638,7 @@ export class GrantLog {
    * verified records) in deterministic order, computing the current
    * authorized admin set and per-pubKey effective grants.
    *
-   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>}}
+   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null}}
    */
   #computeEffective() {
     const records = [...this.#orSet.value].map((str) => JSON.parse(str))
@@ -646,6 +646,7 @@ export class GrantLog {
 
     const adminScope = this.adminScope
     const adminSet = new Set()
+    let founder = null
     /** @type {Map<string, Map<string, 'grant'|'revoke'>>} pubKey -> scope -> last action */
     const perPubKeyScope = new Map()
 
@@ -655,6 +656,7 @@ export class GrantLog {
       const isBootstrap = isAdminScope && adminSet.size === 0 && action === 'grant' && signedBy === pubKey
       const authorized = isBootstrap || adminSet.has(signedBy)
       if (!authorized) continue
+      if (isBootstrap && founder === null) founder = pubKey
 
       let byScope = perPubKeyScope.get(pubKey)
       if (!byScope) {
@@ -678,7 +680,7 @@ export class GrantLog {
       if (active.size > 0) grants.set(pubKey, active)
     }
 
-    return { admins: adminSet, grants }
+    return { admins: adminSet, grants, founder }
   }
 
   /**
@@ -725,6 +727,17 @@ export class GrantLog {
     return { admins: [...this.#effective.admins], grants }
   }
 
+  /**
+   * The identity whose bootstrap record is the first to take effect: the one
+   * that created this resource. It stays the founder if its admin scope is
+   * later revoked. `null` while this log holds no effective bootstrap, that
+   * is, while this peer knows of no admin.
+   * @returns {string|null}
+   */
+  founder() {
+    return this.#effective.founder
+  }
+
   /** @returns {object} The underlying `ORSet`'s serialized state, for wire transmission. */
   toJSON() {
     return this.#orSet.toJSON()
@@ -766,7 +779,7 @@ export class GrantLog {
  * @param {string} [opts.envelopeType='grant-log']
  * @param {(api: {resource: string, grant: Function, revoke: Function,
  *   bootstrapAdmin: Function, syncWith: Function, effective: Function,
- *   toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
+ *   founder: Function, toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
  *   inside `attach()` with the service's public API. This is the only way
  *   to get a handle back to call `grant()`/`bootstrapAdmin()`/etc. later
  *   (see the friction note above).
@@ -833,6 +846,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         bootstrapAdmin: (pubKey) => grantLog.bootstrapAdmin(pubKey),
         syncWith,
         effective: () => grantLog.effective(),
+        founder: () => grantLog.founder(),
         toJSON: () => grantLog.toJSON(),
       }
 

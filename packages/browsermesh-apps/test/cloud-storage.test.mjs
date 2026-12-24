@@ -288,6 +288,151 @@ describe('CloudStorage: the manifest entry arrives before the bucket key', () =>
 })
 
 // ---------------------------------------------------------------------------
+// The same lateness seen by a writer (#518): put() and grant() need the key
+// too, and used to make one when none was held. A bucket has one key, made by
+// the peer that created the bucket.
+// ---------------------------------------------------------------------------
+
+describe('CloudStorage: a granted peer writes before the bucket key arrives', () => {
+  const ALL = ['read', 'write', 'list', 'delete', 'admin']
+  const keyUnavailable = (err) => {
+    assert.equal(err.code, 'CLOUD_STORAGE_KEY_UNAVAILABLE', err.message)
+    return true
+  }
+
+  /** alice creates the bucket and grants bob; the key for bob is held on the bus. */
+  async function lateKey({ manifestWaitMs = 100 } = {}) {
+    const alice = await createPeer('alice')
+    const bob = await createPeer('bob')
+    const bus = createBus({ hold: (to, data) => to === bob.podId && data?.type === 'bucket-key' && data?.kind === 'deliver' })
+    const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice'), manifestWaitMs: 1500 })
+    const storeB = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), manifestWaitMs })
+    markConnected(alice, bob)
+    markConnected(bob, alice)
+    await storeA.becomeAdmin()
+    await storeA.put('from-alice.txt', 'alice')
+    await storeA.grant(bob.podId, ALL)
+    await waitFor(() => storeB.effectiveGrants().admins.includes(bob.podId), 2000, 'the grant to reach bob')
+    return { alice, bob, bus, storeA, storeB }
+  }
+
+  it('put() stores nothing and says why; once the key is here both sides read what the other wrote', async () => {
+    const { alice, bus, storeA, storeB } = await lateKey()
+    try {
+      await assert.rejects(() => storeB.put('from-bob.txt', 'too early'), keyUnavailable)
+      assert.ok(!(await storeB.list()).some((e) => e.key === 'from-bob.txt'), 'the refused write must leave no entry')
+
+      bus.release()
+      const opts = { manifestWaitMs: 1500 }
+      assert.equal((await storeB.put('from-bob.txt', 'bob', opts)).stored, true)
+      assert.equal(dec.decode(await storeB.get('from-alice.txt', opts)), 'alice')
+      // A granted peer's own writes are sent to the peers it grants.
+      await storeB.grant(alice.podId, ['read', 'write', 'list'])
+      assert.equal(dec.decode(await storeA.get('from-bob.txt')), 'bob')
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
+  it('a put() already waiting when the key is delivered is stored under that key', async () => {
+    const { alice, bus, storeA, storeB } = await lateKey({ manifestWaitMs: 5000 })
+    try {
+      let settled = false
+      const pending = Promise.all([storeB.put('one.txt', '1'), storeB.put('two.txt', '2')]).finally(() => { settled = true })
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(settled, false, 'put() must wait for the key')
+      // The wait does not hold up operations that need no key.
+      assert.ok((await storeB.list()).every((e) => !['one.txt', 'two.txt'].includes(e.key)))
+
+      bus.release()
+      await pending
+      await storeB.grant(alice.podId, ['read', 'write', 'list'])
+      assert.equal(dec.decode(await storeA.get('one.txt')), '1')
+      assert.equal(dec.decode(await storeA.get('two.txt')), '2')
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
+  it('grant() by a second admin grants nothing until it holds the key, then hands out the real one', async () => {
+    const { bus, storeA, storeB } = await lateKey()
+    const carol = await createPeer('carol')
+    const storeC = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(carol), dbName: freshDbName('carol'), manifestWaitMs: 1500 })
+    try {
+      await assert.rejects(() => storeB.grant(carol.podId, ['read', 'list']), keyUnavailable)
+      assert.equal(storeB.effectiveGrants().grants[carol.podId], undefined)
+
+      bus.release()
+      await storeB.get('from-alice.txt', { manifestWaitMs: 1500 })
+      markConnected(carol, { podId: storeA.effectiveGrants().admins[0] })
+      await storeB.grant(carol.podId, ['read', 'list'])
+      await storeA.grant(carol.podId, ['read', 'list']) // so alice serves carol her chunk
+      assert.equal(dec.decode(await storeC.get('from-alice.txt')), 'alice')
+    } finally {
+      await storeA.close()
+      await storeB.close()
+      await storeC.close()
+    }
+  })
+
+  it('a second admin that calls becomeAdmin() is still not the one that makes the key', async () => {
+    const { storeA, storeB } = await lateKey()
+    try {
+      await storeB.becomeAdmin() // no effect: the bucket has an admin
+      assert.equal(storeB.effectiveGrants().admins.length, 2)
+      await assert.rejects(() => storeB.put('x', 'y'), keyUnavailable)
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
+  it('a grant that lands while a put() is on its way to the backend is seen there', async () => {
+    const alice = await createPeer('alice')
+    const bob = await createPeer('bob')
+    const bus = createBus({ hold: (to, data) => to === bob.podId && data?.type === 'bucket-key' && data?.kind === 'deliver' })
+    const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice') })
+    // bob's store is slow to load, so the backend decides after the grant.
+    let loaded
+    const gate = new Promise((r) => { loaded = r })
+    const docs = new Map()
+    const slow = (name) => ({ load: async () => { await gate; return docs.get(name) ?? [] }, save: async (d) => { docs.set(name, d) } })
+    const storeB = new CloudStorage({
+      bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), manifestWaitMs: 300,
+      manifestStorage: slow('manifest'), keyStorage: { load: async () => docs.get('key') ?? [], save: async (d) => { docs.set('key', d) } },
+    })
+    try {
+      await storeA.becomeAdmin()
+      const early = storeB.put('early.txt', 'before the grant') // bob knows of no admin yet
+      early.catch(() => {})
+      await storeA.grant(bob.podId, ['read', 'write', 'list'])
+      await waitFor(() => storeB.effectiveGrants().admins.length > 0, 2000, 'the grant to reach bob')
+      loaded()
+      await assert.rejects(early, keyUnavailable)
+      assert.equal(docs.has('key'), false, 'no key of his own was stored')
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
+  it('without a grant nothing waits: a bucket of its own is written at once, and grant() by a non-admin is refused at once', async () => {
+    const bus = createBus()
+    const carol = await createPeer('carol')
+    const store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(carol), dbName: freshDbName('carol'), manifestWaitMs: 60_000 })
+    try {
+      await assert.rejects(() => store.grant('someone', ['read']), /not a current admin/)
+      await store.put('own.txt', 'local')
+      assert.equal(dec.decode(await store.get('own.txt')), 'local')
+    } finally {
+      await store.close()
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
 // The other order a loaded machine produces (#516): the granted peer has not
 // finished replaying the grant log when the manifest reaches it, so its
 // manifest-sync gate drops the entry (the writer has no `write` there yet).
