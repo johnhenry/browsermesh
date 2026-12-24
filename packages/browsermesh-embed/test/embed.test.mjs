@@ -1,11 +1,13 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { EmbeddedPod, BrowsermeshEmbed, ClawserEmbed } from '../src/index.mjs'
+import * as embed from '../src/index.mjs'
 import { Pod } from '@johnhenry/browsermesh-pod'
 import { installDomStub, makeElement } from './_dom-stub.mjs'
 
+const { EmbeddedPod, BrowsermeshEmbed } = embed
+
 /** Fresh `document` stub with a `<div id="...">` container already present. */
-function setupContainer(id = 'clawser') {
+function setupContainer(id = 'browsermesh') {
   const body = installDomStub()
   const container = makeElement('div')
   container.id = id
@@ -56,26 +58,26 @@ describe('EmbeddedPod', () => {
     assert.ok(pod instanceof Pod)
   })
 
-  test('without a containerId it looks for #browsermesh first, then the earlier default #clawser, and keeps the id it found', () => {
+  test('without a containerId it renders into #browsermesh', () => {
     try {
-      let container = setupContainer('browsermesh')
+      const container = setupContainer('browsermesh')
+      const pod = new EmbeddedPod()
+      assert.equal(pod.config.containerId, 'browsermesh')
+      assert.ok(pod.mounted && container.shadowRoot)
+    } finally {
+      delete globalThis.document
+    }
+  })
+
+  test('an element with the earlier default id is used only when containerId names it', () => {
+    try {
+      const container = setupContainer('clawser')
       let pod = new EmbeddedPod()
       assert.equal(pod.config.containerId, 'browsermesh')
-      assert.ok(pod.mounted && container.shadowRoot)
+      assert.ok(!pod.mounted && !container.shadowRoot)
 
-      // An existing deployment whose element is still #clawser keeps working.
-      container = setupContainer('clawser')
-      pod = new EmbeddedPod()
-      assert.equal(pod.config.containerId, 'clawser')
+      pod = new EmbeddedPod({ containerId: 'clawser' })
       assert.ok(pod.mounted && container.shadowRoot)
-
-      // Both present: the new default wins.
-      const body = installDomStub()
-      const a = makeElement('div'); a.id = 'clawser'; body.appendChild(a)
-      const b = makeElement('div'); b.id = 'browsermesh'; body.appendChild(b)
-      pod = new EmbeddedPod()
-      assert.equal(pod.config.containerId, 'browsermesh')
-      assert.ok(b.shadowRoot && !a.shadowRoot)
     } finally {
       delete globalThis.document
     }
@@ -83,7 +85,7 @@ describe('EmbeddedPod', () => {
 
   test('an explicit containerId is never replaced by a fallback', () => {
     try {
-      const container = setupContainer('clawser')
+      const container = setupContainer()
       const pod = new EmbeddedPod({ containerId: 'somewhere-else' })
       assert.equal(pod.config.containerId, 'somewhere-else')
       assert.ok(!pod.mounted && !container.shadowRoot)
@@ -185,8 +187,8 @@ describe('EmbeddedPod', () => {
     assert.equal(BrowsermeshEmbed, EmbeddedPod)
   })
 
-  test('ClawserEmbed is a deprecated alias for BrowsermeshEmbed', () => {
-    assert.equal(ClawserEmbed, BrowsermeshEmbed)
+  test('the package exports EmbeddedPod and BrowsermeshEmbed, and no earlier alias', () => {
+    assert.deepEqual(Object.keys(embed).sort(), ['BrowsermeshEmbed', 'EmbeddedPod'])
   })
 })
 
@@ -194,7 +196,7 @@ describe('EmbeddedPod widget DOM (mount)', () => {
   const cleanupDoc = () => { delete globalThis.document }
 
   test('mount() creates the expected structural DOM nodes under the container', () => {
-    const container = setupContainer('clawser')
+    const container = setupContainer()
     try {
       const pod = new EmbeddedPod()
       pod.mount()
@@ -223,7 +225,7 @@ describe('EmbeddedPod widget DOM (mount)', () => {
   })
 
   test('mount() auto-runs from the constructor when the container already exists', () => {
-    const container = setupContainer('clawser')
+    const container = setupContainer()
     try {
       const pod = new EmbeddedPod()
       assert.ok(pod.mounted)
@@ -247,7 +249,7 @@ describe('EmbeddedPod widget DOM (mount)', () => {
   })
 
   test('mount() is idempotent — calling it twice does not rebuild the DOM', () => {
-    const container = setupContainer('clawser')
+    const container = setupContainer()
     try {
       const pod = new EmbeddedPod()
       pod.mount()
@@ -264,7 +266,7 @@ describe('EmbeddedPod widget DOM (mount)', () => {
   })
 
   test('status line reflects peers.size after real peer:found/peer:lost events from a boot()', async () => {
-    const container = setupContainer('clawser')
+    const container = setupContainer()
     try {
       const pod = new EmbeddedPod()
       const statusEl = container.shadowRoot.children.find((c) => c.classList.contains('bm-embed'))
@@ -307,7 +309,7 @@ describe('EmbeddedPod widget DOM (mount)', () => {
   })
 
   test('submitting the form calls sendMessage() and appends user + agent entries to the log', async () => {
-    const container = setupContainer('clawser')
+    const container = setupContainer()
     try {
       const agent = new FakeAgent()
       const pod = new EmbeddedPod({ agent })
@@ -338,7 +340,7 @@ describe('EmbeddedPod widget DOM (mount)', () => {
   })
 
   test('submitting the form before setAgent() renders an inline error entry, not an uncaught rejection', async () => {
-    const container = setupContainer('clawser')
+    const container = setupContainer()
     try {
       const pod = new EmbeddedPod() // no agent attached
       const wrap = container.shadowRoot.children.find((c) => c.classList.contains('bm-embed'))

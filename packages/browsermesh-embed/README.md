@@ -67,7 +67,7 @@ Every export, with its kind, signature and source file, is listed in the [genera
 - `pod.setAgent(agent)` / `pod.agent`: attach or read the agent.
 - `pod.mounted`, `pod.config`: state and a copy of the resolved config.
 - `pod.emit(event, data)`: emit on the same bus `on` listens to.
-- Exports: `EmbeddedPod`, `BrowsermeshEmbed` (alias), `ClawserEmbed` (deprecated alias, see below).
+- Exports: `EmbeddedPod`, `BrowsermeshEmbed` (alias).
 
 ## Widget
 
@@ -90,14 +90,15 @@ omitting it entirely) falls back to sane defaults.
 
 ## Backward compatibility
 
-`BrowsermeshEmbed` is exported as an alias of `EmbeddedPod`. The earlier
-`ClawserEmbed` export is a deprecated alias of `BrowsermeshEmbed`, kept for
-callers migrating from an earlier naming.
+`BrowsermeshEmbed` is exported as an alias of `EmbeddedPod`.
 
-With no `containerId` the widget renders into `#browsermesh`. A page written
-for an earlier release, whose element is still `#clawser`, keeps working: when
-`#browsermesh` does not exist and `#clawser` does, that one is used (and
-`config.containerId` says so). An explicit `containerId` is never replaced.
+With no `containerId` the widget renders into `#browsermesh`.
+
+0.2.0 removed two names from earlier releases:
+
+- the `ClawserEmbed` export: import `BrowsermeshEmbed` (or `EmbeddedPod`), the same class;
+- the fallback to an element with the id `clawser`: rename the element to
+  `browsermesh`, or pass `containerId: 'clawser'`.
 
 ## TypeScript
 

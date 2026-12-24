@@ -11,17 +11,8 @@ import { buildSkeleton, setStatus, appendEntry, setInputDisabled } from './dom.m
 
 // ── EmbeddedPod ────────────────────────────────────────────────
 
-/**
- * The element id used when no `containerId` is configured: `browsermesh`, or
- * the earlier default `clawser` when that element exists and `#browsermesh`
- * does not (a page written for an earlier release keeps working).
- * @returns {string}
- */
-function defaultContainerId() {
-  const lookup = globalThis.document?.getElementById?.bind(globalThis.document)
-  if (lookup && !lookup('browsermesh') && lookup('clawser')) return 'clawser'
-  return 'browsermesh'
-}
+/** The element id used when no `containerId` is configured. */
+const DEFAULT_CONTAINER_ID = 'browsermesh'
 
 /**
  * Embeddable agent-backed workspace pod.
@@ -44,7 +35,7 @@ export class EmbeddedPod extends Pod {
 
   /**
    * @param {object} [config]
-   * @param {string} [config.containerId] - DOM element ID to render into
+   * @param {string} [config.containerId] - DOM element ID to render into (default `browsermesh`)
    * @param {string} [config.provider] - Default LLM provider
    * @param {string} [config.model] - Default model
    * @param {object} [config.tools] - Tool configuration overrides
@@ -56,7 +47,7 @@ export class EmbeddedPod extends Pod {
   constructor(config = {}) {
     super()
     this.#config = {
-      containerId: config.containerId || defaultContainerId(),
+      containerId: config.containerId || DEFAULT_CONTAINER_ID,
       provider: config.provider || null,
       model: config.model || null,
       tools: config.tools || {},
@@ -214,9 +205,3 @@ export class EmbeddedPod extends Pod {
 
 /** Package-named alias of EmbeddedPod. */
 export const BrowsermeshEmbed = EmbeddedPod
-
-/**
- * Deprecated alias, kept for compatibility.
- * @deprecated Use BrowsermeshEmbed.
- */
-export const ClawserEmbed = BrowsermeshEmbed
