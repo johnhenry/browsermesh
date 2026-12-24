@@ -14,8 +14,6 @@
 
 /** Primary localStorage key. */
 const DEBUG_KEY = 'browsermesh_debug';
-/** Deprecated alias, kept for compatibility. */
-const LEGACY_DEBUG_KEY = 'clawser_debug';
 
 /**
  * Find `localStorage` without tripping Node's getter.
@@ -46,8 +44,7 @@ function getStorage() {
 function readFlag() {
   const storage = getStorage();
   if (!storage) return false;
-  return storage.getItem(DEBUG_KEY) === 'true'
-    || storage.getItem(LEGACY_DEBUG_KEY) === 'true';
+  return storage.getItem(DEBUG_KEY) === 'true';
 }
 
 let enabled = false;
@@ -72,19 +69,13 @@ const debugApi = {
     refreshSilentCatchState();
   },
   disable() {
-    try {
-      const storage = getStorage();
-      storage?.removeItem(DEBUG_KEY);
-      storage?.removeItem(LEGACY_DEBUG_KEY);
-    } catch { /* ignore */ }
+    try { getStorage()?.removeItem(DEBUG_KEY); } catch { /* ignore */ }
     refreshSilentCatchState();
   },
 };
 
 if (typeof globalThis !== 'undefined') {
   if (!globalThis.browsermeshDebug) globalThis.browsermeshDebug = debugApi;
-  /** Deprecated alias for `browsermeshDebug`, kept for compatibility. */
-  if (!globalThis.clawserDebug) globalThis.clawserDebug = globalThis.browsermeshDebug;
 }
 
 /**

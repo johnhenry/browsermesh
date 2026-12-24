@@ -11,15 +11,10 @@
  *
  *   localStorage.setItem('browsermesh_debug', 'true')   // persistent
  *   // or, in DevTools:  browsermeshDebug.enable()
- *
- * The old `clawser_debug` localStorage key (and `clawserDebug` global) are
- * deprecated aliases, kept for compatibility.
  */
 
 /** Primary localStorage key for the debug switch. */
 const DEBUG_KEY = 'browsermesh_debug';
-/** Deprecated alias, kept for compatibility. */
-const LEGACY_DEBUG_KEY = 'clawser_debug';
 
 /**
  * Find `localStorage` without tripping Node's getter.
@@ -50,8 +45,7 @@ function getStorage() {
 function readDebugFlag() {
   const storage = getStorage();
   if (!storage) return false;
-  return storage.getItem(DEBUG_KEY) === 'true'
-    || storage.getItem(LEGACY_DEBUG_KEY) === 'true';
+  return storage.getItem(DEBUG_KEY) === 'true';
 }
 
 let enabled = false;

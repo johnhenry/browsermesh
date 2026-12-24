@@ -30,9 +30,9 @@ describe('silent-catch debug switch', () => {
     assert.equal(calls[0][0], '[browsermesh:silent-catch]')
   })
 
-  it('deprecated clawser_debug alias also enables logging', () => {
+  it('the earlier clawser_debug key no longer enables logging', () => {
     localStorage.setItem('clawser_debug', 'true')
     const calls = capture(() => silentCatch('m', 'op', new Error('x')))
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 0)
   })
 })
