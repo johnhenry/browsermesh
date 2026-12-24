@@ -43,7 +43,7 @@
     "@johnhenry/browsermesh-core": "^0.14.2",
     "@johnhenry/browsermesh-discovery": "^0.8.1",
     "@johnhenry/browsermesh-primitives": "^0.8.1",
-    "@johnhenry/wsh": "^0.62.1",
+    "@johnhenry/wsh": "^0.68.0",
     "@modelcontextprotocol/client": "^2.4.0",
     "node-datachannel": "^0.33.4"
   },

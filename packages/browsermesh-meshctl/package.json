@@ -68,7 +68,7 @@
     "@johnhenry/browsermesh-core": ">=0.14.2",
     "@johnhenry/browsermesh-apps": ">=0.30.4",
     "@johnhenry/browsermesh-transport": ">=0.13.4",
-    "@johnhenry/wsh": "^0.62.1"
+    "@johnhenry/wsh": "^0.68.0"
   },
   "engines": {
     "node": ">=26.0.0"

@@ -1,7 +1,8 @@
 /**
  * MCP 2026-07-28 ("modern": no initialize, `_meta` on every request, `server/discover`, `subscriptions/listen`) and the
  * legacy handshake, both on the same serving side; the typed client and a `@modelcontextprotocol/client` 2.x `Client`
- * through `MeshMcpTransport`, against this package's server and against a legacy-only one (wsh's handler as released).
+ * through `MeshMcpTransport`, against this package's server, against wsh's handler on its own (which answers both eras from
+ * wsh 0.63 on) and against a legacy-only server (the same handler with `server/discover` refused, as before 0.63).
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -44,8 +45,11 @@ async function raw(w) {
   }
 }
 
-/** A legacy-only server: wsh's handler on the channel with no modern layer, as releases before this change served it. */
-async function legacyWorld() {
+/**
+ * wsh's handler on the channel with none of this package's modern layer. By default it is made a legacy-only server, what
+ * wsh's handler was before 0.63: `server/discover` is an unknown method. `legacyOnly: false` is the handler as it is.
+ */
+async function legacyWorld({ legacyOnly = true } = {}) {
   const [alice, bob] = await bus(2)
   const bobSvc = serviceOn(bob)
   const page = fakeWindow()
@@ -54,7 +58,11 @@ async function legacyWorld() {
   const seen = []
   bobSvc.serveProtocol('mcp', (channel) => {
     const session = serveMcpOverDuplex(handler, { send: (m) => channel.send(m), who: { podId: channel.peer }, permits: () => true })
-    channel.onMessage((m) => { seen.push(m.method); session.receive(m) })
+    channel.onMessage((m) => {
+      seen.push(m.method)
+      if (legacyOnly && m.method === 'server/discover') { channel.send({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'method not found' } }); return }
+      session.receive(m)
+    })
     channel.onClose(() => session.close('closed'))
   })
   bob.registry.grantCapabilities(alice.podId, mcpScopes.open())
@@ -246,6 +254,16 @@ test('the typed client falls back to legacy on a server that has no server/disco
   assert.equal(init.protocolVersion, '2025-06-18')
   assert.ok(l.seen.indexOf('server/discover') < l.seen.indexOf('initialize'))
   assert.ok(l.seen.includes('notifications/initialized'))
+  assert.deepEqual((await client.listTools()).map((t) => t.name), ['echo'])
+  client.close()
+})
+
+test('the typed client speaks the modern era to wsh\'s own handler, which answers server/discover from 0.63 on', async () => {
+  const l = await legacyWorld({ legacyOnly: false })
+  const client = await connectMcpOnMesh(l.aliceSvc, l.bob.podId)
+  await client.initialize()
+  assert.equal(client.era, 'modern')
+  assert.equal(l.seen.includes('initialize'), false)
   assert.deepEqual((await client.listTools()).map((t) => t.name), ['echo'])
   client.close()
 })

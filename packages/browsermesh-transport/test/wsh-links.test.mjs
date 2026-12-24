@@ -375,8 +375,10 @@ describe('wsh link: the relay sees nothing and can forge nothing', () => {
         copy[Math.min(pos, copy.length - 1)] ^= 0x01;
         return copy;
       };
-      A.send(ids[1].podId, 'FLIP-TARGET');
+      // The link may end before the send has settled (wsh 0.68 does for some positions): that is WSH_CLOSED, and nothing else is.
+      const sent = A.send(ids[1].podId, 'FLIP-TARGET').then(() => 'sent', (e) => e.code);
       await settle(() => B.of('message').length + B.of('peer-down').length + B.of('error').length, { quietFor: 40 });
+      assert.ok(['sent', 'WSH_CLOSED'].includes(await sent), `flip at ${pos}: the send settled ${await sent}`);
       for (const m of B.of('message')) assert.equal(m.data, 'FLIP-TARGET', `flip at ${pos} delivered something else`);
     }
   });
