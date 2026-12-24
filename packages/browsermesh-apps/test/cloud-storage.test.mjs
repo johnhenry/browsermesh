@@ -356,6 +356,43 @@ describe('CloudStorage: a granted peer writes before the bucket key arrives', ()
     }
   })
 
+  it('writes keep their call order when they had to wait, whenever each of them started waiting', async () => {
+    const { bus, storeA, storeB } = await lateKey({ manifestWaitMs: 5000 })
+    const pause = (ms) => new Promise((r) => setTimeout(r, ms))
+    try {
+      // Started at different points of the 25 ms poll, so that polling alone would not keep them in order.
+      const writes = []
+      for (let i = 0; i < 6; i++) {
+        writes.push(storeB.put('same.txt', `v${i}`), storeB.put(`gone-${i}.txt`, 'x'), storeB.delete(`gone-${i}.txt`))
+        await pause(7)
+      }
+      bus.release()
+      await pause(3)
+      writes.push(storeB.put('same.txt', 'last'))
+      await Promise.all(writes)
+      assert.equal(dec.decode(await storeB.get('same.txt')), 'last')
+      assert.equal((await storeB.stat('same.txt')).version, 7)
+      assert.deepEqual((await storeB.list('gone-')), [])
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
+  it('a revoke() made while a grant() waits still comes after it', async () => {
+    const { bus, storeA, storeB } = await lateKey({ manifestWaitMs: 5000 })
+    try {
+      const calls = [storeB.grant('dave', ['read', 'list']), storeB.revoke('dave', ['read'])]
+      await new Promise((r) => setTimeout(r, 40))
+      bus.release()
+      await Promise.all(calls)
+      assert.deepEqual(storeB.effectiveGrants().grants.dave, [`s3:${BUCKET}:list`])
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
   it('grant() by a second admin grants nothing until it holds the key, then hands out the real one', async () => {
     const { bus, storeA, storeB } = await lateKey()
     const carol = await createPeer('carol')

@@ -166,7 +166,9 @@
  *    leave the bucket with two: the delivered one is refused as different,
  *    and nobody else can read what was written. `CloudStorageBackend` asks
  *    the same question itself (`setKeyCreationGuard()`), so a `put` over its
- *    raw socket is refused too.
+ *    raw socket is refused too. Calls that wait keep their order: a later
+ *    `put()`/`delete()` runs after a `put()` that is waiting, and a later
+ *    `grant()`/`revoke()` after a waiting `grant()`.
  *    A peer that knows of no admin for the bucket still creates a key on its
  *    first `put()`: that is a bucket of its own, used locally (and the
  *    unauthorized peer below). From there it cannot tell that a grant is on
@@ -178,8 +180,9 @@
  * fails a `put()` (Phase G's durability contract: the local write is already
  * durable before any replication is attempted), and a peer nobody granted
  * anything knows of no admin (point 8), so an unauthorized peer's OWN
- * `CloudStorage` instance for the SAME bucket name always resolves `put()` successfully (`{stored: true, durability:
- * 'local-only', replicatedTo: []}`) against its OWN, disconnected local
+ * `CloudStorage` instance for the SAME bucket name always resolves `put()`
+ * successfully (`{stored: true, durability: 'local-only',
+ * replicatedTo: []}`) against its OWN, disconnected local
  * copy -- there is no central arbiter anywhere in this design that could
  * reject it up front. This is architecturally correct, not a bug: that
  * write is never accepted by any OTHER peer's manifest (`manifest-sync.mjs`'s
@@ -312,6 +315,25 @@ function toUint8Array(data) {
   throw new TypeError('CloudStorage.put: data must be a Uint8Array, ArrayBuffer, or string')
 }
 
+/**
+ * Run calls in the order they were made although some must wait first.
+ * `call(fn, true)` runs `fn` at once when nothing is waiting; otherwise, and
+ * always with `false`, `fn` starts after every earlier queued call settled.
+ * @returns {<T>(fn: () => Promise<T>, ready: boolean) => Promise<T>}
+ */
+function createCallOrder() {
+  let waiting = 0
+  let tail = Promise.resolve()
+  return (fn, ready) => {
+    if (ready && waiting === 0) return fn()
+    waiting += 1
+    const result = tail.then(fn)
+    const done = () => { waiting -= 1 }
+    tail = result.then(done, done)
+    return result
+  }
+}
+
 // ---------------------------------------------------------------------------
 // CloudStorage
 // ---------------------------------------------------------------------------
@@ -341,6 +363,15 @@ export class CloudStorage {
 
   /** @type {Promise<void>} tail of the local-socket command queue -- see #sendCommand() */
   #socketQueue = Promise.resolve()
+
+  /** @type {boolean} The bucket key is known to be held here. It is never dropped again. */
+  #keyHeld = false
+
+  /** Keeps `put()`/`delete()` in call order while a `put()` waits for the key. */
+  #writeOrder = createCallOrder()
+
+  /** Keeps `grant()`/`revoke()` in call order while a `grant()` waits for the key. */
+  #grantOrder = createCallOrder()
 
   /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, effective: Function, founder: Function, toJSON: Function}} set synchronously during construction */
   #grantLogApi
@@ -609,7 +640,11 @@ export class CloudStorage {
    * @throws {Error} `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` at the deadline.
    */
   async #awaitBucketKey(op, deadline, { orCreatable = false } = {}) {
-    while (!(orCreatable && this.#mayCreateKey()) && !(await this.#backend.peekKeyRaw())) {
+    while (!this.#keyHeld && !(orCreatable && this.#mayCreateKey())) {
+      if (await this.#backend.peekKeyRaw()) {
+        this.#keyHeld = true
+        return
+      }
       if (Date.now() >= deadline) {
         const err = new Error(`CloudStorage.${op}: the key for bucket '${this.#bucket}' has not been delivered to this peer yet`)
         err.code = 'CLOUD_STORAGE_KEY_UNAVAILABLE'
@@ -656,13 +691,17 @@ export class CloudStorage {
       metadata: opts.metadata ?? {},
     }
     const deadline = Date.now() + (opts.manifestWaitMs ?? this.#manifestWaitMs)
-    let res
-    do {
-      await this.#awaitBucketKey('put', deadline, { orCreatable: true })
-      res = await this.#sendCommand(cmd)
-      // The backend asks again: the grant that shows another peer created
-      // this bucket can land between the check above and the command.
-    } while (res.error === KEY_NOT_AVAILABLE)
+    const write = async () => {
+      while (true) {
+        if (!this.#keyHeld) await this.#awaitBucketKey('put', deadline, { orCreatable: true })
+        const answer = await this.#sendCommand(cmd)
+        if (!answer.error) this.#keyHeld = true
+        // The backend asks again who may create the key: the grant that shows
+        // another peer created this bucket can land after the check above.
+        if (answer.error !== KEY_NOT_AVAILABLE) return answer
+      }
+    }
+    const res = await this.#writeOrder(write, this.#keyHeld)
     if (res.error) throw new Error(`CloudStorage.put: ${res.error}`)
     const durability = res.durability === 'replicated' ? 'replicated' : 'local-only'
     this.#events.emit('cloud-storage:put-completed', { bucket: this.#bucket, key: res.key, size: res.size, durability })
@@ -811,7 +850,7 @@ export class CloudStorage {
     if (!key || typeof key !== 'string') {
       throw new Error('CloudStorage.delete: key is required and must be a non-empty string')
     }
-    const res = await this.#sendCommand({ op: 'delete', key })
+    const res = await this.#writeOrder(() => this.#sendCommand({ op: 'delete', key }), true)
     if (res.error) throw new Error(`CloudStorage.delete: ${res.error}`)
     this.#events.emit('cloud-storage:delete-completed', { bucket: this.#bucket, key })
     return { deleted: true }
@@ -868,11 +907,14 @@ export class CloudStorage {
    */
   async grant(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]
-    // Only for an admin: anyone else is refused by the grant log, at once.
-    if (this.#grantLogApi.effective().admins.includes(this.#node.podId)) {
-      await this.#awaitBucketKey('grant', Date.now() + this.#manifestWaitMs, { orCreatable: true })
-    }
-    await this.#grantLogApi.grant(pubKey, list)
+    const deadline = Date.now() + this.#manifestWaitMs
+    await this.#grantOrder(async () => {
+      // Only for an admin: anyone else is refused by the grant log, at once.
+      if (!this.#keyHeld && !this.#mayCreateKey() && this.#grantLogApi.effective().admins.includes(this.#node.podId)) {
+        await this.#awaitBucketKey('grant', deadline, { orCreatable: true })
+      }
+      await this.#grantLogApi.grant(pubKey, list)
+    }, this.#keyHeld || this.#mayCreateKey())
     // The grantee answers the grant by asking the admins for the bucket key
     // (key-distribution.mjs's `announce`), and an admin with no key sends
     // nothing and is not asked again. A bucket that has not been written to
@@ -915,7 +957,7 @@ export class CloudStorage {
    */
   async revoke(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]
-    await this.#grantLogApi.revoke(pubKey, list)
+    await this.#grantOrder(() => this.#grantLogApi.revoke(pubKey, list), true)
     await this.#grantLogApi.syncWith(pubKey)
     this.#manifestSyncApi.unwatch(pubKey)
   }
