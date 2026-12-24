@@ -93,10 +93,8 @@
  *    the bootstrapper read/write access to their own bucket. Since a
  *    bucket's creator obviously needs to use the bucket they just created,
  *    `becomeAdmin()` performs both steps. Only call this when this instance
- *    is genuinely creating a brand-new bucket (see `GrantLog.bootstrapAdmin()`'s
- *    own doc comment for what happens if two peers race to create the same
- *    bucket id -- the same "earliest write wins" exposure the plan already
- *    accepts for `LWWMap` and the GrantLog's own admin-bootstrap record).
+ *    is genuinely creating a brand-new bucket (see `grant-log.mjs`'s "Founder"
+ *    section for what happens if two peers create the same bucket id).
  *
  * 4. **`grant()`/`revoke()` also drive manifest visibility and immediate
  *    propagation**, not just the GrantLog mutation the plan's brief names
@@ -157,8 +155,7 @@
  *    surface too; this class does not care which.
  *
  * 8. **Who creates the bucket key**: one peer, the bucket's founder -- the
- *    identity whose `becomeAdmin()` is the first in the grant log
- *    (`GrantLog.founder()`). Every other peer, a second admin included, gets
+ *    identity whose `becomeAdmin()` counts (`GrantLog.founder()`, point 9). Every other peer, a second admin included, gets
  *    that key by delivery. If such a peer calls `put()` or `grant()` before
  *    the key has reached it, the call waits for it, up to `manifestWaitMs`,
  *    and then throws the same `CLOUD_STORAGE_KEY_UNAVAILABLE` error as
@@ -169,17 +166,40 @@
  *    raw socket is refused too. Calls that wait keep their order: a later
  *    `put()`/`delete()` runs after a `put()` that is waiting, and a later
  *    `grant()`/`revoke()` after a waiting `grant()`.
- *    A peer that knows of no admin for the bucket still creates a key on its
- *    first `put()`: that is a bucket of its own, used locally (and the
- *    unauthorized peer below). From there it cannot tell that a grant is on
- *    its way, so a peer that is to be granted a bucket must not write to it
- *    before `effectiveGrants()` shows the grant.
+ *    A peer that knows of no founder for the bucket still creates a key on
+ *    its first `put()`: that is a bucket of its own, used locally (and the
+ *    unauthorized peer below), and that peer is its founder from then on. So
+ *    a peer that is to be granted a bucket passes `founder` (point 9), or
+ *    does not write to it before `effectiveGrants()` shows the grant.
+ *
+ * 9. **Who the founder is**: pass `founder`, the podId of the peer that
+ *    created the bucket, on every peer. The creator passes its own
+ *    (`node.podId`); it hands out the bucket name and `await store.founder()`
+ *    together, in the invite, and a joining peer passes both here. Then only
+ *    that identity's `becomeAdmin()` counts, whoever connects first. Without
+ *    the option the founder is the first one this peer learns of: itself (by
+ *    `becomeAdmin()` or by making the bucket key), or the one in the first
+ *    grant log a peer sends it. Either way it is stored beside the bucket key
+ *    and kept, so a restart does not ask the question again. See
+ *    `grant-log.mjs`'s "Founder" section.
+ *    The key stored here belongs to the stored founder's bucket. If `founder`
+ *    names another peer while a key is stored, that is another bucket of the
+ *    same name: nothing is replaced, no grant is followed, and `founder()`,
+ *    `becomeAdmin()` and `grant()` reject with
+ *    `code: 'CLOUD_STORAGE_FOUNDER_MISMATCH'`. Give it a `dbName` of its own.
+ *    Only this peer's own podId replaces the stored founder then (the creator,
+ *    back with a new identity).
+ *    A key stored by a release that did not keep the founder has none beside
+ *    it. Then a founder learned from another peer is not stored, and this peer
+ *    uses the key but sends it to nobody (logged as
+ *    `cloud-storage:key-withheld`), until it is given `founder` or, on the
+ *    peer that created the bucket, `becomeAdmin()` is called.
  *
  * ---------------------------------------------------------------------------
  * KNOWN LIMITATION -- an unauthorized peer's `put()`: replication never
  * fails a `put()` (Phase G's durability contract: the local write is already
  * durable before any replication is attempted), and a peer nobody granted
- * anything knows of no admin (point 8), so an unauthorized peer's OWN
+ * anything knows of no founder unless it was told (point 8), so an unauthorized peer's OWN
  * `CloudStorage` instance for the SAME bucket name always resolves `put()`
  * successfully (`{stored: true, durability: 'local-only',
  * replicatedTo: []}`) against its OWN, disconnected local
@@ -253,6 +273,17 @@ function resourceFor(bucket) {
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
+
+/**
+ * @param {string} bucket @param {string} stored @param {string} given
+ * @returns {Error & {code: string}} See module doc comment, point 9.
+ */
+function founderMismatch(bucket, stored, given) {
+  const err = new Error(
+    `CloudStorage: the key stored here for '${bucket}' is for the bucket of founder '${stored}', not of '${given}': ` +
+    'open the other bucket with a `dbName` of its own')
+  return Object.assign(err, { code: 'CLOUD_STORAGE_FOUNDER_MISMATCH' })
+}
 
 /**
  * Thrown by `get()` when a key is not found locally after the bounded
@@ -385,7 +416,7 @@ export class CloudStorage {
   /** Keeps `grant()`/`revoke()` in call order while a `grant()` waits for the key. */
   #grantOrder = createCallOrder()
 
-  /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, effective: Function, founder: Function, toJSON: Function}} set synchronously during construction */
+  /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, effective: Function, founder: Function, claimFounder: Function, ready: Function, toJSON: Function}} set synchronously during construction */
   #grantLogApi
 
   /** @type {{resource: string, handleGrantChange: Function, localEncryptionPublicKey: Function}} */
@@ -441,6 +472,9 @@ export class CloudStorage {
    * @param {import('@johnhenry/browsermesh-sync').IndexedDBChunkStore} [opts.chunkStore]
    * @param {import('@johnhenry/browsermesh-sync').IndexedDBSyncStorage} [opts.manifestStorage]
    * @param {import('@johnhenry/browsermesh-sync').IndexedDBSyncStorage} [opts.keyStorage]
+   * @param {string} [opts.founder] - podId of the peer that created the
+   *   bucket (the creator passes its own). Recommended on every peer -- see
+   *   module doc comment, point 9.
    */
   constructor({
     bucket,
@@ -455,6 +489,7 @@ export class CloudStorage {
     chunkStore,
     manifestStorage,
     keyStorage,
+    founder,
   } = {}) {
     if (!bucket || typeof bucket !== 'string') {
       throw new Error('CloudStorage: bucket is required and must be a non-empty string')
@@ -509,12 +544,37 @@ export class CloudStorage {
     const keyDistHandle = attachService(node, network, createKeyDistributionService({
       resource: this.#resource,
       getEffective: () => grantLogApi.effective(),
-      getLocalKey: () => this.#backend.peekKeyRaw(),
-      setReceivedKey: (bytes) => this.#backend.importKeyRaw(bytes),
+      // Only for the founder that is stored beside the key, read now: it may
+      // be missing (point 9), or a second tab may have stored another one.
+      getLocalKey: async () => {
+        const key = await this.#backend.peekKeyRaw()
+        if (!key || (await this.#backend.loadFounder()) === grantLogApi.founder()) return key
+        this.#onLog('cloud-storage:key-withheld', { bucket, reason: 'the founder of this bucket is not confirmed: pass `founder`' })
+        return null
+      },
+      setReceivedKey: async (bytes) => {
+        const stored = await this.#backend.loadFounder()
+        if (stored && stored !== grantLogApi.founder()) throw founderMismatch(bucket, stored, grantLogApi.founder())
+        await this.#backend.importKeyRaw(bytes)
+      },
       onLog: this.#onLog,
     }))
     const grantLogHandle = attachService(node, network, createGrantLogService({
       resource: this.#resource,
+      founder,
+      founderStore: {
+        load: () => this.#backend.loadFounder(),
+        save: async (podId, { replace }) => {
+          if (podId !== node.podId) {
+            // Learned from another peer, for a key that was here before (point 9).
+            if (!replace && await this.#backend.holdsKeyWithoutFounder()) return null
+            // The key stored here is for another founder's bucket.
+            const stored = replace ? await this.#backend.loadFounder() : null
+            if (stored && stored !== podId && await this.#backend.peekKeyRaw()) throw founderMismatch(bucket, stored, podId)
+          }
+          return this.#backend.saveFounder(podId, { replace })
+        },
+      },
       onGrantChange: keyDistHandle.api.handleGrantChange,
       onReady: (api) => { grantLogApi = api },
       onLog: this.#onLog,
@@ -523,7 +583,8 @@ export class CloudStorage {
     // grant-log.mjs's own doc comment on why it must), so `grantLogApi` is
     // already assigned by the time `attachService()` returns.
     this.#grantLogApi = grantLogApi
-    this.#backend.setKeyCreationGuard(() => this.#mayCreateKey())
+    // Whoever makes the key is the founder: with none known yet, this peer is.
+    this.#backend.setKeyCreationGuard(async () => (await grantLogApi.claimFounder(node.podId)) === node.podId)
     this.#keyDistApi = keyDistHandle.api
 
     const manifestSyncHandle = attachService(node, network, createManifestSyncService({
@@ -636,7 +697,11 @@ export class CloudStorage {
   // Bucket key
   // -----------------------------------------------------------------------
 
-  /** Whether this peer may create the bucket's key -- see module doc comment, point 8. @returns {boolean} */
+  /**
+   * Whether, as far as is known now, this peer may create the bucket's key --
+   * see module doc comment, point 8. The backend's guard decides.
+   * @returns {boolean}
+   */
   #mayCreateKey() {
     const founder = this.#grantLogApi.founder()
     return founder === null || founder === this.#node.podId
@@ -1019,6 +1084,18 @@ export class CloudStorage {
    */
   async designateReplica(pubKey) {
     await this.grant(pubKey, 'replica')
+  }
+
+  /**
+   * podId of the peer that created this bucket, or `null` if none is known.
+   * Give it to a joining peer with the bucket name -- see module doc comment,
+   * point 9.
+   * @returns {Promise<string|null>}
+   * @throws {Error} `code: 'CLOUD_STORAGE_FOUNDER_MISMATCH'` if the key stored here is for the bucket of another founder than the one given.
+   */
+  async founder() {
+    await this.#grantLogApi.ready()
+    return this.#grantLogApi.founder()
   }
 
   /**

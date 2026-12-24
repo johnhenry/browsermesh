@@ -419,6 +419,65 @@ describe('CloudStorageBackend', () => {
     await backend.close()
   })
 
+  it('the founder and the key are stored together, in either order, and neither write loses the other', async () => {
+    for (const order of [['founder', 'key'], ['key', 'founder'], ['both']]) {
+      const bucket = freshBucket()
+      const key = crypto.getRandomValues(new Uint8Array(32))
+      const open = () => createCloudStorageBackend({ bucket })
+      const save = { founder: (b) => b.saveFounder('pod-a'), key: (b) => b.importKeyRaw(key), both: (b) => Promise.all([b.saveFounder('pod-a'), b.importKeyRaw(key)]) }
+      for (const step of order) {
+        const backend = open() // each step is a run of its own
+        await save[step](backend)
+        await backend.close()
+      }
+      const backend = open()
+      assert.equal(await backend.loadFounder(), 'pod-a', order.join())
+      assert.deepEqual(await backend.peekKeyRaw(), key, order.join())
+      assert.equal(await backend.holdsKeyWithoutFounder(), false)
+      await backend.close()
+    }
+  })
+
+  it('two instances on one storage (two tabs) do not remove what the other stored', async () => {
+    const bucket = freshBucket()
+    const [one, two] = [createCloudStorageBackend({ bucket }), createCloudStorageBackend({ bucket })]
+    assert.equal(await one.loadFounder(), null)
+    assert.equal(await two.loadFounder(), null)
+    const key = await one.exportKeyRaw()
+    await two.saveFounder('pod-a')
+    const later = createCloudStorageBackend({ bucket })
+    assert.deepEqual(await later.peekKeyRaw(), key)
+    assert.equal(await later.loadFounder(), 'pod-a')
+    for (const b of [one, two, later]) await b.close()
+  })
+
+  it('saveFounder keeps a founder that is already stored, unless told to replace it', async () => {
+    const bucket = freshBucket()
+    const [one, two] = [createCloudStorageBackend({ bucket }), createCloudStorageBackend({ bucket })]
+    assert.equal(await one.loadFounder(), null)
+    assert.equal(await two.saveFounder('pod-a'), 'pod-a')
+    assert.equal(await one.saveFounder('pod-b'), 'pod-a')
+    await one.exportKeyRaw()
+    assert.equal(await one.loadFounder(), 'pod-a')
+    assert.equal(await one.saveFounder('pod-b', { replace: true }), 'pod-b')
+    await two.importKeyRaw(await one.exportKeyRaw())
+    assert.equal(await two.loadFounder(), 'pod-b', 'a key write leaves it as stored')
+    for (const b of [one, two]) await b.close()
+  })
+
+  it('a founder stored without a key is not taken for a key', async () => {
+    const bucket = freshBucket()
+    const first = createCloudStorageBackend({ bucket })
+    await first.saveFounder('pod-a')
+    await first.close()
+    const backend = createCloudStorageBackend({ bucket })
+    assert.equal(await backend.peekKeyRaw(), null)
+    const created = await backend.exportKeyRaw()
+    assert.equal(created.length, 32)
+    assert.equal(await backend.loadFounder(), 'pod-a')
+    await backend.close()
+  })
+
   it('get for an entry whose key has not arrived says so, and is not a failed decryption', async () => {
     const writer = createCloudStorageBackend({ bucket: freshBucket() })
     const writerSocket = await writer.connect()

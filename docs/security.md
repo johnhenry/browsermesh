@@ -813,7 +813,9 @@ Package: `browsermesh-apps`.
   grant; `egress:`, `ingress:`, `pod-host` and `wsh-` scopes only when named
   there, and a wildcard or short scope is refused. `grant-log` replicates signed grant records (Ed25519,
   self-verifying pod ids, authorization replayed deterministically; `at` is
-  caller-supplied, revoking an admin is not retroactive). The audit chain
+  caller-supplied, revoking an admin is not retroactive; only the bootstrap of
+  the resource's founder counts, given by the `founder` option or else the first
+  one learned, and `CloudStorage` stores it beside the bucket key). The audit chain
   (hash-linked, signed per entry) is off unless `enableAudit`. Unit only.
 
 ## MCP across the mesh

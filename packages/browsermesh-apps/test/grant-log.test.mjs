@@ -512,3 +512,187 @@ describe('GrantLog as a MeshService: ctx.emit() observability events', () => {
     await handle.teardown()
   })
 })
+
+// ---------------------------------------------------------------------------
+// The founder: the one identity whose bootstrap counts
+// ---------------------------------------------------------------------------
+
+describe('GrantLog: the founder', () => {
+  const ADMIN = `${RESOURCE}:admin`
+  /** @type {any} */ let alice
+  /** @type {any} */ let bob
+  /** @type {any} */ let carol
+  const logOf = (peer, opts) => new GrantLog({ resource: RESOURCE, localPodId: peer.podId, wallet: peer.wallet, registry: peer.registry, ...opts })
+
+  beforeEach(async () => {
+    alice = await createPeer('alice')
+    bob = await createPeer('bob')
+    carol = await createPeer('carol')
+  })
+
+  /** A record signed by `signer` with the given `at`: the format every release sends. */
+  async function signed(signer, { pubKey, scope = ADMIN, action = 'grant', at }) {
+    const fields = sortKeys({ pubKey, scope, action, at, signedBy: signer.podId })
+    return {
+      ...fields,
+      signedByPubKeyBytes: Buffer.from(await signer.wallet.getPublicKeyBytes(signer.podId)).toString('base64url'),
+      signature: Buffer.from(await signer.wallet.sign(signer.podId, new TextEncoder().encode(JSON.stringify(fields)))).toString('base64url'),
+    }
+  }
+  const setOf = (...records) => ({ elements: records.map((r) => ({ element: JSON.stringify(sortKeys(r)), tags: [r.signature] })), tombstones: [] })
+  const bootstrapOf = (peer, at) => signed(peer, { pubKey: peer.podId, at })
+  /** An in-memory `founderStore`. */
+  const storeWith = (value = null) => ({ value, async load() { return this.value }, async save(v) { this.value = v } })
+
+  it('a bootstrap by another identity never replaces the founder, whatever its `at`', async () => {
+    const log = logOf(alice)
+    await log.bootstrapAdmin()
+    await log.grant(bob.podId, ['read'])
+    for (const at of [-1e15, 0, 1, Date.now(), 8e15]) {
+      await log.mergeRemote(setOf(await bootstrapOf(carol, at)))
+      assert.deepEqual(log.effective().admins, [alice.podId], `at: ${at}`)
+      assert.equal(log.founder(), alice.podId)
+    }
+    assert.equal(alice.registry.checkAccess(carol.podId, RESOURCE, 'admin').allowed, false)
+    assert.equal(alice.registry.checkAccess(bob.podId, RESOURCE, 'read').allowed, true)
+  })
+
+  it('the first founder learned from a peer is kept as well', async () => {
+    const aliceLog = logOf(alice)
+    const bobLog = logOf(bob)
+    await aliceLog.bootstrapAdmin()
+    await bobLog.mergeRemote(aliceLog.toJSON())
+    await bobLog.mergeRemote(setOf(await bootstrapOf(carol, 0)))
+    assert.deepEqual(bobLog.effective().admins, [alice.podId])
+  })
+
+  it('nobody else can bootstrap once the last admin is revoked', async () => {
+    const log = logOf(alice)
+    await log.bootstrapAdmin()
+    await log.revoke(alice.podId, ['admin'])
+    await log.mergeRemote(setOf(await bootstrapOf(carol, Date.now() + 1000)))
+    assert.deepEqual(log.effective().admins, [])
+    await log.bootstrapAdmin()
+    assert.deepEqual(log.effective().admins, [alice.podId])
+  })
+
+  it('with `founder`, only that identity counts, whoever is heard first; it is known before its records arrive', async () => {
+    const bobLog = logOf(bob, { founder: alice.podId })
+    assert.equal(bobLog.founder(), alice.podId)
+    await bobLog.mergeRemote(setOf(await bootstrapOf(carol, 0)))
+    await bobLog.bootstrapAdmin() // not his to create
+    assert.deepEqual(bobLog.effective(), { admins: [], grants: {} })
+
+    const aliceLog = logOf(alice)
+    await aliceLog.bootstrapAdmin()
+    await aliceLog.grant(carol.podId, ['read'])
+    await bobLog.mergeRemote(aliceLog.toJSON())
+    assert.deepEqual(bobLog.effective(), aliceLog.effective())
+    assert.equal(bob.registry.checkAccess(carol.podId, RESOURCE, 'read').allowed, true)
+  })
+
+  it('peers with the same founder agree in whatever order the records arrive', async () => {
+    const dave = await createPeer('dave')
+    const records = [
+      await bootstrapOf(alice, 100),
+      await bootstrapOf(carol, 0),
+      await signed(alice, { pubKey: bob.podId, at: 200 }),
+      await signed(bob, { pubKey: dave.podId, scope: `${RESOURCE}:read`, at: 300 }),
+      await signed(carol, { pubKey: carol.podId, scope: `${RESOURCE}:read`, at: 250 }),
+      await signed(alice, { pubKey: bob.podId, action: 'revoke', at: 400 }),
+      await signed(bob, { pubKey: carol.podId, scope: `${RESOURCE}:write`, at: 500 }),
+    ]
+    const expected = { admins: [alice.podId], grants: { [alice.podId]: [ADMIN], [dave.podId]: [`${RESOURCE}:read`] } }
+    for (let shift = 0; shift < records.length; shift++) {
+      for (const order of [records, records.toReversed()]) {
+        const log = logOf(await createPeer('observer'), { founder: alice.podId })
+        for (let i = 0; i < order.length; i++) await log.mergeRemote(setOf(order[(i + shift) % order.length]))
+        assert.deepEqual(log.effective(), expected)
+      }
+    }
+  })
+
+  it('bootstraps of others are not passed on, so a peer without `founder` that syncs with a granted one finds the founder', async () => {
+    const aliceLog = logOf(alice)
+    await aliceLog.bootstrapAdmin()
+    await aliceLog.mergeRemote(setOf(await bootstrapOf(carol, 0)))
+    await aliceLog.grant(bob.podId, ['admin'])
+    const sent = aliceLog.toJSON().elements.map(({ element }) => JSON.parse(element))
+    assert.deepEqual(sent.map((r) => [r.signedBy, r.pubKey]).sort(), [[alice.podId, alice.podId], [alice.podId, bob.podId]].sort())
+    const bobLog = logOf(bob)
+    await bobLog.mergeRemote(aliceLog.toJSON())
+    assert.equal(bobLog.founder(), alice.podId)
+  })
+
+  it('founderStore: the founder is stored before its grants take effect, and read before any record is applied', async () => {
+    const store = storeWith()
+    const seen = []
+    const save = store.save
+    store.save = async function (v) { seen.push(alice.registry.checkAccess(carol.podId, RESOURCE, 'read').allowed); return save.call(this, v) }
+    const bobLog = logOf(bob)
+    await bobLog.bootstrapAdmin()
+    await bobLog.grant(carol.podId, ['read'])
+    await logOf(alice, { founderStore: store }).mergeRemote(bobLog.toJSON())
+    assert.equal(store.value, bob.podId)
+    assert.deepEqual(seen, [false])
+
+    // The next run: the store is slow, and somebody else is first.
+    let open
+    const gate = new Promise((r) => { open = r })
+    const next = logOf(await createPeer('next run'), { founderStore: { load: async () => { await gate; return store.value }, save: async () => assert.fail('nothing new to store') } })
+    const merging = next.mergeRemote(setOf(await bootstrapOf(carol, 0)))
+    await new Promise((r) => setTimeout(r, 20))
+    open()
+    await merging
+    assert.deepEqual(next.effective().admins, [])
+    assert.equal(next.founder(), bob.podId)
+  })
+
+  it('founderStore: if it cannot be read or written, nothing is granted, and the next call tries again', async () => {
+    const store = storeWith()
+    const { load, save } = store
+    const log = logOf(bob, { founderStore: store })
+    const aliceLog = logOf(alice)
+    await aliceLog.bootstrapAdmin()
+
+    store.load = async () => { throw new Error('cannot read') }
+    await assert.rejects(() => log.mergeRemote(aliceLog.toJSON()), /cannot read/)
+    store.load = load
+    store.save = async () => { throw new Error('cannot write') }
+    await assert.rejects(() => log.mergeRemote(aliceLog.toJSON()), /cannot write/)
+    assert.deepEqual(log.effective().admins, [])
+    store.save = save
+    await log.mergeRemote(aliceLog.toJSON())
+    assert.deepEqual(log.effective().admins, [alice.podId])
+    assert.equal(store.value, alice.podId)
+  })
+
+  it('founderStore: a founder that another log stored meanwhile is followed, and nothing is granted for the other', async () => {
+    const store = storeWith()
+    store.save = async function (v, { replace }) { if (!this.value || replace) this.value = v; return this.value }
+    const log = logOf(bob, { founderStore: store })
+    await log.ready()
+    store.value = alice.podId
+    await log.mergeRemote(setOf(await bootstrapOf(carol, 0)))
+    assert.equal(log.founder(), alice.podId)
+    assert.deepEqual(log.effective(), { admins: [], grants: {} })
+    assert.equal(bob.registry.checkAccess(carol.podId, RESOURCE, 'admin').allowed, false)
+    await assert.rejects(() => log.grant(bob.podId, ['read']), (err) => err.message.includes(alice.podId))
+  })
+
+  it('founderStore: an explicit `founder` replaces a different stored one, and says so', async () => {
+    const store = storeWith(carol.podId)
+    const logged = []
+    const log = logOf(bob, { founderStore: store, founder: alice.podId, onLog: (event) => logged.push(event) })
+    await log.ready()
+    assert.equal(store.value, alice.podId)
+    assert.deepEqual(logged, ['grant-log:founder-replaced'])
+    assert.equal(await log.claimFounder(bob.podId), alice.podId, 'a claim does not')
+  })
+
+  it('refuses a founder or founderStore of the wrong kind', () => {
+    assert.throws(() => logOf(alice, { founder: '' }), /founder must be a non-empty string/)
+    assert.throws(() => logOf(alice, { founder: { podId: 'x' } }), /founder must be a non-empty string/)
+    assert.throws(() => logOf(alice, { founderStore: { load() {} } }), /founderStore must provide/)
+  })
+})

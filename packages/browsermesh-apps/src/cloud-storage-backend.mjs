@@ -191,6 +191,14 @@ const MANIFEST_DOC_ID = 'manifest'
 /** Fixed document id for the single bucket-key record persisted via its own local-only `IndexedDBSyncStorage`. */
 const KEY_DOC_ID = 'bucket-key'
 
+/** Id of the second record in that storage: the podId of the peer that created the bucket. */
+const FOUNDER_DOC_ID = 'bucket-founder'
+
+/** @param {object[]} docs @returns {object|undefined} The bucket-key record among the key storage's documents. */
+function findKeyDoc(docs) {
+  return docs.find((d) => d.id === KEY_DOC_ID) || docs.find((d) => d.id !== FOUNDER_DOC_ID)
+}
+
 // ---------------------------------------------------------------------------
 // Crypto helpers -- same conventions as peer-encrypted-store.mjs (Node.js
 // `node:crypto` first for testability, WebCrypto `crypto.subtle` fallback),
@@ -362,7 +370,10 @@ function resolveCloudStorageBackendClass() {
   /** @type {Uint8Array|null} 32-byte AES-256-GCM bucket key */
   #bucketKey = null
 
-  /** @type {(() => boolean)|null} see setKeyCreationGuard() */
+  /** @type {Promise<void>} tail of the key storage writes, so that the last one started is the last one stored */
+  #keyDocsSave = Promise.resolve()
+
+  /** @type {(() => boolean|Promise<boolean>)|null} see setKeyCreationGuard() */
   #mayCreateKey = null
 
   /** @type {Promise<void>|null} in-flight readiness bootstrap, shared by concurrent callers */
@@ -698,12 +709,13 @@ function resolveCloudStorageBackendClass() {
   async #ensureKey() {
     await this.#ensureReady()
     if (this.#bucketKey) return
-    if (this.#mayCreateKey && !this.#mayCreateKey()) throw new Error(KEY_NOT_AVAILABLE)
+    if (this.#mayCreateKey && !(await this.#mayCreateKey())) throw new Error(KEY_NOT_AVAILABLE)
+    if (this.#bucketKey) return // created or received while the guard was asked
     // Set before the save's await: `peekKeyRaw()`/`importKeyRaw()` read
     // `#bucketKey` first, so a key arriving during the save is compared
     // with this one instead of being written over it.
     this.#bucketKey = generateKey()
-    await this.#keyStorage.save([{ id: KEY_DOC_ID, key: toBase64(this.#bucketKey) }])
+    await this.#saveKeyDocs()
   }
 
   async #loadManifest() {
@@ -724,12 +736,70 @@ function resolveCloudStorageBackendClass() {
     // before this runs or while the load below is in flight: never replace
     // a key that is already held.
     if (this.#bucketKey) return
-    const docs = await this.#keyStorage.load()
-    if (this.#bucketKey) return
-    if (docs && docs.length > 0) {
-      const doc = docs.find((d) => d.id === KEY_DOC_ID) || docs[0]
-      this.#bucketKey = fromBase64(doc.key)
+    const doc = findKeyDoc((await this.#keyStorage.load()) || [])
+    if (doc) this.#bucketKey ??= fromBase64(doc.key)
+  }
+
+  /**
+   * Write what the key storage holds: the bucket key and the founder. `save()`
+   * replaces everything stored, so both are always written together. The
+   * founder stays as stored unless `founder` is given, and so does a key this
+   * instance does not hold: another one on the same storage (a second tab) may
+   * have written either at any time.
+   * @param {{podId: string, replace: boolean}} [founder] - `replace`: also if another one is stored.
+   * @returns {Promise<string|null>} The founder now stored.
+   */
+  #saveKeyDocs(founder) {
+    const save = this.#keyDocsSave.then(async () => {
+      const stored = (await this.#keyStorage.load()) || []
+      let founderDoc = stored.find((d) => d.id === FOUNDER_DOC_ID)
+      if (founder && (!founderDoc || founder.replace)) founderDoc = { id: FOUNDER_DOC_ID, podId: founder.podId }
+      const keyDoc = this.#bucketKey ? { id: KEY_DOC_ID, key: toBase64(this.#bucketKey) } : findKeyDoc(stored)
+      await this.#keyStorage.save([keyDoc, founderDoc].filter(Boolean))
+      return founderDoc?.podId ?? null
+    })
+    this.#keyDocsSave = save.catch(() => {})
+    return save
+  }
+
+  // -----------------------------------------------------------------------
+  // Founder (grant-log.mjs's `founderStore`)
+  // -----------------------------------------------------------------------
+
+  /**
+   * The podId kept by `saveFounder()`, or `null`. It is stored with the bucket
+   * key, so the two are kept, and lost, together. Read from the storage each
+   * time, as another instance on it (a second tab) may have written it.
+   * @returns {Promise<string|null>}
+   */
+  async loadFounder() {
+    const docs = (await this.#keyStorage.load()) || []
+    return docs.find((d) => d.id === FOUNDER_DOC_ID)?.podId ?? null
+  }
+
+  /**
+   * Keep the podId of the peer that created this bucket. One that is already
+   * stored stays, unless `replace` is set.
+   * @param {string} podId
+   * @param {object} [opts]
+   * @param {boolean} [opts.replace=false]
+   * @returns {Promise<string>} The founder now stored.
+   */
+  async saveFounder(podId, { replace = false } = {}) {
+    if (!podId || typeof podId !== 'string') {
+      throw new Error('CloudStorageBackend.saveFounder: podId is required and must be a non-empty string')
     }
+    return this.#saveKeyDocs({ podId, replace })
+  }
+
+  /**
+   * Whether the key was stored by a release that did not keep the founder, so
+   * that nothing here says whose bucket it is for. `saveFounder()` settles it.
+   * @returns {Promise<boolean>}
+   */
+  async holdsKeyWithoutFounder() {
+    const docs = (await this.#keyStorage.load()) || []
+    return !!findKeyDoc(docs) && !docs.some((d) => d.id === FOUNDER_DOC_ID)
   }
 
   // -----------------------------------------------------------------------
@@ -744,7 +814,7 @@ function resolveCloudStorageBackendClass() {
    * must have exactly one key: a peer that is waiting for the bucket's key
    * must not make its own. An existing key is used without asking.
    *
-   * @param {(() => boolean)|null} [guard]
+   * @param {(() => boolean|Promise<boolean>)|null} [guard]
    */
   setKeyCreationGuard(guard) {
     this.#mayCreateKey = typeof guard === 'function' ? guard : null
@@ -769,7 +839,7 @@ function resolveCloudStorageBackendClass() {
   async peekKeyRaw() {
     if (this.#bucketKey) return this.#bucketKey.slice()
     const docs = await this.#keyStorage.load()
-    const doc = docs && docs.length > 0 ? (docs.find((d) => d.id === KEY_DOC_ID) || docs[0]) : null
+    const doc = findKeyDoc(docs || [])
     return doc ? fromBase64(doc.key) : null
   }
 
@@ -834,7 +904,7 @@ function resolveCloudStorageBackendClass() {
     }
 
     this.#bucketKey = rawKeyBytes.slice()
-    await this.#keyStorage.save([{ id: KEY_DOC_ID, key: toBase64(this.#bucketKey) }])
+    await this.#saveKeyDocs()
   }
 
   // -----------------------------------------------------------------------

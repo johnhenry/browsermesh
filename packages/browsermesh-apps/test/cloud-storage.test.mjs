@@ -448,7 +448,7 @@ describe('CloudStorage: a granted peer writes before the bucket key arrives', ()
       await waitFor(() => storeB.effectiveGrants().admins.length > 0, 2000, 'the grant to reach bob')
       loaded()
       await assert.rejects(early, keyUnavailable)
-      assert.equal(docs.has('key'), false, 'no key of his own was stored')
+      assert.deepEqual((docs.get('key') ?? []).filter((d) => d.id !== 'bucket-founder'), [], 'no key of his own was stored')
     } finally {
       await storeA.close()
       await storeB.close()
@@ -865,5 +865,281 @@ describe('CloudStorage: constructor validation', () => {
     }
     const store = new CloudStorage({ bucket: BUCKET, node: soloNode })
     await store.close()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The founder: whose becomeAdmin() counts, and where that is kept.
+// ---------------------------------------------------------------------------
+
+describe('CloudStorage: the founder of a bucket', () => {
+  /** A peer's own bootstrap record for the bucket, with an `at` of its choosing, as the grant-log service sends it. */
+  async function bootstrapEnvelope(peer, at) {
+    const resource = `s3:${BUCKET}`
+    const fields = { action: 'grant', at, pubKey: peer.podId, scope: `${resource}:admin`, signedBy: peer.podId } // sorted keys
+    const signature = await peer.wallet.sign(peer.podId, enc.encode(JSON.stringify(fields)))
+    const record = {
+      ...fields,
+      signedByPubKeyBytes: Buffer.from(await peer.wallet.getPublicKeyBytes(peer.podId)).toString('base64url'),
+      signature: Buffer.from(signature).toString('base64url'),
+    }
+    return { type: 'grant-log', resource, orSet: { elements: [{ element: JSON.stringify(record), tags: [`${peer.podId}:1`] }], tombstones: [] } }
+  }
+
+  /** `peer` sends `store`'s peer its own bootstrap and asks for the key. Returns the key deliveries it was sent. */
+  async function bootstrapAndAsk(bus, peer, toPodId, at = 0) {
+    const node = bus.nodeFor(peer)
+    const deliveries = []
+    const off = node.onIncomingData((_from, data) => { if (data?.type === 'bucket-key' && data.kind === 'deliver') deliveries.push(data) })
+    const { publicKey } = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits'])
+    const encryptionPublicKey = Buffer.from(await crypto.subtle.exportKey('raw', publicKey)).toString('base64')
+    await node.sendTo(toPodId, await bootstrapEnvelope(peer, at))
+    await new Promise((r) => setTimeout(r, 60))
+    await node.sendTo(toPodId, { type: 'bucket-key', resource: `s3:${BUCKET}`, kind: 'announce', encryptionPublicKey })
+    await new Promise((r) => setTimeout(r, 100))
+    off()
+    return deliveries
+  }
+
+  it('another peer\'s bootstrap changes nothing on the founder and gets no key, whatever its `at`', async () => {
+    const bus = createBus()
+    const [alice, carol] = [await createPeer('alice'), await createPeer('carol')]
+    const store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice') })
+    try {
+      await store.becomeAdmin()
+      await store.put('a.txt', 'a')
+      assert.deepEqual(await bootstrapAndAsk(bus, carol, alice.podId), [])
+      assert.deepEqual(store.effectiveGrants().admins, [alice.podId])
+      assert.equal(store.effectiveGrants().grants[carol.podId], undefined)
+      assert.equal(await store.founder(), alice.podId)
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('the founder is stored with the key: it is kept over a restart, before anything is called', async () => {
+    const bus = createBus()
+    const [alice, carol] = [await createPeer('alice'), await createPeer('carol')]
+    const dbName = freshDbName('alice')
+    const open = () => new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName })
+    let store = open()
+    await store.becomeAdmin()
+    await store.put('a.txt', 'a')
+    await store.close()
+
+    store = open()
+    try {
+      assert.deepEqual(await bootstrapAndAsk(bus, carol, alice.podId), [])
+      assert.deepEqual(store.effectiveGrants().admins, [])
+      assert.equal(await store.founder(), alice.podId)
+      await store.becomeAdmin()
+      assert.deepEqual(store.effectiveGrants().admins, [alice.podId])
+      assert.equal(dec.decode(await store.get('a.txt')), 'a', 'the key was kept too')
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('a granted peer keeps the founder over a restart too', async () => {
+    const bus = createBus()
+    const [alice, bob, carol] = [await createPeer('alice'), await createPeer('bob'), await createPeer('carol')]
+    const dbName = freshDbName('bob')
+    const open = () => new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName, manifestWaitMs: 1500 })
+    const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice') })
+    let storeB = open()
+    markConnected(bob, alice)
+    try {
+      await storeA.becomeAdmin()
+      await storeA.put('a.txt', 'a')
+      await storeA.grant(bob.podId, ['read', 'list'])
+      assert.equal(dec.decode(await storeB.get('a.txt')), 'a')
+      await storeB.close()
+
+      storeB = open()
+      assert.deepEqual(await bootstrapAndAsk(bus, carol, bob.podId), [])
+      assert.equal(await storeB.founder(), alice.podId)
+      await storeA.grant(bob.podId, ['read', 'list'])
+      await waitFor(() => storeB.effectiveGrants().admins.includes(alice.podId), 2000, 'the real log to be followed')
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
+  it('the peer that makes the key is the founder, also without becomeAdmin()', async () => {
+    const bus = createBus()
+    const [alice, carol] = [await createPeer('alice'), await createPeer('carol')]
+    const store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice') })
+    try {
+      await store.put('own.txt', 'local')
+      assert.equal(await store.founder(), alice.podId)
+      assert.deepEqual(await bootstrapAndAsk(bus, carol, alice.podId), [])
+      assert.deepEqual(store.effectiveGrants().admins, [])
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('a peer that joins with the invite follows the founder, whoever it hears first, and waits for the key', async () => {
+    const bus = createBus()
+    const [alice, bob, carol] = [await createPeer('alice'), await createPeer('bob'), await createPeer('carol')]
+    const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice'), founder: alice.podId })
+    const invite = { bucket: storeA.bucket, founder: await storeA.founder() }
+    const storeB = new CloudStorage({ ...invite, node: bus.nodeFor(bob), dbName: freshDbName('bob'), manifestWaitMs: 1500 })
+    markConnected(bob, alice)
+    try {
+      await bootstrapAndAsk(bus, carol, bob.podId)
+      assert.deepEqual(storeB.effectiveGrants().admins, [])
+      // No grant has arrived, but bob knows the bucket is not his to make a key for.
+      await assert.rejects(() => storeB.put('early.txt', 'x', { manifestWaitMs: 50 }), (err) => err.code === 'CLOUD_STORAGE_KEY_UNAVAILABLE')
+      await storeA.becomeAdmin()
+      await storeA.put('a.txt', 'a')
+      await storeA.grant(bob.podId, ['read', 'write', 'list'])
+      assert.equal(dec.decode(await storeB.get('a.txt')), 'a')
+      assert.deepEqual(storeB.effectiveGrants().admins, [alice.podId])
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
+  it('a second tab on the same storage keeps the stored founder, and does not send the key for another one', async () => {
+    const [alice, carol] = [await createPeer('alice'), await createPeer('carol')]
+    for (const heard of ['after', 'before']) { // carol is heard after, or before, the other tab creates the bucket
+      const dbName = freshDbName(`alice-${heard}`)
+      const [bus, otherBus] = [createBus(), createBus()]
+      const store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName })
+      const otherTab = new CloudStorage({ bucket: BUCKET, node: otherBus.nodeFor(alice), dbName, founder: alice.podId })
+      try {
+        assert.equal(await store.founder(), null)
+        if (heard === 'before') await bootstrapAndAsk(bus, carol, alice.podId)
+        await otherTab.becomeAdmin()
+        await otherTab.put('a.txt', 'a')
+        assert.deepEqual(await bootstrapAndAsk(bus, carol, alice.podId), [], heard)
+      } finally {
+        await store.close()
+        await otherTab.close()
+      }
+      const next = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(alice), dbName })
+      assert.equal(await next.founder(), alice.podId, heard)
+      await next.close()
+    }
+  })
+
+  it('an invite to another peer\'s bucket of the same name does not get the key stored here, or replace its founder', async () => {
+    const [alice, carol] = [await createPeer('alice'), await createPeer('carol')]
+    const dbName = freshDbName('alice')
+    const open = (bus, founder) => new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName, founder })
+    let store = open(createBus(), alice.podId)
+    await store.becomeAdmin()
+    await store.put('a.txt', 'a')
+    await store.close()
+
+    const bus = createBus()
+    store = open(bus, carol.podId)
+    try {
+      assert.deepEqual(await bootstrapAndAsk(bus, carol, alice.podId), [])
+      assert.deepEqual(store.effectiveGrants(), { admins: [], grants: {} })
+      await assert.rejects(() => store.founder(), (err) => err.code === 'CLOUD_STORAGE_FOUNDER_MISMATCH')
+    } finally {
+      await store.close()
+    }
+    store = open(createBus())
+    assert.equal(await store.founder(), alice.podId)
+    assert.equal(dec.decode(await store.get('a.txt')), 'a')
+    await store.close()
+  })
+
+  it('a founder learned without the option is replaced by the option while no key is held', async () => {
+    const [bob, carol, alice] = [await createPeer('bob'), await createPeer('carol'), await createPeer('alice')]
+    const dbName = freshDbName('bob')
+    const bus = createBus()
+    let store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName })
+    await bootstrapAndAsk(bus, carol, bob.podId)
+    assert.equal(await store.founder(), carol.podId)
+    await store.close()
+    for (const founder of [alice.podId, undefined]) {
+      store = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(bob), dbName, founder })
+      assert.equal(await store.founder(), alice.podId)
+      await store.close()
+    }
+  })
+
+  it('a creator with a new identity continues its stored bucket by passing itself as `founder`', async () => {
+    const [before, now] = [await createPeer('before'), await createPeer('now')]
+    const dbName = freshDbName('alice')
+    let store = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(before), dbName })
+    await store.becomeAdmin()
+    await store.put('a.txt', 'a')
+    await store.close()
+
+    store = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(now), dbName })
+    await assert.rejects(() => store.becomeAdmin(), (err) => err.message.includes(before.podId) && err.message.includes('founder'))
+    await store.close()
+
+    store = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(now), dbName, founder: now.podId })
+    await store.becomeAdmin()
+    assert.deepEqual(store.effectiveGrants().admins, [now.podId])
+    assert.equal(dec.decode(await store.get('a.txt')), 'a')
+    await store.close()
+  })
+
+  describe('a key stored by a release that did not keep the founder', () => {
+    /** Key storage as such a release left it. */
+    function oldKeyStorage() {
+      let docs = [{ id: 'bucket-key', key: Buffer.alloc(32, 7).toString('base64') }]
+      return { load: async () => structuredClone(docs), save: async (d) => { docs = structuredClone(d) }, ids: () => docs.map((d) => d.id) }
+    }
+
+    it('is used but sent to nobody while the founder is only what another peer said, and that is not stored', async () => {
+      const bus = createBus()
+      const [bob, carol] = [await createPeer('bob'), await createPeer('carol')]
+      const keyStorage = oldKeyStorage()
+      const store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), keyStorage })
+      try {
+        assert.deepEqual(await bootstrapAndAsk(bus, carol, bob.podId), [])
+        assert.deepEqual(keyStorage.ids(), ['bucket-key'])
+        await store.put('b.txt', 'b')
+        assert.equal(dec.decode(await store.get('b.txt')), 'b')
+      } finally {
+        await store.close()
+      }
+    })
+
+    for (const [name, opts, act] of [
+      ['becomeAdmin() on its creator', () => ({}), (store) => store.becomeAdmin()],
+      ['the founder option', (podId) => ({ founder: podId }), (store) => store.becomeAdmin()],
+    ]) {
+      it(`${name} settles it: the founder is stored and grants send the key`, async () => {
+        const bus = createBus()
+        const [alice, bob] = [await createPeer('alice'), await createPeer('bob')]
+        const keyStorage = oldKeyStorage()
+        const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice'), keyStorage, ...opts(alice.podId) })
+        const storeB = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), manifestWaitMs: 1500 })
+        markConnected(bob, alice)
+        try {
+          await act(storeA)
+          assert.deepEqual(keyStorage.ids(), ['bucket-key', 'bucket-founder'])
+          await storeA.put('a.txt', 'a')
+          await storeA.grant(bob.podId, ['read', 'list'])
+          assert.equal(dec.decode(await storeB.get('a.txt')), 'a')
+        } finally {
+          await storeA.close()
+          await storeB.close()
+        }
+      })
+    }
+
+    it('a granted peer given the founder option sends the key on again', async () => {
+      const bus = createBus()
+      const [alice, bob, carol] = [await createPeer('alice'), await createPeer('bob'), await createPeer('carol')]
+      const store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), keyStorage: oldKeyStorage(), founder: carol.podId })
+      try {
+        assert.equal((await bootstrapAndAsk(bus, alice, bob.podId)).length, 0)
+        assert.equal((await bootstrapAndAsk(bus, carol, bob.podId)).length > 0, true)
+      } finally {
+        await store.close()
+      }
+    })
   })
 })
