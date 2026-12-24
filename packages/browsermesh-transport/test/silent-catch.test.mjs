@@ -38,14 +38,14 @@ describe('silent-catch debug switch', () => {
     assert.equal(calls[0][0], '[browsermesh:silent-catch]');
   });
 
-  it('deprecated clawser_debug alias still enables logging', () => {
+  it('the earlier clawser_debug key no longer enables logging', () => {
     withStorage({ clawser_debug: 'true' });
     refreshSilentCatchState();
-    assert.equal(capture(() => silentCatch('m', 'op', new Error('x'))).length, 1);
+    assert.equal(capture(() => silentCatch('m', 'op', new Error('x'))).length, 0);
   });
 
-  it('both globals point at the same object', () => {
+  it('only the browsermeshDebug global is installed', () => {
     assert.ok(globalThis.browsermeshDebug);
-    assert.equal(globalThis.clawserDebug, globalThis.browsermeshDebug);
+    assert.equal('clawserDebug' in globalThis, false);
   });
 });
