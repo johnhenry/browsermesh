@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.31.0
+
+### Minor Changes
+
+- b5e2051: `GrantLog`, `CloudStorage`, `MeshKv`: a resource has one founder, and only the founder's bootstrap record makes a first admin. New `founder` option (a pod id) on all three and on `createGrantLogService`: the creator passes its own pod id, a joining peer the one it was given with the bucket or store name. Without it a peer keeps the first founder it learns of. A record received later never replaces the founder, whatever its `at`; before, the bootstrap with the lowest `at` won. `CloudStorage` stores the founder beside the bucket key, so it is kept over restarts, and sends the key only while the founder it follows is the stored one. Peers that share a bucket should upgrade and pass `founder`.
+
+  New: `CloudStorage#founder()` and `MeshKv#founder()` (async, for the invite); `GrantLog` option `founderStore` (`{ load, save }`), `GrantLog#ready()` and `#claimFounder(podId)` (also on the `onReady` API); `CloudStorageBackend#loadFounder()`, `#saveFounder(podId, { replace })` and `#holdsKeyWithoutFounder()`. The guard given to `setKeyCreationGuard()` may return a promise.
+
+  **Behaviour changes:**
+
+  - Two peers that both call `becomeAdmin()` for the same name before they meet each stay the founder of their own; before, both followed the one with the lowest `at`.
+  - A peer without `founder` that writes to a bucket nobody granted it yet becomes the founder of its own local bucket, and no longer follows a grant for that name made afterwards. With `founder` such a `put()` waits for the key and then throws `CLOUD_STORAGE_KEY_UNAVAILABLE`.
+  - A bucket key stored by an earlier release has no founder beside it. That peer reads and writes as before but sends the key to nobody until it is given `founder`, or `becomeAdmin()` is called on the peer that created the bucket.
+  - The stored founder is an identity. A creator that opens its stored bucket with a new one gets an error from `becomeAdmin()` until it passes `founder` with its own pod id.
+  - `founder` naming another peer than the stored one, while a bucket key is stored, is refused with `code: 'CLOUD_STORAGE_FOUNDER_MISMATCH'` (from `founder()`, `becomeAdmin()` and `grant()`): two buckets of the same name need a `dbName` each.
+  - `GrantLog#founder()` returns the founder as soon as it is known, also before its bootstrap record has arrived. `bootstrapAdmin()` adds no record when another founder is known, and `toJSON()` leaves out the bootstrap records of anyone but the founder.
+
+  The record and wire formats are unchanged. Earlier releases cannot open a bucket's local storage that holds a founder but no key yet.
+
+- 4dcfca9: **Breaking:** the deprecated `clawser_debug` localStorage key no longer turns on the debug log of caught errors. Set `browsermesh_debug` to `'true'` instead.
+- 7bb9128: `createMeshNode()` and `createLeanMeshNode()` take `webrtcSendBuffer: { highWaterMark, lowWaterMark?, maxQueuedBytes? }` (bytes), off by default. It is passed to the node's `WebRTCMeshManager` as `sendBuffer`, so every WebRTC connection of the node holds outgoing frames while a data channel's `bufferedAmount` is above `highWaterMark` and resumes, in order, on `bufferedamountlow`. Without the option nothing changes. It needs a `@johnhenry/browsermesh-transport` that has the `sendBuffer` option (the release after 0.13.4); an older transport ignores it.
+- 87175e7: `CloudStorage`: a peer that was granted a bucket and wrote to it before the bucket key had been delivered no longer makes a second key. `put()`, and `grant()` by a second admin, created a key whenever none was held; the real one was then refused as different, the peer could not read the bucket, and nobody else could read what it wrote. Now only the peer that created the bucket (the first `becomeAdmin()` in the grant log) creates its key. Elsewhere `put()` and `grant()` wait for the key up to `manifestWaitMs` (`put` takes it per call too, as `get` does) and then throw an `Error` with `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'`, having stored or granted nothing. `close()` ends such a wait with the same error.
+
+  **Behaviour change:** those calls used to succeed at once, so a caller that writes right after being granted access should expect the wait and the error. The peer that created the bucket, and a peer that knows of no admin for it (a local-only bucket), are unaffected. A peer that already stored a key of its own still has it; this change does not replace it.
+
+  New: `GrantLog#founder()` (also on the `onReady` API of `createGrantLogService`), the identity that created the resource, and `CloudStorageBackend#setKeyCreationGuard(fn)`, which decides whether the backend may create a key when it holds none. Without a guard a backend behaves as before.
+
+### Patch Changes
+
+- 14754a7: `CloudStorage`: a peer that was granted access to a bucket and read it before the bucket key had been delivered could never read it afterwards, and `get()` reported the key it asked for as deleted. Reading, listing or merging a bucket's manifest made the backend create a bucket key when it held none, so the granted peer made one of its own, the key it was then sent was refused as different, and every chunk failed to decrypt; `get()` reported any failed read as `CloudStorageNotFoundError` with `reason: 'deleted'`. Now only a `put` (or `exportKeyRaw()`, which `grant()` calls so that a bucket not yet written to has a key to hand over) creates a key. `get()`/`getObject()` give the key the rest of the `manifestWaitMs` wait and, if it still has not come, throw an `Error` with `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'`; a read that fails for another reason throws an `Error` with the backend's message. `reason: 'deleted'` is now only a key that was deleted. A peer that already stored a key of its own this way still has it; this change does not replace it.
+- e391d96: Documentation only, no behaviour change.
+
+  - discovery: the README says `MeshFetchRouter` answers `mesh://` and `*.mesh.local` on the app's own origin (addressing, not isolation) and points to serving an untrusted peer's site from a separate origin.
+  - apps: the README's contents list names every section.
+  - meshctl: the README no longer says both that `--wsh-relay` was run against a deployed relay and that it was not; the automated tests use the in-process relay, and the one deployed run was manual.
+  - transport: the two module rows that sat outside the API table are back in it, and the note about the root's `node` shim says it is still present in 0.13.
+  - egress: "the example below" now points at the example, which is above.
+  - apps, discovery: source comments no longer cite a file path on a development machine.
+
+- 9168059: Documentation fixes. `CapabilityToken` (primitives) does not sign or verify, and its `toJSON()` leaves `signature` out: the README and source comment no longer call it signed. apps: the torrent `authorize` example now returns `.allowed === true` (as written it denied every peer), and the README says that `createMeshNode()` in Node needs a WebRTC implementation. kernel: the README counts 9 error subclasses and describes `Clock` correctly.
+- 77c157a: Connecting again over wsh to a peer that already has a session no longer delivers that peer's messages more than once. Each `connectToPeer(podId, { wsh })` made a new view of the one wsh link and a new session for it, and every view delivers every frame, so after a second call every later message from the peer reached `onIncomingData()` listeners twice (three times after a third). A wsh session stays active while its link redials, so this was reached by simply connecting again after `peer:transport-close`; a realm member that presented its credential a second time to a host holding a newer descriptor was refused `unexpected-frame` because of it. The `wsh` adapter now hands back the transport object the peer's session already uses, so the call returns the existing session; a link closed with `disconnectPeer` still gets a new one.
+
 ## 0.30.4
 
 ### Patch Changes
