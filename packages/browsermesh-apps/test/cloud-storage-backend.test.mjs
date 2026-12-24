@@ -396,6 +396,29 @@ describe('CloudStorageBackend', () => {
     }
   })
 
+  it('setKeyCreationGuard(): a refused put stores nothing and creates no key; a key that is held is used without asking', async () => {
+    const backend = createCloudStorageBackend({ bucket: freshBucket() })
+    let asked = 0
+    backend.setKeyCreationGuard(() => { asked += 1; return false })
+    const socket = await backend.connect()
+
+    const refused = await send(socket, { op: 'put', key: 'a', data: toBase64(new Uint8Array([1])) })
+    assert.deepEqual(refused, { error: 'bucket key not available' })
+    await assert.rejects(() => backend.exportKeyRaw(), /bucket key not available/)
+    assert.equal(await backend.peekKeyRaw(), null)
+    assert.deepEqual((await backend.getManifestSnapshot()).entries, {})
+    assert.equal(asked, 2)
+
+    const delivered = crypto.getRandomValues(new Uint8Array(32))
+    await backend.importKeyRaw(delivered)
+    const stored = await send(socket, { op: 'put', key: 'a', data: toBase64(new Uint8Array([1])) })
+    assert.equal(stored.stored, true)
+    assert.deepEqual(await backend.exportKeyRaw(), delivered)
+    assert.equal(asked, 2)
+    await socket.close()
+    await backend.close()
+  })
+
   it('get for an entry whose key has not arrived says so, and is not a failed decryption', async () => {
     const writer = createCloudStorageBackend({ bucket: freshBucket() })
     const writerSocket = await writer.connect()

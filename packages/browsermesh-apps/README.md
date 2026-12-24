@@ -888,6 +888,16 @@ four attached via `attachService()` with no `network` required — behind
 writeup, including several real gaps the plan's original brief left open and
 exactly how each was resolved.
 
+A bucket has one encryption key, made by the peer that created the bucket (the
+first `becomeAdmin()` in its grant log) and delivered to the peers it grants. A
+granted peer, or a second admin, that calls `put()`, `get()` or `grant()` before
+the key has arrived waits for it up to `manifestWaitMs` (3 s by default; also a
+per-call option of `put` and `get`), then gets an `Error` with
+`code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` and nothing has been written or granted:
+try again later. A peer that has not received any grant for the bucket yet
+cannot know that it will: a `put()` there starts a separate local bucket with
+its own key, so wait until `effectiveGrants()` shows the grant.
+
 `examples/09-cloud-storage.mjs` is the full story end to end, runnable with
 plain `node`. `test/real-peer/cloud-storage.test.mjs` proves the identical
 composition over an actual WebRTC connection. **New to building a

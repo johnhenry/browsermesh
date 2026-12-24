@@ -25,6 +25,7 @@
  *
  * Ops (S3-like semantics):
  *   - put    { key, data (base64), contentType?, metadata? } -> { stored: true, key, size }
+ *                                                                | { error: 'bucket key not available' } (none held, and the guard forbids creating one)
  *   - get    { key }                                          -> { data (base64), size, contentType, metadata } | { error: 'not found' }
  *                                                                | { error: 'bucket key not available' } (the entry is here, the key is not)
  *   - delete { key }                                          -> { deleted: true }
@@ -58,6 +59,10 @@
  *   - Every chunk gets a fresh random IV (AES-GCM requires a unique IV per
  *     encryption under the same key). The IV is not secret and is stored
  *     alongside the CID in the manifest entry.
+ *   - `setKeyCreationGuard()` lets the layer that knows who created the
+ *     bucket (`cloud-storage.mjs`) forbid that first-use creation. Then an op
+ *     that needs a key this backend does not hold fails with `bucket key not
+ *     available` instead of making a second one.
  *   - `peekKeyRaw()`/`exportKeyRaw()`/`importKeyRaw()` (added for Phase E,
  *     `key-distribution.mjs`) let a caller read this backend's raw 32-byte
  *     bucket key (to hand to a newly-granted peer over Phase E's dedicated
@@ -172,6 +177,7 @@
 import { createLazyRequire } from './internal/lazy-node-require.mjs'
 import { readJsonMessage, DEFAULT_MAX_MESSAGE_BYTES } from './internal/json-message.mjs'
 import { randomUUID } from './internal/secure-id.mjs'
+import { KEY_NOT_AVAILABLE } from './internal/bucket-key-error.mjs'
 
 import { IndexedDBChunkStore, IndexedDBSyncStorage, TRANSFER_DEFAULTS } from '@johnhenry/browsermesh-sync'
 import { LWWMap } from '@johnhenry/browsermesh-primitives'
@@ -184,8 +190,6 @@ const MANIFEST_DOC_ID = 'manifest'
 
 /** Fixed document id for the single bucket-key record persisted via its own local-only `IndexedDBSyncStorage`. */
 const KEY_DOC_ID = 'bucket-key'
-/** `get`'s error when the manifest entry is here and the bucket key is not (yet). */
-const KEY_NOT_AVAILABLE = 'bucket key not available'
 
 // ---------------------------------------------------------------------------
 // Crypto helpers -- same conventions as peer-encrypted-store.mjs (Node.js
@@ -357,6 +361,9 @@ function resolveCloudStorageBackendClass() {
 
   /** @type {Uint8Array|null} 32-byte AES-256-GCM bucket key */
   #bucketKey = null
+
+  /** @type {(() => boolean)|null} see setKeyCreationGuard() */
+  #mayCreateKey = null
 
   /** @type {Promise<void>|null} in-flight readiness bootstrap, shared by concurrent callers */
   #ready = null
@@ -685,10 +692,13 @@ function resolveCloudStorageBackendClass() {
    * backend still holds none. For the paths that encrypt or hand the key
    * out.
    * @returns {Promise<void>}
+   * @throws {Error} `bucket key not available` if none is held and the guard
+   *   (`setKeyCreationGuard()`) forbids creating one.
    */
   async #ensureKey() {
     await this.#ensureReady()
     if (this.#bucketKey) return
+    if (this.#mayCreateKey && !this.#mayCreateKey()) throw new Error(KEY_NOT_AVAILABLE)
     // Set before the save's await: `peekKeyRaw()`/`importKeyRaw()` read
     // `#bucketKey` first, so a key arriving during the save is compared
     // with this one instead of being written over it.
@@ -727,6 +737,20 @@ function resolveCloudStorageBackendClass() {
   // -----------------------------------------------------------------------
 
   /**
+   * Install (or clear, passing `null`/omitting) the guard asked, each time a
+   * `put` or `exportKeyRaw()` finds no key, whether this backend may create
+   * one. Without a guard it always may (a standalone, single-peer bucket).
+   * `cloud-storage.mjs` installs one because a bucket shared by several peers
+   * must have exactly one key: a peer that is waiting for the bucket's key
+   * must not make its own. An existing key is used without asking.
+   *
+   * @param {(() => boolean)|null} [guard]
+   */
+  setKeyCreationGuard(guard) {
+    this.#mayCreateKey = typeof guard === 'function' ? guard : null
+  }
+
+  /**
    * Read the currently-persisted bucket key WITHOUT the create-if-missing
    * side effect `put` and `exportKeyRaw()` (`#ensureKey()`) have. Returns
    * `null` if this backend has never created or received a key yet.
@@ -761,6 +785,7 @@ function resolveCloudStorageBackendClass() {
    * with whatever arrives later).
    *
    * @returns {Promise<Uint8Array>}
+   * @throws {Error} if none is held and `setKeyCreationGuard()`'s guard forbids creating one.
    */
   async exportKeyRaw() {
     await this.#ensureKey()
