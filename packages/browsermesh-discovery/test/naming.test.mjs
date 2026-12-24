@@ -247,13 +247,13 @@ describe('MeshNameResolver resolve', () => {
     assert.equal(resolver.resolve('@unknown'), null);
   });
 
-  it('returns null for expired name', () => {
+  it('resolves a name before its ttl ends and returns null after', (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
     const res = new MeshNameResolver();
-    res.register('old', 'fp1', { ttl: 1 });
-    // Force time forward
-    const result = res.resolve('@old');
-    // The name was just registered so it should still be valid
-    assert.ok(result);
+    res.register('old', 'fp1', { ttl: 1000 });
+    assert.ok(res.resolve('@old'));
+    t.mock.timers.tick(1001);
+    assert.equal(res.resolve('@old'), null);
   });
 
   it('resolves mesh://alice/path', () => {
