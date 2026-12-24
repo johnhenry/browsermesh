@@ -83,7 +83,7 @@ hand-written.
 | Package | Published | Entry points | Unit tests | Real-peer tests | Real-browser tests |
 | --- | --- | --- | --- | --- | --- |
 | `browsermesh-apps` | yes | `.` `./compat` `./mesh-rpc` `./mesh-channel` `./protocol-channel` `./protocol-stream` `./protocol-roots` `./channel-advertisement` `./mesh-fetch` `./mesh-service` `./lean-node` `./peer-registry` | yes | yes | yes |
-| `browsermesh-core` | yes | `.` `./compat` | yes | yes | no |
+| `browsermesh-core` | yes | `.` `./compat` | yes | yes | yes |
 | `browsermesh-discovery` | yes | `.` | yes | no | no |
 | `browsermesh-egress` | yes | `.` `./browser` `./node` | yes | yes | yes |
 | `browsermesh-embed` | yes | `.` | yes | no | no |
@@ -96,7 +96,7 @@ hand-written.
 | `browsermesh-pod` | yes | `.` `./node-runtimes` | yes | yes | yes |
 | `browsermesh-primitives` | yes | `.` | yes | no | yes |
 | `browsermesh-priority-mux` | yes | `.` | yes | no | no |
-| `browsermesh-realm` | yes | `.` | yes | no | no |
+| `browsermesh-realm` | yes | `.` | yes | no | yes |
 | `browsermesh-sync` | yes | `.` | yes | no | yes |
 | `browsermesh-transport` | yes | `.` `./wsh` `./wsh-in-process` | yes | yes | yes |
 <!-- status-facts:end -->

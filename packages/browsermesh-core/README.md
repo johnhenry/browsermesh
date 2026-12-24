@@ -76,6 +76,33 @@ Trade-offs, accepted by decision:
 - Derived keys unlink **keys** across realms. They do not hide an IP address or what a relay sees.
 - Random identities that already exist cannot be derived, and neither can external-signer identities.
 
+## Adopting a key that already exists
+
+`MeshIdentityManager#adopt(source, label, opts?)` registers an identity without ever reading its private key. `source` is
+a `PodIdentity`, an Ed25519 `CryptoKeyPair` (the private key may be non-extractable, for example one a page generated with
+`extractable: false` and keeps in IndexedDB), or a signer `{ publicKey, sign(data) }` for a key that lives elsewhere (the
+shape `PodIdentity.fromSigner()` takes; `opts.check: true` makes one test signature).
+
+```js
+// runnable
+import { MeshIdentityManager } from '@johnhenry/browsermesh-core'
+
+const keyPair = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']) // non-extractable
+const mgr = new MeshIdentityManager()
+const { podId } = await mgr.adopt(keyPair, 'page-key')
+const signature = await mgr.sign(podId, new TextEncoder().encode('hello'))
+console.log(podId.length, signature.length) // 43 64
+
+try { await mgr.export(podId) } catch (err) { console.log(err.code) } // IDENTITY_NOT_EXPORTABLE
+```
+
+The pod id is derived from the public key; a `PodIdentity` whose `podId` does not match its key is refused, and adopting a
+pod id the manager already holds returns the identity it holds. An adopted identity signs like any other and can be the
+node's identity (`createMeshNode({ identityManager, identity: { podId } })`). Where the private key cannot be read (a
+non-extractable key, a signer, a derived realm identity), `export(podId)` throws `IdentityNotExportableError`
+(`code: 'IDENTITY_NOT_EXPORTABLE'`) and `save()` skips the identity (logged as `identity:save:skipped`): keep the key pair
+or the signer yourself and adopt it again after a reload.
+
 ## Verifying key links and capabilities from peers
 
 - `MeshKeyring#verifyCryptoChain(from, to, getPublicKey)` requires every link

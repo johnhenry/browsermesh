@@ -21,11 +21,26 @@ export interface SignalingTransport {
   close?(): Promise<void> | void
 }
 
+/** A signer whose private key this page does not hold: the raw 32-byte Ed25519 public key (or a public `CryptoKey`) and a function returning the 64-byte signature. */
+export interface EgressIdentitySigner {
+  publicKey: Uint8Array | CryptoKey
+  sign(data: Uint8Array): Uint8Array | Promise<Uint8Array>
+}
+
+export type EgressNodeIdentity =
+  | { privateKeyJwk: object; label?: string }
+  | { keyPair: CryptoKeyPair; label?: string }
+  | { signer: EgressIdentitySigner; label?: string }
+
 export interface EgressNodeOptions {
   /** The signalling server's WebSocket URL (`ws://` or `wss://`), or a ready transport. */
   signaling: string | SignalingTransport
-  /** An identity to restore (the key `identityManager.export(podId)` gave); a new one when absent. */
-  identity?: { privateKeyJwk: object; label?: string }
+  /**
+   * The identity to run under; a new one when absent. One of: `privateKeyJwk` (the key `identityManager.export(podId)` gave),
+   * `keyPair` (an Ed25519 `CryptoKeyPair` whose private key may be non-extractable) or `signer` (the key lives elsewhere).
+   * With a non-extractable `keyPair` or a `signer`, `identityManager.export(podId)` throws.
+   */
+  identity?: EgressNodeIdentity
   label?: string
   /** Merged with the defaults (none); `[]` means none at all. Add TURN servers here for a provider behind a strict NAT. */
   iceServers?: Array<{ urls: string | string[]; username?: string; credential?: string }>

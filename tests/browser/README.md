@@ -98,6 +98,10 @@ Locally you may point Playwright at a browser you already have with
   lists only `127.0.0.1`) refuses another loopback address, the metadata address and a private one **even with a grant**,
   and refuses a redirect to the metadata address; the mail ports and a wildcard grant stay refused; a revocation takes
   effect on the next request, and a page that cancels a big body stops the destination.
+- The full node in a page (`realm-node.spec.mjs`, #479): `createMeshNode` from the apps package root, which no other
+  spec loads, boots under the strict policy with the `realm` option (the realm package imported lazily, the signed
+  descriptor made in the test process and handed in as text) and `node.realm` holds the descriptor; without the option
+  the realm package is never fetched. Joining a realm from a page is not covered yet (the later slices of #479).
 - Examples 01, 02 and 05 unmodified in a page (their own transports stay
   simulated).
 - The packages load and run under the strict policy above.

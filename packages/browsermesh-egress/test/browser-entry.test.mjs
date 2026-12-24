@@ -75,6 +75,55 @@ describe('createEgressNode', () => {
     assert.notEqual(third.podId, first.podId)
   })
 
+  // #484: a page can keep its pod key non-extractable (a CryptoKey in IndexedDB), or hand in a signer.
+  it('runs under a non-extractable key pair it was given: the pod id of that key, it signs, and the key cannot be exported', async () => {
+    const keyPair = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
+    assert.equal(keyPair.privateKey.extractable, false)
+    const raw = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey))
+    const expected = Buffer.from(await crypto.subtle.digest('SHA-256', raw)).toString('base64url')
+
+    const n = await made({ identity: { keyPair } })
+    assert.equal(n.podId, expected)
+    assert.equal(n.node.podId, expected)
+    assert.equal(n.identityManager.size, 1, 'no second identity was made')
+
+    const data = new TextEncoder().encode('signed by the page key')
+    const sig = await n.identityManager.sign(n.podId, data)
+    assert.equal(await crypto.subtle.verify('Ed25519', keyPair.publicKey, sig, data), true)
+    const viaNode = await n.node.wallet.sign(n.podId, data)
+    assert.equal(await crypto.subtle.verify('Ed25519', keyPair.publicKey, viaNode, data), true)
+
+    await assert.rejects(n.identityManager.export(n.podId), (e) => e.code === 'IDENTITY_NOT_EXPORTABLE' && /cannot be exported/.test(e.message))
+    const again = await made({ identity: { keyPair } })
+    assert.equal(again.podId, n.podId, 'the same key pair gives the same pod id on the next load')
+  })
+
+  it('runs under a signer it was given: every signature goes through it', async () => {
+    const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
+    const publicKey = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))
+    let calls = 0
+    const signer = { publicKey, sign: async (data) => { calls++; return new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, data)) } }
+
+    const n = await made({ identity: { signer, label: 'vault' } })
+    assert.equal(n.podId, Buffer.from(await crypto.subtle.digest('SHA-256', publicKey)).toString('base64url'))
+    assert.equal(n.identityManager.get(n.podId).label, 'vault')
+    const before = calls
+    const data = new TextEncoder().encode('signed by the signer')
+    const sig = await n.identityManager.sign(n.podId, data)
+    assert.equal(calls, before + 1)
+    assert.equal(await crypto.subtle.verify('Ed25519', pair.publicKey, sig, data), true)
+    await assert.rejects(n.identityManager.export(n.podId), (e) => e.code === 'IDENTITY_NOT_EXPORTABLE')
+  })
+
+  it('takes one form of identity, not two, and says which were given', async () => {
+    const keyPair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])
+    const privateKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.privateKey)
+    await assert.rejects(createEgressNode({ signaling: quiet(), identity: { keyPair, privateKeyJwk } }), /one of privateKeyJwk, keyPair and signer, not privateKeyJwk and keyPair/)
+    await assert.rejects(createEgressNode({ signaling: quiet(), identity: { keyPair: { publicKey: keyPair.publicKey } } }), TypeError)
+    // Unchanged: an identity with no key in it is import()'s to refuse.
+    await assert.rejects(createEgressNode({ signaling: quiet(), identity: {} }), /privateKeyJwk must be a valid JWK object/)
+  })
+
   it('refuses a signalling that is neither a URL nor a transport', async () => {
     for (const bad of [undefined, null, 5, {}, { send() {} }]) await assert.rejects(createEgressNode({ signaling: bad }), TypeError)
   })

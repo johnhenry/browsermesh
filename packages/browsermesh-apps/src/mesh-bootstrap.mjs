@@ -386,6 +386,11 @@ import { registerOrchestratorTools } from './mesh-orchestrator-tools.mjs'
  *   transport older than 0.6.0: this node still proves itself, but accepts a peer that never does (what such a
  *   peer sends is then delivered unverified). A proof that is sent and does not verify still closes the connection.
  * @param {number} [options.webrtcBindingTimeoutMs] - How long to wait for the peer's proof (default 10000).
+ * @param {{ highWaterMark: number, lowWaterMark?: number, maxQueuedBytes?: number }} [options.webrtcSendBuffer] - Off unless
+ *   given. Passed to the node's `WebRTCMeshManager` as `sendBuffer`, so every WebRTC connection holds outgoing frames
+ *   while a data channel's `bufferedAmount` is above `highWaterMark` (bytes) and resumes, in order, on `bufferedamountlow`
+ *   (`lowWaterMark`, default 0). Needs a `@johnhenry/browsermesh-transport` that has the `sendBuffer` option; an older one
+ *   ignores it. Without it nothing changes: every frame goes straight to `RTCDataChannel.send()`.
  * @param {object} [options.admission] - Opt in to link admission (`docs/design/link-admission.md`): `{ decide, handler,
  *   maxRestricted = 8, deadlineMs = 10000, maxFrameBytes = 16384, onEvent }` as for `createLinkAdmission()`, or a seam it built.
  *   Inbound WebRTC sessions are then asked of `decide({ peerKey, transport: 'webrtc', proven })` before they are adopted
@@ -879,6 +884,7 @@ export async function createMeshNode(options = {}) {
     webrtcIdentityBinding = true,
     webrtcAllowUnboundPeers = false,
     webrtcBindingTimeoutMs,
+    webrtcSendBuffer,
     enableAudit = false,
     auditChain: providedAuditChain,
     auditChainId,
@@ -1099,6 +1105,7 @@ export async function createMeshNode(options = {}) {
       requirePeerBinding: !webrtcAllowUnboundPeers,
       bindingTimeoutMs: webrtcBindingTimeoutMs,
     } : {}),
+    ...(webrtcSendBuffer !== undefined && webrtcSendBuffer !== null ? { sendBuffer: webrtcSendBuffer } : {}),
   })
   const signaling = new MeshSignalingChannel({ localPodId: podId, transport: effectiveSignalingTransport, onLog })
   await signaling.open()

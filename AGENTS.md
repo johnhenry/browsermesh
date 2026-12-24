@@ -97,6 +97,12 @@ patch changeset (`npm run changeset`) for each package whose README or metadata 
   `packages/browsermesh-transport/test/real-peer/` or
   `packages/browsermesh-apps`'s real-peer suite, run `test:real-peer`
   directly rather than relying on the default `npm test`.
+  Whether the stall is still there with `node-datachannel` 0.33.4 is being
+  measured (#495): the `Real-peer load measurement` workflow
+  (`.github/workflows/real-peer-load.yml`) is started by hand from the
+  Actions tab and runs `scripts/real-peer-load.mjs` on a hosted runner. The
+  bar for shortening the timeouts or revisiting the serialisation is zero
+  failures and zero stalls in 40 runs per condition.
 - **`REQUIRE_REAL_PEER=1`** makes a missing `node-datachannel` native binding
   fail loudly instead of silently skipping the real-peer suite. CI sets it —
   a skipped suite reports success, which hides a broken install.

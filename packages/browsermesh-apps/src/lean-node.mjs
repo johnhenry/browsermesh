@@ -9,8 +9,8 @@
  *   -> `WebRTCMeshManager` + `MeshSignalingChannel` -> `MeshTransportNegotiator` with the `webrtc` adapter -> `PeerNode`
  *
  * It takes the options of `createMeshNode` that mean the same thing here (`label`, `identityManager`, `signalingTransport`,
- * `iceServers`, `webrtcIdentityBinding`, `webrtcAllowUnboundPeers`, `webrtcBindingTimeoutMs`, `maxHalfOpenInbound`,
- * `halfOpenTimeoutMs`, `capabilities`, `skipBoot`, `onLog`) and returns the same kind of node (`podId`, `registry`, `connectToPeer`,
+ * `iceServers`, `webrtcIdentityBinding`, `webrtcAllowUnboundPeers`, `webrtcBindingTimeoutMs`, `webrtcSendBuffer`,
+ * `maxHalfOpenInbound`, `halfOpenTimeoutMs`, `capabilities`, `skipBoot`, `onLog`) and returns the same kind of node (`podId`, `registry`, `connectToPeer`,
  * `sendTo`, `shutdown`, plus `meshManager`, `signaling` and `transportNegotiator`). Services are attached the usual way:
  * `attachService(node, undefined, createMeshProtocolService())`, both exported here so one import line reaches everything a
  * consumer of a layered protocol needs.
@@ -44,6 +44,8 @@ export { attachService, createMeshProtocolService, PeerRegistry, PeerNode, MeshI
  * @param {boolean} [options.webrtcIdentityBinding=true] - each side proves its pod key over the DTLS fingerprints (see `createMeshNode`)
  * @param {boolean} [options.webrtcAllowUnboundPeers=false]
  * @param {number} [options.webrtcBindingTimeoutMs]
+ * @param {{ highWaterMark: number, lowWaterMark?: number, maxQueuedBytes?: number }} [options.webrtcSendBuffer] - off unless given:
+ *   the `sendBuffer` option of the node's `WebRTCMeshManager` (hold frames above a `bufferedAmount` high-water mark; see `createMeshNode`)
  * @param {number} [options.maxHalfOpenInbound]
  * @param {number} [options.halfOpenTimeoutMs]
  * @param {string[]} [options.capabilities]
@@ -60,6 +62,7 @@ export async function createLeanMeshNode(options = {}) {
     webrtcIdentityBinding = true,
     webrtcAllowUnboundPeers = false,
     webrtcBindingTimeoutMs,
+    webrtcSendBuffer,
     maxHalfOpenInbound,
     halfOpenTimeoutMs,
     capabilities = [],
@@ -100,6 +103,7 @@ export async function createLeanMeshNode(options = {}) {
     iceServers: mergeIceServers(iceServers),
     onLog,
     ...(bindingIdentity ? { identity: bindingIdentity, requirePeerBinding: !webrtcAllowUnboundPeers, bindingTimeoutMs: webrtcBindingTimeoutMs } : {}),
+    ...(webrtcSendBuffer !== undefined && webrtcSendBuffer !== null ? { sendBuffer: webrtcSendBuffer } : {}),
   })
   const signaling = new MeshSignalingChannel({ localPodId: podId, transport: signalingTransport, onLog })
   await signaling.open()
