@@ -367,6 +367,18 @@ export class CloudStorage {
   /** @type {boolean} The bucket key is known to be held here. It is never dropped again. */
   #keyHeld = false
 
+  /** @type {boolean} close() was called: nothing is delivered any more, so a wait for the key ends. */
+  #closed = false
+
+  /** @type {Promise<Uint8Array|null>|null} The key lookup in flight, shared by every call that waits. */
+  #keyLookup = null
+
+  /** Number of `put()` calls that are waiting for the key to be delivered. */
+  #putsWaiting = 0
+
+  /** @type {Set<Function>} Called once, when a `put()` starts to wait -- see `list()`. */
+  #onPutWaits = new Set()
+
   /** Keeps `put()`/`delete()` in call order while a `put()` waits for the key. */
   #writeOrder = createCallOrder()
 
@@ -640,17 +652,32 @@ export class CloudStorage {
    * @throws {Error} `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` at the deadline.
    */
   async #awaitBucketKey(op, deadline, { orCreatable = false } = {}) {
-    while (!this.#keyHeld && !(orCreatable && this.#mayCreateKey())) {
-      if (await this.#backend.peekKeyRaw()) {
-        this.#keyHeld = true
-        return
+    let counted = false
+    try {
+      while (!this.#keyHeld && !(orCreatable && this.#mayCreateKey())) {
+        this.#keyLookup ??= this.#backend.peekKeyRaw().finally(() => { this.#keyLookup = null })
+        if (await this.#keyLookup) {
+          this.#keyHeld = true
+          return
+        }
+        // Written so that a deadline that is not a number ends the wait too.
+        if (this.#closed || !(Date.now() < deadline)) {
+          const err = new Error(this.#closed
+            ? `CloudStorage.${op}: closed before the key for bucket '${this.#bucket}' was delivered to this peer`
+            : `CloudStorage.${op}: the key for bucket '${this.#bucket}' has not been delivered to this peer yet`)
+          err.code = 'CLOUD_STORAGE_KEY_UNAVAILABLE'
+          throw err
+        }
+        if (op === 'put' && !counted) {
+          counted = true
+          this.#putsWaiting += 1
+          for (const cb of this.#onPutWaits) cb()
+          this.#onPutWaits.clear()
+        }
+        await new Promise((r) => setTimeout(r, MANIFEST_POLL_INTERVAL_MS))
       }
-      if (Date.now() >= deadline) {
-        const err = new Error(`CloudStorage.${op}: the key for bucket '${this.#bucket}' has not been delivered to this peer yet`)
-        err.code = 'CLOUD_STORAGE_KEY_UNAVAILABLE'
-        throw err
-      }
-      await new Promise((r) => setTimeout(r, MANIFEST_POLL_INTERVAL_MS))
+    } finally {
+      if (counted) this.#putsWaiting -= 1
     }
   }
 
@@ -690,8 +717,12 @@ export class CloudStorage {
       contentType: opts.contentType ?? null,
       metadata: opts.metadata ?? {},
     }
-    const deadline = Date.now() + (opts.manifestWaitMs ?? this.#manifestWaitMs)
+    const deadline = Date.now() + Number(opts.manifestWaitMs ?? this.#manifestWaitMs)
+    // Each put() waits for the key from the moment it is called, not from its
+    // turn: one queued behind a longer wait still ends at its own deadline.
+    const keyWait = this.#keyHeld ? null : this.#awaitBucketKey('put', deadline, { orCreatable: true })
     const write = async () => {
+      if (keyWait) await keyWait
       while (true) {
         if (!this.#keyHeld) await this.#awaitBucketKey('put', deadline, { orCreatable: true })
         const answer = await this.#sendCommand(cmd)
@@ -701,7 +732,12 @@ export class CloudStorage {
         if (answer.error !== KEY_NOT_AVAILABLE) return answer
       }
     }
-    const res = await this.#writeOrder(write, this.#keyHeld)
+    const turn = this.#writeOrder(write, this.#keyHeld)
+    if (keyWait) {
+      turn.catch(() => {}) // if the wait fails, it is reported from here instead
+      await keyWait
+    }
+    const res = await turn
     if (res.error) throw new Error(`CloudStorage.put: ${res.error}`)
     const durability = res.durability === 'replicated' ? 'replicated' : 'local-only'
     this.#events.emit('cloud-storage:put-completed', { bucket: this.#bucket, key: res.key, size: res.size, durability })
@@ -861,12 +897,25 @@ export class CloudStorage {
    * local manifest state at call time -- eventually consistent with other
    * peers, exactly like real S3 listing, with no special wait (unlike
    * `get()`; see module doc comment, point 2 -- listing has no single key
-   * whose absence is ambiguous the way `get()` does).
+   * whose absence is ambiguous the way `get()` does). It includes the
+   * `put()`s and `delete()`s this instance was asked for before it, awaited or
+   * not, but does not wait with a `put()` that waits for the bucket key.
    * @param {string} [prefix='']
    * @returns {Promise<Array<{key: string, size: number, updatedAt: number}>>}
    */
   async list(prefix = '') {
-    const res = await this.#sendCommand({ op: 'list', prefix })
+    const res = await new Promise((resolve, reject) => {
+      let sent = null
+      const send = () => {
+        this.#onPutWaits.delete(send)
+        sent ??= this.#sendCommand({ op: 'list', prefix })
+        sent.then(resolve, reject)
+        return sent
+      }
+      this.#writeOrder(send, true).catch(() => {})
+      if (this.#putsWaiting > 0) send()
+      else if (!sent) this.#onPutWaits.add(send)
+    })
     if (res.error) throw new Error(`CloudStorage.list: ${res.error}`)
     return res.keys
   }
@@ -992,6 +1041,7 @@ export class CloudStorage {
    * @returns {Promise<void>}
    */
   async close() {
+    this.#closed = true
     if (this.#socket) {
       await this.#socket.close().catch(() => {})
       this.#socket = null

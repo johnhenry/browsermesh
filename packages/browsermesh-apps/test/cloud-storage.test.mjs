@@ -455,6 +455,55 @@ describe('CloudStorage: a granted peer writes before the bucket key arrives', ()
     }
   })
 
+  it('a put() ends at its own deadline, also when it is queued behind one that waits longer', async () => {
+    const { bus, storeA, storeB } = await lateKey({ manifestWaitMs: 5000 })
+    try {
+      const long = storeB.put('long.txt', 'x')
+      const start = Date.now()
+      await assert.rejects(() => storeB.put('short.txt', 'x', { manifestWaitMs: 50 }), keyUnavailable)
+      assert.ok(Date.now() - start < 2000, `took ${Date.now() - start} ms`)
+      // A wait that is not a number does not wait forever.
+      await assert.rejects(() => storeB.put('nan.txt', 'x', { manifestWaitMs: NaN }), keyUnavailable)
+      await assert.rejects(() => storeB.put('text.txt', 'x', { manifestWaitMs: '50' }), keyUnavailable)
+      const after = storeB.put('after.txt', 'x')
+      bus.release()
+      await Promise.all([long, after])
+      assert.deepEqual((await storeB.list()).map((e) => e.key).sort(), ['after.txt', 'from-alice.txt', 'long.txt'])
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
+  it('close() ends a wait for the key', async () => {
+    const { storeA, storeB } = await lateKey({ manifestWaitMs: 60_000 })
+    const waiting = Promise.all(['put', 'grant'].map((op) => assert.rejects(() => storeB[op]('x', 'read'), keyUnavailable)))
+    await new Promise((r) => setTimeout(r, 40))
+    await storeB.close()
+    await waiting
+    await storeA.close()
+  })
+
+  it('list() includes writes asked for before it, awaited or not, on a new bucket and on a reopened one', async () => {
+    const alice = await createPeer('alice')
+    const dbName = freshDbName('alice')
+    const open = () => new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(alice), dbName })
+    const keys = (entries) => entries.map((e) => e.key).sort()
+    let store = open()
+    const first = [store.put('a', '1'), store.put('b', '1'), store.delete('a')]
+    const listed = store.list()
+    const later = store.put('c', '1')
+    assert.deepEqual(keys(await listed), ['b'])
+    await Promise.all([...first, later])
+    await store.close()
+
+    store = open()
+    const write = store.put('d', '1')
+    assert.deepEqual(keys(await store.list()), ['b', 'c', 'd'])
+    await write
+    await store.close()
+  })
+
   it('without a grant nothing waits: a bucket of its own is written at once, and grant() by a non-admin is refused at once', async () => {
     const bus = createBus()
     const carol = await createPeer('carol')
