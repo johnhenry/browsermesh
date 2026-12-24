@@ -82,7 +82,8 @@
  *   - A record whose `scope` is this resource's admin scope
  *     (`<resource>:admin`), `action: 'grant'`, and `signedBy === pubKey`
  *     (self-signed) is treated as a BOOTSTRAP record -- applied
- *     unconditionally -- ONLY while `adminSet` is still empty. This is the
+ *     unconditionally -- ONLY while `adminSet` is still empty, and only if
+ *     `pubKey` is the resource's founder (see "Founder" below). This is the
  *     one and only door into the admin set from nothing; see "Admin
  *     bootstrapping" below for why this is safe against forgery.
  *   - Every other record is applied (i.e. affects `adminSet` if it's an
@@ -121,7 +122,10 @@
  * recomputed after the fact. Revoking what a since-demoted admin granted
  * requires an explicit revoke record for those specific scopes. This
  * mirrors `PeerRegistry`'s own capability-token model, where a granted
- * token lives until it is itself explicitly revoked.
+ * token lives until it is itself explicitly revoked. It also means that
+ * revoking `admin` relies on the revoked identity's own `at` values: this
+ * record format holds nothing that shows which records a revoke had seen. To
+ * cut off an admin that is no longer trusted, create a new resource.
  *
  * ---------------------------------------------------------------------------
  * Concurrent grant+revoke of the same scope: "sensible" is defined here as
@@ -141,19 +145,33 @@
  * to itself (`signedBy === pubKey === `the local identity`). This is the
  * only record type the replay algorithm ever admits with no pre-existing
  * admin, and only takes effect while `adminSet` is still empty at its
- * position in the deterministic order -- so a forged self-signed
- * admin-grant produced by an attacker AFTER a real bootstrap record already
- * exists earlier in the merged log's order is correctly rejected (adminSet
- * is non-empty by the time the forged record is reached, and the attacker's
- * `signedBy` is not in it). The one sharp edge, stated plainly rather than
- * silently assumed away: if two peers each believe they are the first to
- * create the *same* resource id, whichever self-signed bootstrap record
- * sorts first in the deterministic order (lowest `at`, then the tiebreakers
- * above) wins sole admin status -- exactly the same "earliest write wins"
- * exposure the plan already accepts for `LWWMap`, not a new one introduced
- * here. Callers minting resource ids should make collisions practically
- * impossible (e.g. include a random/content-addressed component), the same
- * way this family already expects of any globally-shared identifier.
+ * position in the deterministic order.
+ *
+ * Founder: a self-signed bootstrap proves who signed it, not who created the
+ * resource, and its `at` is the signer's own claim. So a log takes a
+ * bootstrap from one identity only, the founder, whatever the `at` of any
+ * other. The founder is, in this order:
+ *
+ *   1. the `founder` option, if given. This is the only form that does not
+ *      depend on who is heard first: the creator passes its own podId, and
+ *      every other peer the podId it was given together with the resource
+ *      name (in the invite, over whatever channel that came through);
+ *   2. the one kept in `founderStore` from an earlier run;
+ *   3. otherwise the first bootstrap to take effect here, the local
+ *      `bootstrapAdmin()` or one received from a peer (if one merge brings
+ *      several, the first in the deterministic order).
+ *
+ * Once set it is kept: no record received later replaces it. It is written to
+ * `founderStore` before anything it authorizes takes effect. Only an explicit
+ * `founder` option replaces a stored one (logged as
+ * `grant-log:founder-replaced`). Bootstraps of any other identity never take
+ * effect and are left out of `toJSON()`, so they are not passed on to a peer
+ * that has no founder yet.
+ *
+ * Two peers that each bootstrap the same resource id before they meet each
+ * keep themselves as founder and do not follow each other. Callers minting
+ * resource ids should make collisions practically impossible (e.g. include a
+ * random component), as for any globally-shared identifier.
  *
  * ---------------------------------------------------------------------------
  * Replay-diffing strategy into `PeerRegistry` (point 3's "real correctness
@@ -327,6 +345,18 @@ export class GrantLog {
   /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null}} Last replayed snapshot. */
   #effective = { admins: new Set(), grants: new Map(), founder: null }
 
+  /** @type {string|null} The only identity whose bootstrap counts, once known -- see "Founder" in the module doc comment. */
+  #founder = null
+
+  /** @type {{load: () => Promise<string|null|undefined>, save: (podId: string) => Promise<void>}|null} */
+  #founderStore = null
+
+  /** The founder is already in `#founderStore` (or there is no store). */
+  #founderSaved = true
+
+  /** @type {Promise<void>|null} see ready() */
+  #ready = null
+
   /**
    * The largest `at` this instance has ever issued locally. `Date.now()`'s
    * millisecond resolution means two records built back-to-back from the
@@ -363,8 +393,14 @@ export class GrantLog {
    * @param {(change: {pubKey: string, before: Set<string>, after: Set<string>,
    *   added: string[], removed: string[]}) => void} [opts.onGrantChange] - See
    *   the module doc comment's "Change notification" section.
+   * @param {string} [opts.founder] - podId of the peer that created the
+   *   resource. Recommended on every peer, the creator included -- see the
+   *   module doc comment's "Founder" section.
+   * @param {{load: () => Promise<string|null|undefined>, save: (podId: string) => Promise<void>}} [opts.founderStore] -
+   *   Where the founder is kept between runs. Without one, and without
+   *   `founder`, a restarted peer learns it again from the first log it gets.
    */
-  constructor({ resource, localPodId, wallet, registry, onLog, onGrantChange } = {}) {
+  constructor({ resource, localPodId, wallet, registry, onLog, onGrantChange, founder, founderStore } = {}) {
     if (!resource || typeof resource !== 'string') {
       throw new Error('GrantLog: resource is required and must be a non-empty string')
     }
@@ -378,6 +414,12 @@ export class GrantLog {
     if (!registry || typeof registry.grantCapabilities !== 'function' || typeof registry.revokeCapabilities !== 'function') {
       throw new Error('GrantLog: registry is required and must provide grantCapabilities()/revokeCapabilities()')
     }
+    if (founder !== undefined && founder !== null && (typeof founder !== 'string' || !founder)) {
+      throw new Error('GrantLog: founder must be a non-empty string')
+    }
+    if (founderStore && (typeof founderStore.load !== 'function' || typeof founderStore.save !== 'function')) {
+      throw new Error('GrantLog: founderStore must provide load() and save()')
+    }
 
     this.#verifyWallet = guardVerifyMethod(wallet, 'GrantLog wallet.verify')
     this.#resource = resource
@@ -386,6 +428,9 @@ export class GrantLog {
     this.#registry = registry
     this.#onLog = onLog || (() => {})
     this.#onGrantChange = typeof onGrantChange === 'function' ? onGrantChange : null
+    this.#founder = founder ?? null
+    this.#founderStore = founderStore || null
+    this.#founderSaved = !this.#founderStore
   }
 
   /** @returns {string} */
@@ -396,6 +441,57 @@ export class GrantLog {
   /** @returns {string} The reserved admin scope for this resource (`<resource>:admin`). */
   get adminScope() {
     return scopeFor(this.#resource, ADMIN_ACTION)
+  }
+
+  // -----------------------------------------------------------------------
+  // Founder (see the module doc comment's "Founder" section)
+  // -----------------------------------------------------------------------
+
+  /**
+   * Resolves once the founder kept in `founderStore` has been read. Every
+   * method that changes the log waits for this itself. Rejects if the store
+   * cannot be read; the next call tries again.
+   * @returns {Promise<void>}
+   */
+  ready() {
+    this.#ready ??= this.#loadFounder().catch((err) => {
+      this.#ready = null
+      throw err
+    })
+    return this.#ready
+  }
+
+  async #loadFounder() {
+    if (!this.#founderStore) return
+    const stored = await this.#founderStore.load()
+    if (stored) {
+      if (this.#founder !== null && this.#founder !== stored) {
+        this.#onLog('grant-log:founder-replaced', { resource: this.#resource, stored, founder: this.#founder })
+      } else {
+        this.#founder = stored
+        this.#founderSaved = true
+      }
+    }
+    await this.#saveFounder()
+  }
+
+  async #saveFounder() {
+    if (this.#founder === null || this.#founderSaved) return
+    await this.#founderStore.save(this.#founder)
+    this.#founderSaved = true
+  }
+
+  /**
+   * Keep `podId` as the founder if none is known yet.
+   * @param {string} podId
+   * @returns {Promise<string>} The founder, which is another identity if one was known.
+   */
+  async claimFounder(podId) {
+    if (!podId || typeof podId !== 'string') throw new Error('GrantLog: podId is required and must be a non-empty string')
+    await this.ready()
+    this.#founder ??= podId
+    await this.#saveFounder()
+    return this.#founder
   }
 
   // -----------------------------------------------------------------------
@@ -487,6 +583,7 @@ export class GrantLog {
     const list = Array.isArray(actions) ? actions : [actions]
     if (list.length === 0) throw new Error('GrantLog: at least one action is required')
 
+    await this.ready()
     const adminPodId = signedByPodId || this.#localPodId
     this.#assertCanAdminister(adminPodId, false)
 
@@ -502,15 +599,20 @@ export class GrantLog {
    * Seed this resource's admin scope with a self-signed record for
    * `pubKey` (defaults to `localPodId`). Only ever takes effect (during
    * replay, on every peer) while no admin yet exists for this resource --
-   * see the module doc comment's "Admin bootstrapping" section. Safe to
-   * call even if an admin already exists (the resulting record simply
-   * never becomes effective anywhere), but callers should only invoke this
-   * when actually creating a brand-new resource, not on every re-attach.
+   * see the module doc comment's "Admin bootstrapping" section. Does nothing
+   * if another identity is known to be the founder. Callers should only
+   * invoke this when actually creating a brand-new resource, not on every
+   * re-attach.
    *
    * @param {string} [pubKey]
    * @returns {Promise<void>}
    */
   async bootstrapAdmin(pubKey = this.#localPodId) {
+    await this.ready()
+    if (this.#founder !== null && this.#founder !== pubKey) {
+      this.#onLog('grant-log:bootstrap-ignored', { resource: this.#resource, pubKey, founder: this.#founder })
+      return
+    }
     const record = await this.#buildRecord({
       pubKey,
       scope: this.adminScope,
@@ -605,6 +707,7 @@ export class GrantLog {
       acceptedElements.push(entry)
     }
 
+    await this.ready()
     const remoteSet = ORSet.fromJSON({ elements: acceptedElements, tombstones: [] })
     this.#orSet = this.#orSet.merge(remoteSet)
     await this.#replay()
@@ -653,7 +756,8 @@ export class GrantLog {
     for (const record of records) {
       const { pubKey, scope, action, signedBy } = record
       const isAdminScope = scope === adminScope
-      const isBootstrap = isAdminScope && adminSet.size === 0 && action === 'grant' && signedBy === pubKey
+      const isBootstrap = isAdminScope && adminSet.size === 0 && action === 'grant' && signedBy === pubKey &&
+        (this.#founder === null || pubKey === this.#founder)
       const authorized = isBootstrap || adminSet.has(signedBy)
       if (!authorized) continue
       if (isBootstrap && founder === null) founder = pubKey
@@ -689,8 +793,14 @@ export class GrantLog {
    * ONLY for scopes that actually appeared/disappeared for each pubKey --
    * see the module doc comment's replay-diffing section for why this is
    * not just "revoke everything, re-grant the fresh set".
+   *
+   * If this is the first time a bootstrap takes effect, its signer is kept as
+   * the founder, and stored, before anything is granted.
    */
   async #replay() {
+    this.#founder ??= this.#computeEffective().founder
+    await this.#saveFounder()
+    // No await from here on: two replays must not interleave.
     const next = this.#computeEffective()
     const prevGrants = this.#effective.grants
 
@@ -728,19 +838,27 @@ export class GrantLog {
   }
 
   /**
-   * The identity whose bootstrap record is the first to take effect: the one
-   * that created this resource. It stays the founder if its admin scope is
-   * later revoked. `null` while this log holds no effective bootstrap, that
-   * is, while this peer knows of no admin.
+   * The identity that created this resource, as far as this peer knows -- see
+   * the module doc comment's "Founder" section. It stays the founder if its
+   * admin scope is later revoked. `null` while none is known; one kept in
+   * `founderStore` is known once `ready()` has resolved.
    * @returns {string|null}
    */
   founder() {
-    return this.#effective.founder
+    return this.#founder
   }
 
-  /** @returns {object} The underlying `ORSet`'s serialized state, for wire transmission. */
+  /**
+   * @returns {object} The underlying `ORSet`'s serialized state, for wire
+   *   transmission, without the bootstrap records of anyone but the founder
+   *   (they have no effect on any replay that has this founder).
+   */
   toJSON() {
-    return this.#orSet.toJSON()
+    const json = this.#orSet.toJSON()
+    if (this.#founder === null) return json
+    const isOthersBootstrap = ({ pubKey, scope, action, signedBy }) =>
+      scope === this.adminScope && action === 'grant' && signedBy === pubKey && pubKey !== this.#founder
+    return { ...json, elements: json.elements.filter(({ element }) => !isOthersBootstrap(JSON.parse(element))) }
   }
 }
 
@@ -779,7 +897,8 @@ export class GrantLog {
  * @param {string} [opts.envelopeType='grant-log']
  * @param {(api: {resource: string, grant: Function, revoke: Function,
  *   bootstrapAdmin: Function, syncWith: Function, effective: Function,
- *   founder: Function, toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
+ *   founder: Function, claimFounder: Function, ready: Function,
+ *   toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
  *   inside `attach()` with the service's public API. This is the only way
  *   to get a handle back to call `grant()`/`bootstrapAdmin()`/etc. later
  *   (see the friction note above).
@@ -789,9 +908,12 @@ export class GrantLog {
  *   Forwarded to `GrantLog`'s constructor. See that module's doc comment's
  *   "Change notification" section -- this is Phase E's (`key-distribution.mjs`)
  *   hook into "a pubKey just gained some capability on this resource".
+ * @param {string} [opts.founder] - podId of the peer that created the
+ *   resource; see `GrantLog`.
+ * @param {{load: Function, save: Function}} [opts.founderStore] - See `GrantLog`.
  * @returns {import('./mesh-service.mjs').MeshService}
  */
-export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOPE_TYPE, onReady, onLog, onGrantChange } = {}) {
+export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOPE_TYPE, onReady, onLog, onGrantChange, founder, founderStore } = {}) {
   if (!resource || typeof resource !== 'string') {
     throw new Error('createGrantLogService: resource is required and must be a non-empty string')
   }
@@ -806,6 +928,8 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         wallet: peerNode.wallet,
         registry: ctx.registry,
         onLog,
+        founder,
+        founderStore,
         // Wrap the caller-supplied onGrantChange (if any) so Phase E's
         // key-distribution wiring keeps working unmodified, while also
         // publishing this file's own curated ctx.emit() vocabulary -- see
@@ -847,6 +971,8 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         syncWith,
         effective: () => grantLog.effective(),
         founder: () => grantLog.founder(),
+        claimFounder: (podId) => grantLog.claimFounder(podId),
+        ready: () => grantLog.ready(),
         toJSON: () => grantLog.toJSON(),
       }
 

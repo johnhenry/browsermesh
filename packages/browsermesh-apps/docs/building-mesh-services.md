@@ -244,6 +244,13 @@ itself needs zero modification — the whole point of this pattern is that the
 already-proven local enforcement primitive gets reused untouched; only the
 *propagation* of the decision that feeds it is new.
 
+The first admin comes from a self-signed bootstrap record, and only the one of
+the resource's **founder** counts. Take a `founder` option in your own service
+and pass it to `createGrantLogService({ resource, founder, founderStore })`, and
+have the creator hand it out with the resource name. Without it the log keeps
+the first founder it learns of. `founderStore` (`{ load, save }`) keeps it
+between runs; store it wherever the state it protects is stored.
+
 Scope grammar is generic and resource-agnostic (`<resource>:<action>`,
 e.g. `s3:my-bucket:read`) — CloudStorage's 6 actions
 (`read`/`write`/`delete`/`list`/`admin`/`replica`) are just this module's

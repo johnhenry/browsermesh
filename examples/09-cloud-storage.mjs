@@ -118,8 +118,12 @@ console.log('2. simulated shared connection ready (see the real-peer test for th
 // omitted here.
 
 const BUCKET = 'family-photos'
-const storeAlice = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: 'example-09-alice' })
-const storeBob = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: 'example-09-bob' })
+// `founder` says who created the bucket. Alice passes herself; bob got her pod
+// id together with the bucket name, in the invite. Carol was not invited: she
+// only knows the name.
+const founder = alice.podId
+const storeAlice = new CloudStorage({ bucket: BUCKET, founder, node: bus.nodeFor(alice), dbName: 'example-09-alice' })
+const storeBob = new CloudStorage({ bucket: BUCKET, founder, node: bus.nodeFor(bob), dbName: 'example-09-bob' })
 const storeCarol = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(carol), dbName: 'example-09-carol' })
 
 await storeAlice.becomeAdmin()

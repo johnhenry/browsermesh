@@ -353,6 +353,22 @@ describe('MeshKv: end-to-end via the public wrapper surface', () => {
     await waitFor(async () => (await kvB.get('greeting')) === 'hello from alice', 2000, "bob's MeshKv sees alice's set after grant")
   })
 
+  it('founder: a joining peer follows the store of the founder it was given, not the first one it hears of', async () => {
+    const carol = await createPeer('carol')
+    const { nodeA: nodeCarol, nodeB: nodeBob } = wireNodes(carol, bob)
+    const kvBob = new MeshKv({ store: STORE, node: nodeBob, founder: alice.podId })
+    const kvCarol = new MeshKv({ store: STORE, node: nodeCarol })
+    await kvCarol.becomeAdmin()
+    await kvCarol.grant(bob.podId, ['read', 'write'])
+    await kvCarol.set('k', 'carol')
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(kvBob.effectiveGrants().admins, [])
+    assert.equal(await kvBob.get('k'), undefined)
+    assert.equal(await kvBob.founder(), alice.podId)
+    assert.equal(await kvCarol.founder(), carol.podId)
+    assert.equal(await kvA.founder(), null)
+  })
+
   it('delete propagates to a granted peer', async () => {
     await kvA.becomeAdmin()
     await kvA.grant(bob.podId, ['read', 'write'])

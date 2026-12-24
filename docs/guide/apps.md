@@ -165,7 +165,7 @@ Around it: `createPodSupervisor()` restarts pods by policy for as long as its pr
 ```js
 import { CloudStorage } from '@johnhenry/browsermesh-apps'
 
-const store = new CloudStorage({ bucket: 'my-bucket', node: peerNode })
+const store = new CloudStorage({ bucket: 'my-bucket', node: peerNode, founder: peerNode.podId })
 await store.becomeAdmin()
 await store.grant(otherPeer.podId, ['read', 'write'])
 await store.put('key', data, { contentType: 'text/plain' })
@@ -173,6 +173,8 @@ const bytes = await store.get('key') // resolves once synced from any granted pe
 ```
 
 Content is chunked (256KB) and encrypted (AES-256-GCM) before it's ever written to disk or sent over the wire; a signed, replicated grant-log handles multi-peer authorization (no wildcard-peer grant exists — every reader needs an explicit grant); `put()` never blocks or throws on an offline replica, returning `{durability: 'local-only'|'replicated'}` instead. `MeshKv` is the same CRDT/ACL machinery without chunking or encryption, for small, low-sensitivity shared state.
+
+A joining peer passes the pod id of the peer that created the bucket or store: `new CloudStorage({ bucket, founder, node })`, with both values from the invite (`await store.founder()` on the creator). Without `founder` it takes the first one it hears of. See [Joining a bucket](../../packages/browsermesh-apps/README.md#joining-a-bucket-pass-the-founder).
 
 ## Serverless: static sites and functions across peers
 

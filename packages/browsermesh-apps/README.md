@@ -871,7 +871,7 @@ surface the whole plan above was building toward:
 
 ```js
 import { CloudStorage as s3 } from '@johnhenry/browsermesh-apps'
-const store = new s3({ bucket: 'my-bucket', node: peerNode })
+const store = new s3({ bucket: 'my-bucket', node: peerNode, founder: peerNode.podId })
 await store.becomeAdmin()                      // bootstrap: this peer owns the bucket
 await store.grant(otherPubKey, ['read', 'write'])
 const { durability, replicatedTo } = await store.put('key', data)
@@ -888,15 +888,48 @@ four attached via `attachService()` with no `network` required — behind
 writeup, including several real gaps the plan's original brief left open and
 exactly how each was resolved.
 
-A bucket has one encryption key, made by the peer that created the bucket (the
-first `becomeAdmin()` in its grant log) and delivered to the peers it grants. A
+A bucket has one encryption key, made by the peer that created the bucket (its
+founder, see below) and delivered to the peers it grants. A
 granted peer, or a second admin, that calls `put()`, `get()` or `grant()` before
 the key has arrived waits for it up to `manifestWaitMs` (3 s by default; also a
 per-call option of `put` and `get`), then gets an `Error` with
 `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` and nothing has been written or granted:
-try again later. A peer that has not received any grant for the bucket yet
-cannot know that it will: a `put()` there starts a separate local bucket with
-its own key, so wait until `effectiveGrants()` shows the grant.
+try again later. A peer that has no `founder` (below) and has not received any
+grant for the bucket yet cannot know that it will: a `put()` there starts a
+separate local bucket with its own key, and that peer then follows no other
+founder for it.
+
+### Joining a bucket: pass the founder
+
+The founder is the peer that created the bucket. Only its `becomeAdmin()`
+counts, and every other admin gets that role from it. Tell each joining peer who
+it is, together with the bucket name:
+
+```js
+// The peer that created the bucket
+const invite = { bucket: store.bucket, founder: await store.founder() }
+
+// A joining peer, given the invite over a channel it trusts
+const joined = new s3({ ...invite, node: otherPeerNode })
+```
+
+`founder` is a pod id. The creator passes its own, as above. Without the option
+a peer takes the first founder it learns of: itself, if it calls `becomeAdmin()`
+or makes the bucket key, otherwise the one in the first grant log it is sent. So
+without it, who is heard first matters. Either way the founder is stored beside
+the bucket key and kept: no record that arrives later replaces it, and a restart
+does not ask again. A `founder` option that differs from the stored one replaces
+it (logged as `grant-log:founder-replaced`).
+
+A bucket key stored by a release that did not keep the founder has none beside
+it. That peer goes on reading and writing, but sends the key to nobody until it
+is given `founder`, or `becomeAdmin()` is called on the peer that created the
+bucket. `MeshKv` and `createGrantLogService()` take `founder` too; a `MeshKv`
+store lives in memory, so there pass it on every start.
+
+Revoking `admin` ends an admin's authority from that point in the log, but the
+order of the log is the signers' own clocks and grants already made stay. To cut
+off an admin you no longer trust, create a new bucket.
 
 `examples/09-cloud-storage.mjs` is the full story end to end, runnable with
 plain `node`. `test/real-peer/cloud-storage.test.mjs` proves the identical

@@ -174,7 +174,7 @@ Every runtime export of `@johnhenry/browsermesh-apps`, 12 entry points, 498 name
 | `GpuTrainStartTool` | class | `new GpuTrainStartTool() extends BrowserTool` | _No doc comment._ | `src/tools.mjs` |
 | `GpuTrainStatusTool` | class | `new GpuTrainStatusTool() extends BrowserTool` | _No doc comment._ | `src/tools.mjs` |
 | `GradientAggregator` | class | `new GradientAggregator({ strategy, parameterCount })` | Combines gradients from multiple shards using the configured strategy. | `src/gpu.mjs` |
-| `GrantLog` | class | `new GrantLog({ resource, localPodId, wallet, registry, onLog, onGrantChange } = {})` | A signed, append-only, replicated grant/revoke log for one `resource` string (e.g. | `src/grant-log.mjs` |
+| `GrantLog` | class | `new GrantLog({ resource, localPodId, wallet, registry, onLog, onGrantChange, founder, founderStore } = {})` | A signed, append-only, replicated grant/revoke log for one `resource` string (e.g. | `src/grant-log.mjs` |
 | `HEALTH_DEFAULTS` | constant | `{…}` | Default health monitoring thresholds. | `src/peer-health.mjs` |
 | `HEALTH_STATUSES` | constant | `[…]` | Possible peer health statuses. | `src/peer-health.mjs` |
 | `HEARTBEAT_PING_TYPE` | constant | `'heartbeat:ping'` | Envelope type `HealthMonitor` itself hardcodes for its outbound ping (see `peer-health.mjs`'s `#tick()`). | `src/mesh-health.mjs` |
@@ -209,7 +209,7 @@ Every runtime export of `@johnhenry/browsermesh-apps`, 12 entry points, 498 name
 | `MeshFileSendTool` | class | `new MeshFileSendTool() extends BrowserTool` | _No doc comment._ | `src/tools.mjs` |
 | `MeshInspectTool` | class | `new MeshInspectTool(state) extends BrowserTool` | BrowserTool exposing mesh inspection to the AI agent. | `src/devtools.mjs` |
 | `MeshInspector` | class | `new MeshInspector(state)` | Diagnostic inspector for mesh subsystem state. | `src/devtools.mjs` |
-| `MeshKv` | class | `new MeshKv({ store, node, network, onLog } = {})` | The ergonomic, small mesh-native key-value store. | `src/mesh-kv.mjs` |
+| `MeshKv` | class | `new MeshKv({ store, node, network, onLog, founder } = {})` | The ergonomic, small mesh-native key-value store. | `src/mesh-kv.mjs` |
 | `MeshLocalCidStore` | class | `new IPFSStore(opts = {})` | Mesh-local content-addressed store. | `src/peer-ipfs.mjs` |
 | `MeshMarketplace` | class | `new MeshMarketplace({ node, network, localPodId, envelopeType, requestTimeoutMs, onLog } = {})` | Ergonomic wrapper composing a local `Marketplace` with `createMarketplaceNetworkService()` -- the same two-layer split `mesh-kv.mjs` established: `Marketplace` itself never gains a `PeerNode` reference, only… | `src/marketplace.mjs` |
 | `MeshOrchestrator` | class | `new MeshOrchestrator({ peerNode, serviceAdvertiser, serviceBrowser, router, runtimeRegistry, remoteSessionBro…` | Coordinates pods across the P2P mesh network. | `src/orchestrator.mjs` |
@@ -382,7 +382,7 @@ Every runtime export of `@johnhenry/browsermesh-apps`, 12 entry points, 498 name
 | `createEventBus` | function | `createEventBus()` | _No doc comment._ | `src/mesh-service.mjs` |
 | `createFileShareService` | function | `createFileShareService({ fs, maxFileSize, timeout, onLog, resource = FILE_RESOURCE, requestEnvelopeType = DEF…` | Build a `MeshService` descriptor (`mesh-service.mjs`) wiring `FileHost`/ `FileClient` onto `ctx.sendTo()`/`ctx.onIncomingData()`. | `src/peer-files.mjs` |
 | `createFunctionsHandler` | function | `createFunctionsHandler({ routes = [], executor, timeoutMs } = {})` | _No doc comment._ | `src/serverless-functions.mjs` |
-| `createGrantLogService` | function | `createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOPE_TYPE, onReady, onLog, onGrantChange } = {})` | Build a `MeshService` descriptor (`mesh-service.mjs`, Phase C) that attaches a `GrantLog` for `resource` to a `PeerNode`, routing its wire payloads over `ctx.onIncomingData()`/`ctx.sendTo()` under `envelopeType`. | `src/grant-log.mjs` |
+| `createGrantLogService` | function | `createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOPE_TYPE, onReady, onLog, onGrantChange, founde…` | Build a `MeshService` descriptor (`mesh-service.mjs`, Phase C) that attaches a `GrantLog` for `resource` to a `PeerNode`, routing its wire payloads over `ctx.onIncomingData()`/`ctx.sendTo()` under `envelopeType`. | `src/grant-log.mjs` |
 | `createHealthMonitorService` | function | `createHealthMonitorService({ trust, orchestrator, resolveWorkload, intervalMs, thresholds, onLog, } = {})` | Build a `MeshService` descriptor (`mesh-service.mjs`, Phase C) wrapping `HealthMonitor` (+ `AutoMigrator`, opt-in). | `src/mesh-health.mjs` |
 | `createHostPool` | function | `createHostPool({ hosts, policy = {}, now = Date.now, health = new HostHealth(), maxAttempts = 1, failoverCode…` | Apply the planner to a set of lane drivers. | `src/pod-placement.mjs` |
 | `createIpfsService` | function | `createIpfsService(opts = {})` | _No doc comment._ | `src/peer-ipfs.mjs` |

@@ -414,7 +414,7 @@ export class MeshKv {
   /** @type {object} Duck-typed `{podId, wallet, registry, sendTo, onIncomingData}`, same minimal surface `cloud-storage.mjs`'s `CloudStorage` requires. */
   #node
 
-  /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, effective: Function, toJSON: Function}} set synchronously during construction */
+  /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, effective: Function, founder: Function, toJSON: Function}} set synchronously during construction */
   #grantLogApi
 
   /** @type {{storeId: string, docId: string, resource: string, get: Function, set: Function, delete: Function, keys: Function, watch: Function, unwatch: Function, syncWith: Function}} */
@@ -444,8 +444,13 @@ export class MeshKv {
    *   is never required; passed through to `attachService()` only in case a
    *   future revision adds one.
    * @param {Function} [opts.onLog]
+   * @param {string} [opts.founder] - podId of the peer that created the store
+   *   (the creator passes its own). Recommended on every peer: only that
+   *   identity's `becomeAdmin()` counts then. Without it the founder is the
+   *   first one this peer learns of, and because a store lives in memory it is
+   *   learned again after a restart. See `grant-log.mjs`'s "Founder" section.
    */
-  constructor({ store, node, network, onLog } = {}) {
+  constructor({ store, node, network, onLog, founder } = {}) {
     if (!store || typeof store !== 'string') {
       throw new Error('MeshKv: store is required and must be a non-empty string')
     }
@@ -476,6 +481,7 @@ export class MeshKv {
     let grantLogApi
     const grantLogHandle = attachService(node, network, createGrantLogService({
       resource: this.#resource,
+      founder,
       onReady: (api) => { grantLogApi = api },
       onLog: this.#onLog,
     }))
@@ -638,6 +644,15 @@ export class MeshKv {
     await this.#grantLogApi.revoke(pubKey, list)
     await this.#grantLogApi.syncWith(pubKey)
     this.#kvApi.unwatch(pubKey)
+  }
+
+  /**
+   * podId of the peer that created this store, or `null` if none is known.
+   * Give it to a joining peer with the store name, to pass as `founder`.
+   * @returns {Promise<string|null>}
+   */
+  async founder() {
+    return this.#grantLogApi.founder()
   }
 
   /**
