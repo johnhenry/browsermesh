@@ -52,11 +52,12 @@ jobs:
       # condition, so they are kept out of it and serialised against each
       # other too (two of them running together failed 2 runs in 3).
       #
-      # The stalls are an upstream DTLS race, fixed in libdatachannel v0.24.5
-      # but not yet in node-datachannel, which still pins v0.24.3. Every test
-      # here now retries the handshake once, which covers it. Keep the
-      # serialisation regardless -- it predates that bug and is about load,
-      # not about #26. See #26 for the root cause and the revert condition.
+      # A separate problem, the handshake flake, was an upstream DTLS race in
+      # libdatachannel (#26), fixed upstream and gone since node-datachannel
+      # 0.33.4, which the lockfile resolves (see AGENTS.md).
+      # The serialisation is about load, not about that bug, and stays until
+      # the stall is measured again with 0.33.4 (#495; the measurement is
+      # the manually started "Real-peer load measurement" workflow).
       - name: Run real-peer WebRTC tests (serialized)
         # The step takes about four minutes. Past this it is stuck: it is stopped
         # (and fails) rather than held until the runner gives up on the whole job.

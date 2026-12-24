@@ -70,7 +70,7 @@ Every runtime export of `@johnhenry/browsermesh-transport`, 3 entry points, 116 
 | `WebTransportAdapterFactory` | class | `new WebTransportAdapterFactory()` | Factory for creating WebTransport transports. | `src/webtransport.mjs` |
 | `WebTransportBridge` | class | `new WebTransportBridge() extends MeshTransport` | WebTransport-based mesh transport. | `src/webtransport.mjs` |
 | `WebTransportTransport` | class | `new WebTransportTransport(opts = {})` | WebTransport (HTTP/3) based mesh transport. | `src/websocket.mjs` |
-| `WispTransport` | class | `new WispTransport(opts = {})` | WISP-backed mesh transport. | `src/wisp.mjs` |
+| `WispTransport` | class | `new WispTransport(opts = {})` | Deprecated: a mesh transport over this package's own WISP-like framing, which is not the standard Wisp protocol. | `src/wisp.mjs` |
 | `WshFrameError` | class | `new WshFrameError(code, message) extends Error` | _No doc comment._ | `src/wsh-frames.mjs` |
 | `XO_HANDSHAKE` | constant | `'mesh-xo-handshake'` | _No doc comment._ | `src/cross-origin.mjs` |
 | `XO_HANDSHAKE_ACK` | constant | `'mesh-xo-handshake-ack'` | _No doc comment._ | `src/cross-origin.mjs` |

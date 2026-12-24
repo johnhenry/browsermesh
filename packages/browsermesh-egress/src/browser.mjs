@@ -35,7 +35,7 @@ export { EGRESS_SCOPES } from './destination.mjs'
 /** A MeshIdentityManager that hands back the identity made before the node was, once: the node's own `create` returns it instead of making a second. */
 class AdoptingIdentityManager extends MeshIdentityManager {
   #pending = null
-  adopt(summary) { this.#pending = summary }
+  handBack(summary) { this.#pending = summary }
   async create(label, opts) {
     if (this.#pending) { const summary = this.#pending; this.#pending = null; return summary }
     return super.create(label, opts)
@@ -53,11 +53,32 @@ function connectFailure(e) {
   return new EgressError('provider-unreachable', undefined, { cause: e })
 }
 
+/** The identity the node runs under: the one given, in whichever of its three forms, or a new one. */
+async function resolveIdentity(identityManager, identity, label) {
+  if (!identity) return identityManager.create(label)
+  const given = ['privateKeyJwk', 'keyPair', 'signer'].filter((key) => identity[key] !== undefined && identity[key] !== null)
+  if (given.length > 1) throw new TypeError(`createEgressNode: identity takes one of privateKeyJwk, keyPair and signer, not ${given.join(' and ')}`)
+  const name = identity.label || label
+  if (given[0] === 'keyPair' || given[0] === 'signer') {
+    // The public method on core's manager (#484). An older core has only the JWK path.
+    if (typeof MeshIdentityManager.prototype.adopt !== 'function') {
+      throw new Error(`createEgressNode: identity.${given[0]} needs a @johnhenry/browsermesh-core whose MeshIdentityManager has adopt(); this one has not`)
+    }
+    return MeshIdentityManager.prototype.adopt.call(identityManager, identity[given[0]], name)
+  }
+  // As before: `privateKeyJwk` goes to import(), which says what is wrong with it (a missing one included).
+  return identityManager.import(identity.privateKeyJwk, name)
+}
+
 /**
  * @param {object} opts
  * @param {string|{ send(message: object): void, onMessage(cb: Function): void }} opts.signaling
  *   The signalling server's WebSocket URL (`ws://` or `wss://`; the dialect of `browsermesh-servers`' signalling server), or a ready transport.
- * @param {{ privateKeyJwk: object, label?: string }} [opts.identity] - an identity to restore (`node.identityManager.export(podId)` gives the key); a new one when absent
+ * @param {{ privateKeyJwk: object, label?: string } | { keyPair: CryptoKeyPair, label?: string } | { signer: { publicKey: Uint8Array|CryptoKey, sign: Function }, label?: string }} [opts.identity]
+ *   An identity to run under; a new one when absent. One of: `privateKeyJwk` (the key `node.identityManager.export(podId)` gives),
+ *   `keyPair` (an Ed25519 `CryptoKeyPair`; the private key may be non-extractable, for example one the page keeps in IndexedDB), or
+ *   `signer` (`{ publicKey, sign(data) }`: the key lives elsewhere and every signature goes through it). With a non-extractable
+ *   `keyPair` or a `signer`, `identityManager.export(podId)` throws: the page keeps the key pair or the signer and passes it again.
  * @param {string} [opts.label='egress-consumer']
  * @param {RTCIceServer[]} [opts.iceServers] - add TURN servers here; `[]` means none
  * @param {number} [opts.answerTimeoutMs=15000] - how long `connect` waits for the provider to answer through the signalling server
@@ -69,9 +90,9 @@ export async function createEgressNode({ signaling, identity, label = 'egress-co
     throw new TypeError('createEgressNode: signaling is the signalling server\'s WebSocket URL, or a transport with send(message) and onMessage(cb)')
   }
   const identityManager = new AdoptingIdentityManager({})
-  const summary = identity ? await identityManager.import(identity.privateKeyJwk, identity.label || label) : await identityManager.create(label)
+  const summary = await resolveIdentity(identityManager, identity, label)
   const podId = summary.podId
-  identityManager.adopt(summary)
+  identityManager.handBack(summary)
 
   let transport = signaling
   if (typeof signaling === 'string') {

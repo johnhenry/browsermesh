@@ -856,6 +856,61 @@ const bm = {
   egressClosed: null,
   async egressNodeStop() { try { await bm.egressNode?.close() } catch { /* gone */ } },
 
+  // -- a page that builds the FULL node, `createMeshNode` from the apps package root, through the signalling server (#479) --
+  //
+  // Every other node in this harness is wired by hand or comes from `createLeanMeshNode`. This is the one `docs/design/realms.md`
+  // names as the way in: `createMeshNode({ realm })`. The realm (descriptor text, policy) is made in the test process and handed
+  // in as plain data, so no root or issuer key is ever in a page.
+
+  realmNodeState: null,
+  /**
+   * Build the node. `realm` is the `realm` option as plain data (`{ pinnedId, descriptor, policy, credential? }`), or absent for a
+   * node with no realm. Resolves with what the test asserts on; the node stays in `bm.realmNodeState` for later slices.
+   */
+  async realmNode({ realm, label = 'realm-page' } = {}) {
+    const { createMeshNode } = await import('@johnhenry/browsermesh-apps')
+    const { MeshIdentityManager } = await import('@johnhenry/browsermesh-core')
+    const { WebSocketTransport } = await import('@johnhenry/browsermesh-pod')
+    // The identity first: the signalling registration is signed with it, and the node is told to run under it.
+    const identityManager = new MeshIdentityManager({})
+    const { podId } = await identityManager.create(label)
+    const transport = new WebSocketTransport({
+      url: `${wsBase()}/signaling`,
+      podId,
+      protocol: 'signaling',
+      identity: { podId, rawPublicKey: () => identityManager.getPublicKeyBytes(podId), sign: (data) => identityManager.sign(podId, data) },
+      authentication: 'auto',
+    })
+    await transport.open()
+    const events = []
+    const node = await createMeshNode({
+      label,
+      identityManager,
+      identity: { podId },
+      signalingTransport: transport,
+      iceServers: [],
+      ...(realm ? { realm: { ...realm, onEvent: (event) => events.push(event?.type ?? String(event)) } } : {}),
+    })
+    bm.realmNodeState = { node, transport, identityManager, events }
+    return {
+      podId: node.podId,
+      samePod: node.podId === podId,
+      hasRealm: node.realm !== undefined && node.realm !== null,
+      realmApi: node.realm ? Object.keys(node.realm).filter((k) => typeof node.realm[k] === 'function').sort() : [],
+      status: node.realm ? node.realm.status() : null,
+      // The realm package is an optional peer that `createMeshNode` imports only for a node with the option.
+      realmPackageLoaded: performance.getEntriesByType('resource').some((e) => new URL(e.name).pathname.startsWith('/pkg/browsermesh-realm/')),
+    }
+  },
+  realmNodeStatus() { return bm.realmNodeState?.node.realm?.status() ?? null },
+  async realmNodeStop() {
+    const st = bm.realmNodeState
+    bm.realmNodeState = null
+    if (!st) return
+    try { await st.node.shutdown() } catch { /* gone */ }
+    try { await st.transport.close?.() } catch { /* gone */ }
+  },
+
   // -- examples, unmodified, in the page ------------------------------------
 
   async runExample(file) {

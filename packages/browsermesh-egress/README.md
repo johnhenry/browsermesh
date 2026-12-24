@@ -186,7 +186,11 @@ await egress.close()
 `createEgressNode({ signaling, identity?, label?, iceServers?, answerTimeoutMs?, openTimeoutMs?, onLog? })` takes the signalling
 server's WebSocket URL (or a ready transport with `send(message)` and `onMessage(cb)`), an identity to restore
 (`{ privateKeyJwk }`, from `egress.identityManager.export(egress.podId)`; keep it where the page keeps secrets, or the pod id
-changes each load and so do the grants), and TURN servers for a provider behind a strict NAT. `connect(providerPodId, options)`
+changes each load and so do the grants), and TURN servers for a provider behind a strict NAT. The identity can also be
+`{ keyPair }`, an Ed25519 `CryptoKeyPair` whose private key may be non-extractable (generate it with `extractable: false` and
+keep the `CryptoKey` in IndexedDB, so no script in the page can read the key), or `{ signer }`, `{ publicKey, sign(data) }` for
+a key that lives elsewhere. With either, `egress.identityManager.export(podId)` throws `IdentityNotExportableError`: the page
+keeps the key pair or the signer and passes it again on the next load. `connect(providerPodId, options)`
 takes `connectEgress`'s options and rejects with an `EgressError` that says what to tell the person: `signalling-unreachable`,
 `provider-not-found`, `provider-timeout`, `provider-not-authorized`, `provider-no-egress`, `provider-version`,
 `provider-refused` ([the codes](#refusals-in-one-place)). The entry is the consumer half only: no provider, no `node:` module,

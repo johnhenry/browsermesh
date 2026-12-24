@@ -269,6 +269,37 @@ export class InMemoryIdentityStorage {
  */
 
 /**
+ * Thrown by `MeshIdentityManager#export()` for an identity whose private key
+ * this page cannot read: a non-extractable `CryptoKey`, or a key held by an
+ * external signer. `code` is `'IDENTITY_NOT_EXPORTABLE'`.
+ */
+export class IdentityNotExportableError extends Error {
+  /** @param {string} podId */
+  constructor(podId) {
+    super(
+      `Identity ${podId} cannot be exported: its private key is non-extractable or held by an external signer. ` +
+      'Keep the key pair or the signer itself and hand it back with adopt().'
+    );
+    this.name = 'IdentityNotExportableError';
+    this.code = 'IDENTITY_NOT_EXPORTABLE';
+    this.podId = podId;
+  }
+}
+
+/** Whether the private key of a PodIdentity can be read by this page. */
+function isExportable(identity) {
+  const key = identity?.keyPair?.privateKey;
+  return !identity?.isExternalSigner && !!key && key.extractable !== false;
+}
+
+/** A `PodIdentity`, by class or by shape (two copies of primitives can be loaded). */
+function isPodIdentityLike(v) {
+  if (v instanceof PodIdentity) return true;
+  return !!v && typeof v === 'object' && typeof v.podId === 'string' && !!v.keyPair?.publicKey &&
+    typeof v.sign === 'function' && typeof v.rawPublicKey === 'function';
+}
+
+/**
  * Multi-identity manager with pluggable storage.
  *
  * Wraps `PodIdentity` from mesh-primitives with:
@@ -464,6 +495,55 @@ export class MeshIdentityManager {
     };
   }
 
+  /**
+   * Register an identity whose key already exists, without ever reading the
+   * private key: a `PodIdentity`, an Ed25519 `CryptoKeyPair` (the private key
+   * may be non-extractable, for example one a page keeps in IndexedDB), or a
+   * signer `{ publicKey, sign(data) }` whose key lives elsewhere (the shape
+   * `PodIdentity.fromSigner()` takes).
+   *
+   * The pod id is always derived from the public key; a `PodIdentity` whose
+   * `podId` does not match its public key is refused. Adopting a pod id this
+   * manager already holds changes nothing and returns the identity it holds.
+   *
+   * An adopted identity signs like any other. Where its private key cannot be
+   * read (a non-extractable key, a signer), {@link MeshIdentityManager#export}
+   * throws an `IdentityNotExportableError` and {@link MeshIdentityManager#save}
+   * skips it: keep the key pair or the signer yourself and adopt it again
+   * after a reload.
+   *
+   * @param {PodIdentity|CryptoKeyPair|{ publicKey: Uint8Array|CryptoKey, sign: (data: Uint8Array) => Uint8Array|Promise<Uint8Array> }} source
+   * @param {string} label - Human-readable name
+   * @param {object} [opts]
+   * @param {object} [opts.metadata]
+   * @param {boolean} [opts.check=false] - For a signer: make one test signature to confirm it matches `publicKey`
+   * @returns {Promise<IdentitySummary>}
+   * @throws {TypeError} If `source` is none of the three shapes, or its keys are not Ed25519
+   */
+  async adopt(source, label, opts = {}) {
+    if (!label || typeof label !== 'string') {
+      throw new Error('Label is required and must be a non-empty string');
+    }
+    let identity;
+    if (isPodIdentityLike(source)) {
+      const expected = await derivePodId(source.keyPair.publicKey);
+      if (source.podId !== expected) {
+        throw new TypeError('adopt: the PodIdentity\'s podId does not match its public key');
+      }
+      identity = source;
+    } else if (source && typeof source === 'object' && typeof source.sign === 'function' && source.publicKey) {
+      identity = await PodIdentity.fromSigner(source, { check: opts?.check === true });
+    } else if (source && typeof source === 'object' && source.publicKey && source.privateKey) {
+      identity = await PodIdentity.fromCryptoKeyPair(source);
+    } else {
+      throw new TypeError(
+        'adopt: expected a PodIdentity, an Ed25519 CryptoKeyPair { publicKey, privateKey } or a signer { publicKey, sign(data) }'
+      );
+    }
+    if (this.#identities.has(identity.podId)) return this.get(identity.podId);
+    return this.#register(identity, label, opts?.metadata || {}, false, 'identity:adopt');
+  }
+
   // -- Realm seed and per-realm identities ----------------------------------
   //
   // One random 32-byte seed; each realm gets its own Ed25519 identity,
@@ -613,14 +693,14 @@ export class MeshIdentityManager {
     }, false);
   }
 
-  async #register(identity, label, metadata, derived) {
+  async #register(identity, label, metadata, derived, event = 'identity:realm') {
     const created = Date.now();
     let rawPubKey = null;
     try {
       rawPubKey = new Uint8Array(await crypto.subtle.exportKey('raw', identity.keyPair.publicKey));
     } catch { /* fall back to legacy DID form */ }
     this.#identities.set(identity.podId, { identity, label, metadata, created, rawPubKey, derived });
-    this.#onLog('identity:realm', { podId: identity.podId, label, derived });
+    this.#onLog(event, event === 'identity:realm' ? { podId: identity.podId, label, derived } : { podId: identity.podId, label });
     if (this.#identities.size === 1) this.#defaultId = identity.podId;
     return { podId: identity.podId, label, did: this.toDID(identity.podId), created, metadata };
   }
@@ -715,6 +795,9 @@ export class MeshIdentityManager {
    *   string when given. Omit it to export in the clear.
    * @returns {Promise<object>} The raw JWK, or an encrypted envelope
    * @throws {TypeError} If `passphrase` is given but is not a non-empty string
+   * @throws {IdentityNotExportableError} If the private key cannot be read: a
+   *   non-extractable key (a derived realm identity, an adopted key pair) or
+   *   an identity backed by a signer
    * @throws {Error} If encryption was requested and could not be performed
    */
   async export(podId, passphrase) {
@@ -729,6 +812,7 @@ export class MeshIdentityManager {
       }
     }
 
+    if (!isExportable(entry.identity)) throw new IdentityNotExportableError(podId);
     const jwk = await crypto.subtle.exportKey('jwk', entry.identity.keyPair.privateKey);
 
     if (passphrase === undefined || passphrase === null) return jwk;
@@ -944,12 +1028,22 @@ export class MeshIdentityManager {
 
   /**
    * Persist all identities to the storage adapter.
+   *
+   * An identity whose private key cannot be read is skipped: a derived realm
+   * identity comes back from the seed, and an adopted non-extractable key pair
+   * or signer (see {@link MeshIdentityManager#adopt}) is the caller's to keep
+   * and adopt again. Each one skipped for that reason is logged as
+   * `identity:save:skipped`.
    */
   async save() {
     const saved = [];
     for (const [podId, entry] of this.#identities) {
       // Derived realm identities are non-extractable and come back from the seed.
       if (entry.derived) continue;
+      if (!isExportable(entry.identity)) {
+        this.#onLog('identity:save:skipped', { podId, reason: 'not-exportable' });
+        continue;
+      }
       saved.push(podId);
       const jwk = await crypto.subtle.exportKey('jwk', entry.identity.keyPair.privateKey);
       await this.#storage.save(podId, {

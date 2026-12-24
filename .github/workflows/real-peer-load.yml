@@ -1,0 +1,129 @@
+name: Real-peer load measurement
+
+# Issue #495: how often do the real-peer suites fail or stall under machine
+# load? Started by hand from the Actions tab (it never runs on a push or a
+# pull request), on the runner the serialisation and the 30 s timeouts exist
+# for. It runs scripts/real-peer-load.mjs and publishes the table the script
+# prints: in the job summary, and with the per-run JSON as an artifact.
+#
+# One job per condition, so each has the whole job time limit to itself:
+#   idle         one real-peer run at a time
+#   after-heavy  the whole unit suite (uncached), then one real-peer run
+#   paired       two real-peer runs at once
+#
+# The bar (the owner's decision on #495): zero failures and zero stalls in 40
+# runs per condition. Zero in after-heavy allows shortening the 30 s WebRTC
+# timeouts; the serialisation is revisited only if paired is zero as well.
+# Start with the transport workspace (about 20 s a run), then apps.
+#
+# This measures; it does not gate. The script exits 0 whatever it counts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      workspace:
+        description: Which real-peer suites to run
+        type: choice
+        default: '@johnhenry/browsermesh-transport'
+        options:
+          - '@johnhenry/browsermesh-transport'
+          - '@johnhenry/browsermesh-apps'
+          - '@johnhenry/browsermesh-core'
+          - '@johnhenry/browsermesh-pod'
+          - '@johnhenry/browsermesh-objects'
+          - '@johnhenry/browsermesh-mcp'
+          - '@johnhenry/browsermesh-ingress'
+          - '@johnhenry/browsermesh-egress'
+          - all
+      runs:
+        description: Runs per condition (the bar is 40)
+        type: string
+        default: '40'
+      conditions:
+        description: Comma-separated subset of idle,after-heavy,paired
+        type: string
+        default: idle,after-heavy,paired
+      timeout_ms:
+        description: A run still going after this many milliseconds is killed and counted as a stall
+        type: string
+        default: '900000'
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: ${{ matrix.condition }}
+    runs-on: ubuntu-latest
+    # Under the hosted runner's six-hour limit, so the job ends here and says so.
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        condition: [idle, after-heavy, paired]
+    env:
+      # A condition left out of the input still gets a job (the matrix is
+      # fixed), but every step of it is skipped.
+      SELECTED: ${{ contains(format(',{0},', inputs.conditions), format(',{0},', matrix.condition)) }}
+    steps:
+      - name: Checkout code
+        if: env.SELECTED == 'true'
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        if: env.SELECTED == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'npm'
+
+      - name: Install dependencies
+        if: env.SELECTED == 'true'
+        run: npm ci
+
+      # The inputs reach the shell through the environment, never by being
+      # pasted into the script.
+      - name: Measure
+        if: env.SELECTED == 'true'
+        env:
+          WORKSPACE: ${{ inputs.workspace }}
+          RUNS: ${{ inputs.runs }}
+          TIMEOUT_MS: ${{ inputs.timeout_ms }}
+          CONDITION: ${{ matrix.condition }}
+        run: |
+          set -o pipefail
+          args=(--runs "$RUNS" --conditions "$CONDITION" --timeout-ms "$TIMEOUT_MS" --out "real-peer-load-$CONDITION.json")
+          if [ "$WORKSPACE" != "all" ]; then args+=(--workspace "$WORKSPACE"); fi
+          node scripts/real-peer-load.mjs "${args[@]}" | tee "real-peer-load-$CONDITION.log"
+
+      - name: Put the table in the job summary
+        if: always() && env.SELECTED == 'true'
+        env:
+          WORKSPACE: ${{ inputs.workspace }}
+          CONDITION: ${{ matrix.condition }}
+        run: |
+          log="real-peer-load-$CONDITION.log"
+          {
+            echo "### Real-peer load: $CONDITION, $WORKSPACE"
+            echo
+            if [ -f "$log" ]; then
+              echo '```'
+              head -n 2 "$log"
+              echo '```'
+              echo
+              grep '^|' "$log" || echo "No table: the measurement did not finish. The per-run lines are in the job log."
+            else
+              echo "The measurement did not start."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the result
+        if: always() && env.SELECTED == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-peer-load-${{ matrix.condition }}
+          path: |
+            real-peer-load-${{ matrix.condition }}.json
+            real-peer-load-${{ matrix.condition }}.log
+          if-no-files-found: warn
+          retention-days: 30

@@ -14,6 +14,9 @@
  *   - Mesh relay connections through restrictive networks
  *   - Future v86 guest networking
  *
+ * DEPRECATED (issue #489): the framing here is this package's own, not the standard Wisp protocol, and nothing in
+ * browsermesh uses this module. Its behaviour is unchanged; it will be removed in a later breaking minor.
+ *
  * Run tests:
  *   cd packages/browsermesh-transport && node --import ./test/_setup-globals.mjs --test test/wisp.test.mjs
  */
@@ -36,7 +39,7 @@ const EVENTS = Object.freeze(['open', 'message', 'close', 'error', 'reconnect', 
 // ---------------------------------------------------------------------------
 
 /**
- * WISP-backed mesh transport.
+ * Deprecated: a mesh transport over this package's own WISP-like framing, which is not the standard Wisp protocol.
  *
  * Wraps a WispClient to present the same interface as WebSocketTransport.
  * A control stream carries WSH messages; additional streams can be opened
@@ -56,6 +59,10 @@ const EVENTS = Object.freeze(['open', 'message', 'close', 'error', 'reconnect', 
  *   // Open additional streams for data transfer
  *   const dataStream = transport.openStream('data-host.local', 8080)
  *   dataStream.write(payload)
+ *
+ * @deprecated This is not the standard Wisp protocol (its own CONNECT payload and close
+ *   reasons) and nothing in browsermesh uses it. It still works as before and will be removed in a later breaking minor.
+ *   For the real protocol use `@johnhenry/browsermesh-egress` (Wisp sessions) or `@johnhenry/wsh/wisp`. See issue #489.
  */
 export class WispTransport {
   /** @type {string} */

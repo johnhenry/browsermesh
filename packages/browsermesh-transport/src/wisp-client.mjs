@@ -19,6 +19,12 @@ import { silentCatch } from './silent-catch.mjs'
  * Can be used standalone for tunneling or as the backing transport for
  * wisp.mjs (WSH adapter).
  *
+ * DEPRECATED (issue #489): despite the name this is NOT the standard Wisp protocol. The CONNECT payload here is
+ * `host NUL port` (the protocol: a 16-bit little-endian port, then the host) and the close reasons are 0x00 to 0x05
+ * (the protocol: 0x01 to 0x04 and 0x41 to 0x49), so it cannot talk to a standard Wisp server or client. Nothing in
+ * browsermesh uses this module. Its behaviour is unchanged; it will be removed, with wisp.mjs, in a later breaking minor.
+ * Every export below is deprecated with it.
+ *
  * Run tests:
  *   cd packages/browsermesh-transport && node --import ./test/_setup-globals.mjs --test test/wisp-client.test.mjs
  */
@@ -27,19 +33,28 @@ import { silentCatch } from './silent-catch.mjs'
 // Constants
 // ---------------------------------------------------------------------------
 
-/** WISP frame types */
+/** WISP frame types. @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const WISP_CONNECT  = 0x01
+/** @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const WISP_DATA     = 0x02
+/** @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const WISP_CONTINUE = 0x03
+/** @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const WISP_CLOSE    = 0x04
+/** @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const WISP_INFO     = 0x05
 
-/** Close reasons */
+/** Close reasons. @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const CLOSE_REASON_NORMAL     = 0x00
+/** @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const CLOSE_REASON_REFUSED    = 0x01
+/** @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const CLOSE_REASON_THROTTLED  = 0x02
+/** @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const CLOSE_REASON_UNREACHABLE = 0x03
+/** @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const CLOSE_REASON_TIMEOUT    = 0x04
+/** @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489). */
 export const CLOSE_REASON_ERROR      = 0x05
 
 /** Client states */
@@ -65,6 +80,8 @@ const STREAM_EVENTS = Object.freeze(['data', 'close', 'error', 'continue'])
  * @param {number} streamId - 32-bit stream ID
  * @param {Uint8Array} [payload] - Optional payload bytes
  * @returns {Uint8Array}
+ *
+ * @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489).
  */
 export const encodeFrame = (type, streamId, payload) => {
   const payloadLen = payload ? payload.byteLength : 0
@@ -84,6 +101,8 @@ export const encodeFrame = (type, streamId, payload) => {
  *
  * @param {ArrayBuffer|Uint8Array} data - Raw frame bytes
  * @returns {{ type: number, streamId: number, payload: Uint8Array }}
+ *
+ * @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489).
  */
 export const decodeFrame = (data) => {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
@@ -101,6 +120,8 @@ export const decodeFrame = (data) => {
  * @param {string} host
  * @param {number} port
  * @returns {Uint8Array}
+ *
+ * @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489).
  */
 export const encodeConnectPayload = (host, port) => {
   const encoder = new TextEncoder()
@@ -118,6 +139,8 @@ export const encodeConnectPayload = (host, port) => {
  *
  * @param {Uint8Array} payload
  * @returns {{ host: string, port: number }}
+ *
+ * @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489).
  */
 export const decodeConnectPayload = (payload) => {
   const nullIdx = payload.indexOf(0x00)
@@ -141,6 +164,8 @@ export const decodeConnectPayload = (payload) => {
  *   stream.onData((data) => console.log('received', data))
  *   stream.write(new TextEncoder().encode('GET / HTTP/1.0\r\n\r\n'))
  *   stream.close()
+ *
+ * @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489).
  */
 export class WispStream {
   /** @type {number} */
@@ -349,6 +374,8 @@ export class WispStream {
  *   const stream = await client.open('httpbin.org', 80)
  *   stream.onData((data) => console.log(new TextDecoder().decode(data)))
  *   stream.write(new TextEncoder().encode('GET / HTTP/1.0\r\nHost: httpbin.org\r\n\r\n'))
+ *
+ * @deprecated Not the standard Wisp protocol; will be removed in a later breaking minor (issue #489).
  */
 export class WispClient {
   /** @type {string} */

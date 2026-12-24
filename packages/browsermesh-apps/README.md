@@ -300,6 +300,19 @@ proves itself is accepted and what it sends is unverified; a proof that is sent
 and does not verify still closes the connection). `webrtcIdentityBinding: false`
 turns it off entirely.
 
+**`webrtcSendBuffer` (off by default) holds frames instead of filling the
+browser's send buffer.** `createMeshNode({ webrtcSendBuffer: { highWaterMark,
+lowWaterMark?, maxQueuedBytes? } })` (bytes; also on `createLeanMeshNode`) is
+passed to the node's `WebRTCMeshManager` as its `sendBuffer` option: a frame
+goes to a data channel only while that channel's `bufferedAmount` is at or below
+`highWaterMark`, later frames wait in order on this side, and sending resumes
+when the channel fires `bufferedamountlow` (`lowWaterMark`, default 0). Without
+the option nothing changes: every frame goes straight to `RTCDataChannel.send()`.
+It needs a `@johnhenry/browsermesh-transport` that has the `sendBuffer` option
+(the release after 0.13.4); an older transport ignores it. See the transport
+README for what the queue does when a channel closes or `maxQueuedBytes` is
+reached.
+
 **Half-open inbound connections are bounded.** The standing offer handler of
 `createWebRTCTransportFactory()` answers every inbound offer, but at most
 `maxHalfOpenInbound` (default 64) inbound connections may be connecting (answered,
