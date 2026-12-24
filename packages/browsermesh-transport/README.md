@@ -446,7 +446,7 @@ The package root exports these modules:
 | wsh-pod-transport (subpath `/wsh`) | `WshPodTransport` (a `Pod` `TransportAdapter`) |
 | wsh-in-process (subpath `@johnhenry/browsermesh-transport/wsh-in-process`, **Node only**) | `createInProcessPipeRelay` (tests and examples) |
 | wisp | `WispTransport` (**deprecated**: its own framing, not the standard Wisp protocol; unchanged for now, to be removed in a later breaking minor. For the real protocol see [`browsermesh-egress`](https://github.com/johnhenry/browsermesh/tree/main/packages/browsermesh-egress)) |
-| channel-relay | `ChannelRelay` |
+| channel-relay | `ChannelRelay` (without a `bcName` it uses the BroadcastChannel `browsermesh-relay` and also the earlier default, `clawser-relay`, so pages on older releases still hear it; the earlier name will be dropped in a later breaking minor) |
 
 `@johnhenry/browsermesh-transport/wsh` re-exports every `wsh-*` module above (the two that need no wsh as well).
 See [Bundling for the browser](#bundling-for-the-browser).
