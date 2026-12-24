@@ -1,5 +1,0 @@
----
-"@johnhenry/browsermesh-apps": patch
----
-
-`CloudStorage`: a peer that was granted access to a bucket and read it before the bucket key had been delivered could never read it afterwards, and `get()` reported the key it asked for as deleted. Reading, listing or merging a bucket's manifest made the backend create a bucket key when it held none, so the granted peer made one of its own, the key it was then sent was refused as different, and every chunk failed to decrypt; `get()` reported any failed read as `CloudStorageNotFoundError` with `reason: 'deleted'`. Now only a `put` (or `exportKeyRaw()`, which `grant()` calls so that a bucket not yet written to has a key to hand over) creates a key. `get()`/`getObject()` give the key the rest of the `manifestWaitMs` wait and, if it still has not come, throw an `Error` with `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'`; a read that fails for another reason throws an `Error` with the backend's message. `reason: 'deleted'` is now only a key that was deleted. A peer that already stored a key of its own this way still has it; this change does not replace it.

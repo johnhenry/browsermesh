@@ -1,5 +1,24 @@
 # @johnhenry/browsermesh-egress
 
+## 0.5.0
+
+### Minor Changes
+
+- 7bb9128: `createEgressNode` (`@johnhenry/browsermesh-egress/browser`) takes the identity in two more forms, so a page can keep its pod key where no script can read it: `identity: { keyPair }`, an Ed25519 `CryptoKeyPair` whose private key may be non-extractable (generate it with `extractable: false` and keep the `CryptoKey` in IndexedDB), and `identity: { signer }`, `{ publicKey, sign(data) }` for a key that lives elsewhere. `identity: { privateKeyJwk }` and no identity work as before. With a non-extractable key pair or a signer, `egress.identityManager.export(podId)` throws `IdentityNotExportableError`: the page keeps the key pair or the signer and passes it again on the next load. Giving two forms at once is a `TypeError`.
+
+  The two new forms need the `MeshIdentityManager#adopt` method of `@johnhenry/browsermesh-core` (released together with this); with an older core they throw an error that says so, and `privateKeyJwk` is unaffected. `browser.d.ts` has the new types (`EgressNodeIdentity`, `EgressIdentitySigner`).
+
+### Patch Changes
+
+- e391d96: Documentation only, no behaviour change.
+
+  - discovery: the README says `MeshFetchRouter` answers `mesh://` and `*.mesh.local` on the app's own origin (addressing, not isolation) and points to serving an untrusted peer's site from a separate origin.
+  - apps: the README's contents list names every section.
+  - meshctl: the README no longer says both that `--wsh-relay` was run against a deployed relay and that it was not; the automated tests use the in-process relay, and the one deployed run was manual.
+  - transport: the two module rows that sat outside the API table are back in it, and the note about the root's `node` shim says it is still present in 0.13.
+  - egress: "the example below" now points at the example, which is above.
+  - apps, discovery: source comments no longer cite a file path on a development machine.
+
 ## 0.4.1
 
 ### Patch Changes

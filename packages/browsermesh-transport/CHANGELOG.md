@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.14.0
+
+### Minor Changes
+
+- 7264eff: New `sendBuffer` option on `WebRTCPeerConnection`, `WebRTCMeshManager` and `WebRTCTransport`, off by default: `{ highWaterMark, lowWaterMark?, maxQueuedBytes? }` (bytes). With it, `send()` hands a frame to a data channel only while that channel's `bufferedAmount` is at or below `highWaterMark`; later frames are held in order on this side and sent when the channel fires `bufferedamountlow` (`bufferedAmountLowThreshold` is set to `lowWaterMark`, default 0). Each channel (control, bulk, named) has its own queue, `queuedSends` reports `{ frames, bytes }` still held, and `maxQueuedBytes` makes `send()` throw `Send queue full` instead of holding more. Frames still held when a channel closes are lost with it, as frames in the SCTP send buffer are. Without the option nothing changes: every frame goes straight to `RTCDataChannel.send()`.
+- 4dcfca9: **Breaking:** the deprecated `clawser_debug` localStorage key no longer turns on the debug log of caught errors. Set `browsermesh_debug` to `'true'` instead. The `clawserDebug` global, an alias of `browsermeshDebug`, is removed too, and `browsermeshDebug.disable()` no longer clears the old key.
+- faf9777: The default BroadcastChannel name of `ChannelRelay` is now `browsermesh-relay`. Until a later breaking minor drops the earlier default, `clawser-relay`, a relay without a `bcName` sends and listens on both, so pages on this release and pages on an earlier one still hear each other, and each message is delivered once. `relay.config.bcName` reads `browsermesh-relay`.
+
+  Nothing changes for a relay that passes a `bcName`: it uses that one channel. If you pass `'clawser-relay'` yourself, or open a `BroadcastChannel` with that name to talk to a relay, change it to `browsermesh-relay` once every page you talk to runs this release or a later one. The copy a relay sends on the earlier channel has an extra field, `alsoOn`.
+
+### Patch Changes
+
+- e391d96: Documentation only, no behaviour change.
+
+  - discovery: the README says `MeshFetchRouter` answers `mesh://` and `*.mesh.local` on the app's own origin (addressing, not isolation) and points to serving an untrusted peer's site from a separate origin.
+  - apps: the README's contents list names every section.
+  - meshctl: the README no longer says both that `--wsh-relay` was run against a deployed relay and that it was not; the automated tests use the in-process relay, and the one deployed run was manual.
+  - transport: the two module rows that sat outside the API table are back in it, and the note about the root's `node` shim says it is still present in 0.13.
+  - egress: "the example below" now points at the example, which is above.
+  - apps, discovery: source comments no longer cite a file path on a development machine.
+
+- 7bb9128: `WispTransport` is deprecated. It, and the `wisp-client.mjs` module behind it (`WispClient`, `WispStream`, the frame helpers and constants), use their own framing, not the standard Wisp protocol, and nothing in browsermesh uses them. Nothing changes in this release: the export is still there and behaves as before, now marked `@deprecated` in the source and in the README. It will be removed in a later breaking minor. For the real protocol use `@johnhenry/browsermesh-egress` (Wisp sessions) or `@johnhenry/wsh/wisp`.
+
 ## 0.13.4
 
 ### Patch Changes

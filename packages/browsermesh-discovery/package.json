@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-discovery",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "DHT, peer discovery, naming, swarm coordination, and stealth networking for BrowserMesh",
   "keywords": [
     "dht",
