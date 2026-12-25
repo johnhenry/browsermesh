@@ -475,6 +475,39 @@ describe('CloudStorage: a granted peer writes before the bucket key arrives', ()
     }
   })
 
+  for (const lost of ['announce', 'deliver']) {
+    it(`a waiting call asks for the key again when the first ${lost} was lost`, async () => {
+      const alice = await createPeer('alice')
+      const bob = await createPeer('bob')
+      const bus = createBus()
+      let dropped = 0
+      /** The node, with the first `lost` message it sends dropped. */
+      const lossy = (node) => ({
+        ...node,
+        sendTo: async (to, data) => {
+          if (data?.type === 'bucket-key' && data.kind === lost && dropped++ === 0) return
+          await node.sendTo(to, data)
+        },
+      })
+      const storeA = new CloudStorage({ bucket: BUCKET, node: lossy(bus.nodeFor(alice)), dbName: freshDbName('alice'), manifestWaitMs: 1500 })
+      const storeB = new CloudStorage({ bucket: BUCKET, node: lossy(bus.nodeFor(bob)), dbName: freshDbName('bob'), manifestWaitMs: 5000 })
+      markConnected(alice, bob)
+      markConnected(bob, alice)
+      try {
+        await storeA.becomeAdmin()
+        await storeA.put('from-alice.txt', 'alice')
+        await storeA.grant(bob.podId, ALL)
+        await waitFor(() => dropped > 0, 2000, `the first ${lost} to be dropped`)
+        assert.equal((await storeB.put('from-bob.txt', 'bob')).stored, true)
+        assert.equal(dec.decode(await storeB.get('from-alice.txt')), 'alice')
+        assert.ok(dropped > 1, 'the message was sent a second time')
+      } finally {
+        await storeA.close()
+        await storeB.close()
+      }
+    })
+  }
+
   it('close() ends a wait for the key', async () => {
     const { storeA, storeB } = await lateKey({ manifestWaitMs: 60_000 })
     const waiting = Promise.all(['put', 'grant'].map((op) => assert.rejects(() => storeB[op]('x', 'read'), keyUnavailable)))
@@ -1129,6 +1162,62 @@ describe('CloudStorage: the founder of a bucket', () => {
         }
       })
     }
+
+    const ALL = ['read', 'write', 'list', 'delete']
+
+    it('a key of its own is not replaced by the delivered one, so what another tab writes with it stays readable', async () => {
+      const bus = createBus()
+      const [alice, bob] = [await createPeer('alice'), await createPeer('bob')]
+      const [dbName, keyStorage] = [freshDbName('bob'), oldKeyStorage()]
+      const refused = []
+      const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice') })
+      const tab = (onLog) => new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName, keyStorage, founder: alice.podId, manifestWaitMs: 300, onLog })
+      const logRefused = (event, data) => { if (event === 'key-distribution:deliver-handler-error') refused.push(data.error) }
+      const tabs = [tab(logRefused), tab(logRefused)]
+      markConnected(bob, alice)
+      try {
+        for (const t of tabs) await t.list()
+        await storeA.becomeAdmin()
+        await storeA.put('from-alice.txt', 'alice')
+        await tabs[1].put('before.txt', 'before')
+        await storeA.grant(bob.podId, ALL)
+        await waitFor(() => refused.length > 0, 2000, 'the delivered key to be refused')
+        assert.match(refused[0], /different bucket key is already stored/)
+        await tabs[1].put('after.txt', 'after')
+        tabs.push(tab())
+        for (const name of ['before', 'after']) assert.equal(dec.decode(await tabs[2].get(`${name}.txt`)), name)
+        await assert.rejects(() => tabs[2].get('from-alice.txt'))
+      } finally {
+        for (const t of [storeA, ...tabs]) await t.close()
+      }
+    })
+
+    it('a key that no object uses is not replaced either', async () => {
+      const bus = createBus()
+      const [alice, bob] = [await createPeer('alice'), await createPeer('bob')]
+      const refused = []
+      const received = []
+      const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice') })
+      const storeB = new CloudStorage({
+        bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), keyStorage: oldKeyStorage(), founder: alice.podId, manifestWaitMs: 300,
+        onLog: (event, data) => {
+          if (event === 'key-distribution:deliver-handler-error') refused.push(data.error)
+          if (event === 'key-distribution:received') received.push(data)
+        },
+      })
+      markConnected(bob, alice)
+      try {
+        await storeA.becomeAdmin()
+        await storeA.put('a.txt', 'alice')
+        await storeA.grant(bob.podId, ALL)
+        await waitFor(() => refused.length + received.length > 0, 2000, 'the key to be delivered')
+        assert.deepEqual(received, [])
+        assert.match(refused[0], /different bucket key is already stored/)
+      } finally {
+        await storeA.close()
+        await storeB.close()
+      }
+    })
 
     it('a granted peer given the founder option sends the key on again', async () => {
       const bus = createBus()
