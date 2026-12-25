@@ -216,7 +216,7 @@ const bm = {
   /** `identity: true` proves this page's pod key on every connection (see `rtcIdentityCreate`). */
   async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer }) {
     const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
-    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [] }
+    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0 }
     bm.rtc = st
 
     const signal = (payload) => st.ws.send(JSON.stringify({ type: 'signal', target: remote, envelope: payload }))
@@ -254,7 +254,13 @@ const bm = {
         } catch (e) { st.refusals.push(e.message) }
       } else if (kind === 'ice') {
         // Candidates for a description this side refused have no connection to go to.
-        try { await st.conn?.addIceCandidate(candidate) } catch (e) { if (!st.refusals.length) throw e }
+        try {
+          if (st.conn && !(await st.conn.addIceCandidate(candidate))) st.candidatesRefused += 1
+        } catch (e) {
+          if (st.refusals.length) return
+          st.iceErrors.push(`addIceCandidate: ${e.message}`)
+          throw e
+        }
       }
     })
     await new Promise((resolve, reject) => {
@@ -279,6 +285,33 @@ const bm = {
     st.signal({ kind: 'offer', description: offer, renegotiation: true })
   },
   rtcOpen() { return !!bm.rtc?.conn?.isOpen },
+  /** What this page refused or could not apply of the signalling it was sent. */
+  rtcErrors() { return [...bm.rtc.refusals, ...bm.rtc.iceErrors] },
+  /** From here on, keep every RTCPeerConnection this page makes, for `rtcReport`. */
+  rtcMade: null,
+  rtcWatch() {
+    if (bm.rtcMade) return
+    bm.rtcMade = []
+    const Native = globalThis.RTCPeerConnection
+    globalThis.RTCPeerConnection = class RTCPeerConnection extends Native {
+      constructor(...args) { super(...args); bm.rtcMade.push(this) }
+    }
+  },
+  /** How far each connection got: its states, and from `getStats` the DTLS state and the candidates and pairs. */
+  async rtcReport() {
+    const connections = await Promise.all((bm.rtcMade ?? []).map(async (pc) => {
+      const stats = [...(await pc.getStats().catch(() => new Map())).values()]
+      const candidate = (c) => `${c.protocol} ${c.address}:${c.port} ${c.candidateType}`
+      return {
+        connection: pc.connectionState, ice: pc.iceConnectionState, gathering: pc.iceGatheringState, signaling: pc.signalingState,
+        dtls: stats.filter((s) => s.type === 'transport').map((s) => s.dtlsState),
+        local: stats.filter((s) => s.type === 'local-candidate').map(candidate),
+        remote: stats.filter((s) => s.type === 'remote-candidate').map(candidate),
+        pairs: stats.filter((s) => s.type === 'candidate-pair').map((s) => ({ state: s.state, nominated: s.nominated, sent: s.bytesSent, received: s.bytesReceived })),
+      }
+    }))
+    return { events: bm.rtc?.events, refusals: bm.rtc?.refusals, iceErrors: bm.rtc?.iceErrors, candidatesRefused: bm.rtc?.candidatesRefused, connections }
+  },
   rtcStatus() {
     const c = bm.rtc.conn
     return {

@@ -78,6 +78,20 @@ export function exitCodeForHosts(entries) {
   return codes.size === 1 ? [...codes][0] : EXIT_CODE.GENERIC
 }
 
+/**
+ * What `meshctl hosts` says on stderr when it exits with a failure: the reason each host gave. Its `code` is the one the
+ * hosts share, or none when they failed in different ways.
+ * @param {unknown} entries - `cmdHosts`'s result.
+ * @returns {Error|null} `null` when a host answered.
+ */
+export function hostsError(entries) {
+  if (exitCodeForHosts(entries) === EXIT_CODE.OK) return null
+  const err = new Error(`no host answered: ${entries.map(({ host, error }) => `${host}: ${error.code} ${error.message}`).join('; ')}`)
+  const codes = new Set(entries.map((entry) => entry.error.code))
+  if (codes.size === 1) err.code = entries[0].error.code
+  return err
+}
+
 /** Thrown for bad argv -- caught by `cli.mjs` and reported as exit 2. */
 export class UsageError extends Error {
   /** @param {string} message */
