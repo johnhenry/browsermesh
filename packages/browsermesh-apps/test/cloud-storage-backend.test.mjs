@@ -419,6 +419,41 @@ describe('CloudStorageBackend', () => {
     await backend.close()
   })
 
+  it('importKeyRaw({ replaceUnused }) replaces a key only while no object needs it, also with a put on its way', async () => {
+    const other = () => crypto.getRandomValues(new Uint8Array(32))
+    const data = new Uint8Array(600 * 1024).fill(5) // three chunks: a swap in the middle would mix two keys
+    const cmd = (key) => ({ op: 'put', key, data: toBase64(data) })
+
+    const backend = createCloudStorageBackend({ bucket: freshBucket() })
+    const socket = await backend.connect()
+    await backend.importKeyRaw(other())
+    const delivered = other()
+    await assert.rejects(() => backend.importKeyRaw(delivered), /different bucket key/)
+    await backend.importKeyRaw(delivered, { replaceUnused: true })
+    assert.deepEqual(await backend.peekKeyRaw(), delivered)
+
+    await send(socket, cmd('a'))
+    await assert.rejects(() => backend.importKeyRaw(other(), { replaceUnused: true }), /different bucket key/)
+    // An object that is gone needs no key.
+    await send(socket, { op: 'delete', key: 'a' })
+    const next = other()
+    await backend.importKeyRaw(next, { replaceUnused: true })
+    assert.deepEqual(await backend.peekKeyRaw(), next)
+
+    for (const wait of [0, 1, 2, 4, 8]) {
+      const racing = send(socket, cmd('b'))
+      await new Promise((r) => setTimeout(r, wait))
+      await backend.importKeyRaw(other(), { replaceUnused: true }).catch(() => {})
+      assert.equal((await racing).stored, true)
+      const got = await send(socket, { op: 'get', key: 'b' })
+      assert.equal(got.error, undefined, `wait ${wait}`)
+      assert.deepEqual(fromBase64(got.data), data)
+      await send(socket, { op: 'delete', key: 'b' })
+    }
+    await socket.close()
+    await backend.close()
+  })
+
   it('the founder and the key are stored together, in either order, and neither write loses the other', async () => {
     for (const order of [['founder', 'key'], ['key', 'founder'], ['both']]) {
       const bucket = freshBucket()

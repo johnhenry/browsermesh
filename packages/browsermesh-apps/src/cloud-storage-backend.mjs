@@ -376,6 +376,10 @@ function resolveCloudStorageBackendClass() {
   /** @type {(() => boolean|Promise<boolean>)|null} see setKeyCreationGuard() */
   #mayCreateKey = null
 
+  /** `put`s begun, and those not finished, so that the key is never swapped under one -- see importKeyRaw() */
+  #putsBegun = 0
+  #putsInFlight = 0
+
   /** @type {Promise<void>|null} in-flight readiness bootstrap, shared by concurrent callers */
   #ready = null
 
@@ -525,22 +529,29 @@ function resolveCloudStorageBackendClass() {
     if (!cmd.key || typeof cmd.key !== 'string') return { error: 'key is required' }
     if (typeof cmd.data !== 'string') return { error: 'data (base64) is required' }
 
-    await this.#ensureKey()
+    this.#putsBegun += 1
+    this.#putsInFlight += 1
+    let entry
+    try {
+      await this.#ensureKey()
 
-    const plaintext = fromBase64(cmd.data)
-    const chunks = await this.#encryptAndChunk(plaintext)
+      const plaintext = fromBase64(cmd.data)
+      const chunks = await this.#encryptAndChunk(plaintext)
 
-    const previous = this.#manifest.get(cmd.key)
-    const entry = {
-      chunks,
-      size: plaintext.length,
-      contentType: cmd.contentType ?? null,
-      metadata: cmd.metadata ?? {},
-      version: (previous?.version || 0) + 1,
-      updatedAt: Date.now(),
+      const previous = this.#manifest.get(cmd.key)
+      entry = {
+        chunks,
+        size: plaintext.length,
+        contentType: cmd.contentType ?? null,
+        metadata: cmd.metadata ?? {},
+        version: (previous?.version || 0) + 1,
+        updatedAt: Date.now(),
+      }
+
+      this.#manifest.set(cmd.key, entry, this.#nextTimestamp(), this.#nodeId)
+    } finally {
+      this.#putsInFlight -= 1
     }
-
-    this.#manifest.set(cmd.key, entry, this.#nextTimestamp(), this.#nodeId)
     await this.#saveManifest()
     this.#fireManifestChange()
 
@@ -879,32 +890,70 @@ function resolveCloudStorageBackendClass() {
    * may already have encrypted chunks written under the existing key -- pass
    * `{ overwrite: true }` to force replacement (there is no supported way to
    * re-encrypt already-written chunks under the new key; this is an escape
-   * hatch for callers who know what they're doing, e.g. tests).
+   * hatch for callers who know what they're doing, e.g. tests). Pass
+   * `{ replaceUnused: true }` to replace it only if nothing in the manifest was
+   * encrypted with it, so that no object can become unreadable.
    *
    * @param {Uint8Array} rawKeyBytes - Exactly 32 bytes.
    * @param {object} [opts]
    * @param {boolean} [opts.overwrite=false]
+   * @param {boolean} [opts.replaceUnused=false]
    * @returns {Promise<void>}
    */
-  async importKeyRaw(rawKeyBytes, { overwrite = false } = {}) {
+  async importKeyRaw(rawKeyBytes, { overwrite = false, replaceUnused = false } = {}) {
     if (!(rawKeyBytes instanceof Uint8Array) || rawKeyBytes.length !== 32) {
       throw new Error('CloudStorageBackend.importKeyRaw: rawKeyBytes must be a 32-byte Uint8Array')
     }
 
     const existing = await this.peekKeyRaw()
     if (existing && !overwrite) {
-      if (!bytesEqual(existing, rawKeyBytes)) {
+      if (bytesEqual(existing, rawKeyBytes)) {
+        this.#bucketKey = existing
+        return
+      }
+      const begun = this.#putsBegun
+      const unused = replaceUnused && !(await this.#isKeyInUse(existing))
+      // Nothing is awaited between this check and the assignment below: a
+      // `put` that began meanwhile may have used the old key, a later one
+      // uses the new key.
+      if (!unused || this.#putsInFlight > 0 || this.#putsBegun !== begun) {
         throw new Error(
           'CloudStorageBackend.importKeyRaw: a different bucket key is already stored locally ' +
           '-- pass { overwrite: true } to replace it (existing encrypted chunks will not be re-encrypted)',
         )
       }
-      this.#bucketKey = existing
-      return
     }
 
     this.#bucketKey = rawKeyBytes.slice()
     await this.#saveKeyDocs()
+  }
+
+  /**
+   * Whether any object in the manifest was encrypted with `key`. An object of
+   * this peer's own whose first chunk is not held here counts as one: that
+   * cannot be tried.
+   * @param {Uint8Array} key
+   * @returns {Promise<boolean>}
+   */
+  async #isKeyInUse(key) {
+    await this.#ensureReady()
+    for (const { value, nodeId, tombstone } of Object.values(this.#manifest.toJSON().entries)) {
+      const first = tombstone ? null : value?.chunks?.[0]
+      if (!first) continue
+      const ciphertext = await this.#chunkStore.get(first.cid)
+      if (!ciphertext) {
+        if (nodeId === this.#nodeId) return true
+        continue
+      }
+      try {
+        await aesDecrypt(ciphertext, key, fromBase64(first.iv))
+        return true
+      } catch (err) {
+        // Only a failed authentication says "another key"; anything else says nothing.
+        if (err?.name !== 'OperationError' && !err?.message?.startsWith('Decryption failed')) return true
+      }
+    }
+    return false
   }
 
   // -----------------------------------------------------------------------
