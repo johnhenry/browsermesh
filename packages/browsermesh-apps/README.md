@@ -877,10 +877,8 @@ such an identity as well, with `signsOn`, the node that signs with it: the
 identity can also be the pod id of a second device, which was then not told. If it
 is no pod id anywhere, you can ignore that entry.
 
-Revoking `admin` stops what that admin signs from then on. The time in a record
-is the signer's own claim, so a removed admin can still write a grant with a
-time from before its removal, and it counts if somebody else passes it on. To cut
-off an admin that you no longer trust, make a new bucket.
+A removed admin may still be able to let somebody in. If you no longer trust an
+admin, make a new bucket.
 
 ```js
 const { unconfirmed } = await store.revoke(peer, ['read', 'write', 'list'])
