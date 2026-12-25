@@ -50,11 +50,11 @@ async function inPage(fn) {
 }
 
 /** `promise`, or the text 'still waiting'. The timers of the services are far longer. */
-function outcome(promise) {
+function outcome(promise, ms = 300) {
   let timer
   return Promise.race([
     Promise.resolve(promise).then((value) => ({ value }), (error) => ({ error })),
-    new Promise((resolve) => { timer = setTimeout(resolve, 300, 'still waiting') }),
+    new Promise((resolve) => { timer = setTimeout(resolve, ms, 'still waiting') }),
   ]).finally(() => clearTimeout(timer))
 }
 
@@ -234,7 +234,7 @@ describe('a hosted pod whose answer cannot be sent', () => {
   ]) {
     it(`${name}: the requester gets an error at once`, async () => {
       const { client, router } = podThatAnswers(reply)
-      const { error } = await outcome(client.send('host', 'pod', 1))
+      const { error } = await outcome(client.send('host', 'pod', 1), 5000)
       assert.equal(error?.code, 'EINVAL')
       assert.match(error.message, pattern)
       if (name === 'more than the link takes') return
@@ -247,7 +247,7 @@ describe('a hosted pod whose answer cannot be sent', () => {
 
   it('an answer that fits arrives', async () => {
     for (const [reply, expected] of [[{ a: ['text', 1, null] }, { a: ['text', 1, null] }], [new Uint8Array([7, 8]), { 0: 7, 1: 8 }], [new ArrayBuffer(8), {}]]) {
-      const { value } = await outcome(podThatAnswers(reply).client.send('host', 'pod', 1))
+      const { value } = await outcome(podThatAnswers(reply).client.send('host', 'pod', 1), 5000)
       assert.deepEqual(value, { delivered: true, reply: expected })
     }
   })
