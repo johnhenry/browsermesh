@@ -24,8 +24,8 @@ Needs Node 26 or later. `@johnhenry/browsermesh-apps` and `@johnhenry/browsermes
 Peer dependencies: `@johnhenry/browsermesh-apps` `>=0.21.0` (the protocol channel and its streams; the `./browser` entry
 needs `>=0.25.0`, which has `@johnhenry/browsermesh-apps/lean-node`) and
 `@johnhenry/browsermesh-netway` `>=0.3.0` (the socket a consumer gets, and the backend). The provider's Node entry
-(`./node`) also needs `@johnhenry/wsh` `>=0.55.0` (an optional peer dependency: its address guard,
-`@johnhenry/wsh/address-guard`). The consumer entry imports no `node:` module and no wsh. Real WebRTC from Node needs
+(`./node`) also needs `@johnhenry/wsh` `>=0.69.0` (an optional peer dependency: its address guard,
+`@johnhenry/wsh/address-guard`, and its Wisp core, `@johnhenry/wsh/wisp`). The consumer entry imports no `node:` module and no wsh. Real WebRTC from Node needs
 `node-datachannel` (an optional dependency). [Installing for a page](#installing-for-a-page-that-only-consumes) says what
 a consumer-only install brings, and how to leave the provider's parts out.
 
@@ -167,7 +167,7 @@ npm install --omit=optional @johnhenry/browsermesh-egress @johnhenry/browsermesh
 
 (`--omit=optional` also leaves out the five `@johnhenry/browsermesh-*` packages the package lists as optional, which is why
 they are named. `isolated-vm` is then not fetched at all.) A provider started without what it needs says so: `./node` throws
-"needs @johnhenry/wsh 0.55.0 or later", and the command line exits with "WebRTC is not available: the optional dependency
+"needs @johnhenry/wsh 0.69.0 or later", and the command line exits with "WebRTC is not available: the optional dependency
 node-datachannel is not installed" or names the browsermesh package it could not load, each with the command to run. The engines
 field and the optional dependencies are left as they are: moving `node-datachannel` out of `optionalDependencies` would stop
 `npx @johnhenry/browsermesh-egress` from having WebRTC, and the engines floor is the family's.
@@ -259,7 +259,7 @@ stats(), connections, started }`.
 | `resolve` | required | `({ name, wide, signal, timeoutMs }) => Promise<[{ address, class }]>`: the A records, checked by the same policy |
 | `exchange` | none | the fetch form's HTTP client, `({ url, method, headers, body, dial, signal, ... }) => Promise<{ status, headers, body }>`; `nodeDialer().exchange` builds it. **Without one the fetch form is answered `not-offered`.** The provider then sees what it fetches |
 | `dialUdp` | none | `({ host, port, wide, signal, timeoutMs }) => Promise<{ socket, address, class }>`: a datagram socket connected to the address that was checked (`nodeDialer().dialUdp`). Without one UDP is answered `not-offered` |
-| `wispCore` | none | the shared Wisp core, `@johnhenry/wsh/wisp` of wsh 0.69.0 or later. `nodeDialer().wispCore` is it, and the `./node` entry exports it for a provider with its own `dial`. With it, [Wisp](#wisp)'s stream rules are read by the shared parser |
+| `wispCore` | none | the shared Wisp core, `@johnhenry/wsh/wisp` of wsh 0.69.0 or later. `nodeDialer().wispCore` is it, and the `./node` entry exports it for a provider with its own `dial`. [Wisp](#wisp) needs it: with `wisp` on and no core, `start()` throws |
 | `fetchMethods` | `['GET', 'HEAD']` | methods the fetch form serves: any of GET HEAD POST PUT PATCH DELETE OPTIONS (never CONNECT or TRACE) |
 | `identifyConsumers` | `false` | add `x-browsermesh-consumer: <pod id>` to each fetch request; off, the destination never learns who asked |
 | `auditUrls` | `'none'` | what the audit says of a fetched URL: `'none'` (the length of path and query only), `'path'` (and the path), `'full'` (and the query) |
@@ -669,8 +669,11 @@ const WispSocket = wispWebSocketClass(link)       // for a Wisp client that only
   keep serving. `stop()`, a revoked opt-in (`revoked`) and the indicator's stop end sessions too; a revoked TCP grant closes only
   the streams it admitted. `provider.wisp.counters()` and `stats().wisp` count sessions, streams, bytes, refusals and ends.
 - **Versions 1 and 2.** `link.wisp({ version: 1 })` asks for version 1; version 2 (the default) sends INFO first and offers
-  the UDP extension only when UDP is allowed. The codec is this package's own; it is tested against wisp-js's client and
-  parser in both versions.
+  the UDP extension only when UDP is allowed. It is tested against wisp-js's client and parser in
+  both versions.
+- **It runs on wsh's shared Wisp core** (`@johnhenry/wsh/wisp`), which `nodeDialer()` hands over as `wispCore`. A provider with
+  its own `dial` passes it too (`import { wispCore } from '@johnhenry/browsermesh-egress/node'`), and that `dial` must say which
+  `address` it reached. A page that consumes loads no wsh.
 
 In `grants.json`:
 

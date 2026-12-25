@@ -23,8 +23,8 @@ function taken(result, where) {
 }
 
 /**
- * The provider's stream rules: its ceiling, and what a peer gets of it. With a core, the rules a session runs under are the
- * core's reading of the blocks; without one they are egress's own (`wisp-policy.mjs`). Either way egress's reader goes first, so
+ * The provider's stream rules: its ceiling, and what a peer gets of it. The rules a session runs under are the core's reading of
+ * the blocks. Without a core (a provider that is made, and cannot start) they are egress's own (`wisp-policy.mjs`). Either way egress's reader goes first, so
  * a bad block is refused with the same words, and a block both readers do not take is refused.
  * @param {object} opts
  * @param {object} opts.rules - the ceiling, a `streamRules` block as written
@@ -74,7 +74,7 @@ const DIAL_CODES = new Set(['ADDRESS_REFUSED', 'NAME_NOT_FOUND', 'ENOTFOUND', 'L
  *   dialHost              the provider's checked dial, public addresses only
  *   lease.end             a revoked grant (0x48), a spent time budget (0x49)
  *
- * It has the interface `createWispGuard` has, and takes its options, with `policies` (`createWispRules`) besides. What `rulesFor`
+ * `policies` is what `createWispRules` made. What `rulesFor`
  * answers may change from one session of a peer to the next: each session keeps the ports and UDP it was opened with, and the
  * caps are those of the peer's newest session.
  */
@@ -325,7 +325,7 @@ const wholeDatagrams = (socket, max) => ({
 
 /**
  * Serve one Wisp session with the core's `createWispServer`, over egress's stream pair (`framedStreamTransport`) and a
- * connection of `createCoreWispGuard`. The options and the answer are those of `serveWispSession`. `onEnd` gets the first cause
+ * connection of `createCoreWispGuard`. `onEnd` gets the first cause
  * there was: what `end` was given, the guard's reason, the carrier's, or `bad-frame` when the client broke the protocol.
  */
 export function serveCoreWispSession(core, { transport, connection, version = 2, udp = false, bufferFrames = 32, maxQueuedBytes = 8 << 20, handshakeTimeoutMs = 10_000, onEnd }) {
