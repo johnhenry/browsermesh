@@ -375,6 +375,9 @@ export function createChunkReplicationService({
       /** cid -> the `fetchChunk()` calls that wait for it, for when it comes by a push. @type {Map<string, Set<(bytes: Uint8Array) => void>>} */
       const awaited = new Map()
 
+      /** The errors of requests that the peer answered with "not found". @type {WeakSet<Error>} */
+      const notFound = new WeakSet()
+
       /** The `fetchChunk()` calls under way: ends each when the store is closed. @type {Set<() => void>} */
       const searches = new Set()
 
@@ -571,7 +574,9 @@ export function createChunkReplicationService({
         pending.limit.stop()
 
         if (msg.error) {
-          pending.reject(new Error(`chunk-replication: fetch of ${msg.cid} from ${fromPubKey} failed: ${msg.error}`))
+          const err = new Error(`chunk-replication: fetch of ${msg.cid} from ${fromPubKey} failed: ${msg.error}`)
+          if (msg.error === 'not found') notFound.add(err)
+          pending.reject(err)
           return
         }
         if (Array.isArray(data)) {
@@ -723,25 +728,27 @@ export function createChunkReplicationService({
        * deliberate limitation" section).
        *
        * `waiting` are the peers that say they have it and are not `tried` yet;
-       * answers count until `close()`. `done()`: no more answers are expected,
+       * answers count until `close()`. `offered` are all that said so. `done()`: no more answers are expected,
        * as everybody has been tried or `haveQueryTimeoutMs` is over.
        * @param {string} cid
        * @param {() => void} changed - Called when one of these may have changed.
-       * @returns {{asked: Set<string>, waiting: Set<string>, tried: Set<string>, done: () => boolean, close: () => void}}
+       * @returns {{asked: Set<string>, offered: Set<string>, waiting: Set<string>, tried: Set<string>, done: () => boolean, close: () => void}}
        */
       function askWhoHas(cid, changed) {
         const asked = new Set(connectedPeers())
         const queryId = nextRequestId()
         const tried = new Set()
         const waiting = new Set()
+        const offered = new Set()
         let ended = false
         const time = limit(asked, haveQueryTimeoutMs, () => { ended = true; time.stop(); changed() })
-        pendingHaveQueries.set(queryId, { asked, has(pubKey) { if (!tried.has(pubKey)) waiting.add(pubKey); changed() } })
+        pendingHaveQueries.set(queryId, { asked, has(pubKey) { offered.add(pubKey); if (!tried.has(pubKey)) waiting.add(pubKey); changed() } })
         for (const pubKey of asked) {
           ctx.sendTo(pubKey, envelopeType, { bucketId, kind: 'chunk-have-query', queryId, cid }).catch(() => {})
         }
         return {
           asked,
+          offered,
           waiting,
           tried,
           done: () => ended || tried.size === asked.size,
@@ -793,7 +800,8 @@ export function createChunkReplicationService({
        * next holder is asked when one fails, after `fetchTimeoutMs` (sooner if
        * so many wait that the total would not do for all), or at once if it is
        * a better one: with known access, or one that has delivered before, and
-       * not one that has kept this read waiting. Requests under way stay open,
+       * not one that has kept this read waiting. Among those that have, one
+       * that also delivered is better. Requests under way stay open,
        * and the first that delivers counts.
        * @param {string} cid
        * @param {{late?: Set<string>, delivered?: Set<string>, first?: string|null}} [seen] - What one read of several
@@ -805,6 +813,9 @@ export function createChunkReplicationService({
         const late = seen.late ??= new Set()
         const delivered = seen.delivered ??= new Set()
         const isGood = (pubKey) => !late.has(pubKey) && (delivered.has(pubKey) || hasAccess(pubKey))
+        const rank = (pubKey) => (isGood(pubKey) ? 2 : delivered.has(pubKey) ? 1 : 0)
+        /** The best of them, the first if several are as good. */
+        const best = (peers) => [...peers].reduce((a, b) => (a === undefined || rank(b) > rank(a) ? b : a), undefined)
 
         /** What ended the search: `{ bytes }`, `{ error }`, or nothing when the time was up. */
         let result = null
@@ -848,7 +859,8 @@ export function createChunkReplicationService({
               ctx.emit('chunk-replication:read-repair', { bucketId, cid, from: pubKey })
               end({ bytes })
             } catch (err) {
-              late.add(pubKey)
+              // Not its fault if it was asked without having said that it has this chunk.
+              if (!notFound.has(err) || holders.offered.has(pubKey)) late.add(pubKey)
               lastErr = err
               if (Date.now() < open.get(pubKey)) nextAt = 0 // else the next one has had its turn already
               log('chunk-replication:fetch-attempt-failed', { bucketId, cid, from: pubKey, error: err?.message || String(err) })
@@ -861,9 +873,9 @@ export function createChunkReplicationService({
           // Who has just delivered a chunk of the same read is asked without waiting for its word.
           if (holders.asked.has(seen.first) && isGood(seen.first)) ask(seen.first)
           while (!isOver) {
-            const next = [...holders.waiting].find(isGood) ?? [...holders.waiting][0]
+            const next = best(holders.waiting)
             const wait = nextAt - Date.now()
-            if (next && (open.size === 0 || wait <= 0 || (isGood(next) && ![...open.keys()].some(isGood)))) {
+            if (next && (open.size === 0 || wait <= 0 || rank(next) > rank(best(open.keys())))) {
               for (const [pubKey, until] of open) if (until <= Date.now()) late.add(pubKey)
               ask(next)
               continue
