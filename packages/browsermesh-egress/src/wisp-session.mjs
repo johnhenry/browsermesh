@@ -61,6 +61,7 @@ export function framedStreamTransport({ down, up, client, maxMessageBytes = 6553
   return {
     client,
     maxMessageBytes,
+    highWater,
     get bufferedAmount() { return buffered },
     get closed() { return closed },
     send(frame) {

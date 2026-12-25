@@ -18,7 +18,7 @@ import { checkHost, setsCovering, compileSets, EGRESS_SCOPES } from './destinati
 import { BUDGET_NAMES, EgressError, REFUSAL_CODES, refusalAnswer } from './errors.mjs'
 import { CONSUMER_HEADER, DEFAULT_FETCH_METHODS, FETCH_USER_AGENT, KNOWN_METHODS, MAX_HEADERS, NO_BODY_STATUSES, REDIRECT_STATUSES, headerBytes, originOf, parseTarget, requestHeaders, responseHeaders } from './http-policy.mjs'
 import { createByteBudget, createInflight, createRateLimiter, resolveLimits } from './limits.mjs'
-import { createCoreWispGuard, createWispRules, isWispCore } from './wisp-core.mjs'
+import { createCoreWispGuard, createWispRules, isWispCore, serveCoreWispSession } from './wisp-core.mjs'
 import { createWispGuard } from './wisp-guard.mjs'
 import { framedStreamTransport, serveWispSession } from './wisp-session.mjs'
 import {
@@ -1083,7 +1083,7 @@ export function createMeshEgress({
         endConnection(conn, 'killed')
         return
       }
-      conn.session = serveWispSession({
+      conn.session = (wispCore ? (options) => serveCoreWispSession(wispCore, options) : serveWispSession)({
         transport: conn.transport,
         connection,
         version: conn.version,
