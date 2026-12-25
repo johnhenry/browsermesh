@@ -45,7 +45,8 @@ async function waitFor(fn, timeoutMs, what) {
 }
 
 const FRAMES = 400
-const FRAME_BYTES = 16 * 1024          // 6.4 MB in all, well past the marks below
+const FRAME_BYTES = 16 * 1024          // 6.4 MB in all
+const MAX_FRAMES = 8192                // the most a burst grows to while nothing has been held yet
 const HIGH = 256 * 1024
 const LOW = 64 * 1024
 
@@ -77,8 +78,13 @@ describeIfReal('sendBuffer against real peers', () => {
     return { alice, bob }
   }
 
-  /** Send FRAMES numbered frames in one synchronous burst; resolve with what arrived and how the queue looked. */
-  async function burst(aliceOpts) {
+  /**
+   * Send numbered frames in one synchronous burst; resolve with what arrived and how the queue looked.
+   *
+   * The native stack takes frames off the buffer on its own thread while the burst is being made, and a fast machine can keep
+   * up with it. So with `untilHeld` the burst goes on until a frame was held (and FRAMES more behind it), however long that takes.
+   */
+  async function burst(aliceOpts, { untilHeld = false } = {}) {
     const { alice, bob } = await connected(aliceOpts)
     try {
       const got = []
@@ -86,13 +92,16 @@ describeIfReal('sendBuffer against real peers', () => {
       const pad = 'x'.repeat(FRAME_BYTES - 8)
       const started = performance.now()
       let peakHeld = 0
-      for (let i = 0; i < FRAMES; i++) {
-        alice.send(String(i).padStart(8, '0') + pad)
-        peakHeld = Math.max(peakHeld, alice.queuedSends.frames)
+      let sent = 0
+      for (let end = FRAMES; sent < end; sent++) {
+        alice.send(String(sent).padStart(8, '0') + pad)
+        const { frames } = alice.queuedSends
+        if (untilHeld && peakHeld === 0) end = frames > 0 ? sent + FRAMES : Math.min(MAX_FRAMES, sent + FRAMES)
+        peakHeld = Math.max(peakHeld, frames)
       }
-      await waitFor(() => got.length === FRAMES, 30_000, `${FRAMES} frames delivered (got ${got.length})`)
+      await waitFor(() => got.length === sent, 60_000, `${sent} frames delivered`)
       const ms = performance.now() - started
-      return { got, peakHeld, ms, left: alice.queuedSends }
+      return { got, sent, peakHeld, ms, left: alice.queuedSends }
     } finally {
       alice.close()
       bob.close()
@@ -101,18 +110,18 @@ describeIfReal('sendBuffer against real peers', () => {
 
   it('delivers every frame of a burst in order, holding what is above the high-water mark on this side', async () => {
     const off = await burst({})
-    const on = await burst({ sendBuffer: { highWaterMark: HIGH, lowWaterMark: LOW } })
+    const on = await burst({ sendBuffer: { highWaterMark: HIGH, lowWaterMark: LOW } }, { untilHeld: true })
 
     for (const run of [off, on]) {
-      assert.equal(run.got.length, FRAMES)
+      assert.equal(run.got.length, run.sent)
       run.got.forEach((m, i) => assert.equal(m.slice(0, 8), String(i).padStart(8, '0'), `frame ${i} is in place`))
     }
     assert.equal(off.peakHeld, 0, 'nothing is held without the option')
     assert.ok(on.peakHeld > 0, 'a burst past the high-water mark is held on this side')
     assert.deepEqual(on.left, { frames: 0, bytes: 0 }, 'the queue drained')
 
-    const mb = (FRAMES * FRAME_BYTES) / (1024 * 1024)
-    console.log(`# sendBuffer reading: ${mb.toFixed(1)} MiB in ${FRAMES} frames; off ${off.ms.toFixed(0)} ms, on ${on.ms.toFixed(0)} ms ` +
+    const took = (run) => `${((run.sent * FRAME_BYTES) / (1024 * 1024)).toFixed(1)} MiB in ${run.ms.toFixed(0)} ms`
+    console.log(`# sendBuffer reading: off ${took(off)}, on ${took(on)} ` +
       `(high ${HIGH}, low ${LOW}, peak held ${on.peakHeld} frames)`)
   })
 })
