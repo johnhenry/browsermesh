@@ -535,4 +535,39 @@ describe('chunk-replication: lazy pull / read-repair', () => {
     const elapsed = Date.now() - start
     assert.ok(elapsed < 1000, `fetchChunk() must fail promptly even when a responder ghosts the actual fetch (took ${elapsed}ms)`)
   })
+
+  for (const has of [false, true]) {
+    it(`a peer that pushes other chunks for ever and never this one does not hold fetchChunk() for ever (${has ? 'it says that it has it' : 'it does not answer'}, #581)`, { timeout: 10_000 }, async (t) => {
+      const alice = await createPeer('alice')
+      const bob = await createPeer('bob')
+      const { nodeA, nodeB } = wireNodes(alice, bob)
+      markConnected(alice, bob)
+      alice.registry.grantCapabilities(bob.podId, [`${RESOURCE}:read`, `${RESOURCE}:write`])
+      const send = (msg) => nodeB.sendTo(alice.podId, { type: 'chunk-replication', bucketId: BUCKET, ...msg })
+      nodeB.onIncomingData((_from, m) => {
+        if (has && m?.kind === 'chunk-have-query') send({ kind: 'chunk-have-response', queryId: m.queryId, cid: m.cid, has: true })
+      })
+      const push = async (n, cid) => {
+        const bytes = new Uint8Array([n >> 8, n & 255])
+        cid ??= Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex')
+        await send({ kind: 'chunk-push', requestId: 'r', cid, data: Buffer.from(bytes).toString('base64') })
+      }
+      let n = 0
+      const timer = setInterval(() => push(++n), 20)
+      t.after(() => clearInterval(timer))
+
+      const backendA = createBackendFor(alice)
+      const { api } = attachService(nodeA, undefined, createChunkReplicationService({
+        bucketId: BUCKET, cloudStorageBackend: backendA, haveQueryTimeoutMs: 100, fetchTimeoutMs: 100,
+      }))
+      const wanted = 'ab'.repeat(32)
+      const start = Date.now()
+      const fetched = assert.rejects(api.fetchChunk(wanted), has ? /timed out/ : /no connected peer has chunk/)
+      await push(1, wanted) // other bytes under its name: not taken
+      await fetched
+      assert.ok(Date.now() - start > 300, 'the other chunks gave it more time')
+      assert.ok(Date.now() - start < 5000, `${Date.now() - start} ms`)
+      assert.equal(await backendA.hasChunkRaw(wanted), false)
+    })
+  }
 })
