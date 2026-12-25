@@ -102,6 +102,9 @@ Locally you may point Playwright at a browser you already have with
   spec loads, boots under the strict policy with the `realm` option (the realm package imported lazily, the signed
   descriptor made in the test process and handed in as text) and `node.realm` holds the descriptor; without the option
   the realm package is never fetched. Joining a realm from a page is not covered yet (the later slices of #479).
+- The `sendBuffer` option on a browser's own data channel (`send-buffer.spec.mjs`, #491): a 4 MiB burst arrives whole and in
+  order with the option off and on; on, part of it is held on the page's side, the channel's buffer stays at the high-water
+  mark and one frame at most, and `bufferedamountlow` drains the rest. The times it prints are a reading, not a check.
 - Examples 01, 02 and 05 unmodified in a page (their own transports stay
   simulated).
 - The packages load and run under the strict policy above.
