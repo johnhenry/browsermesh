@@ -868,6 +868,14 @@ export class PexStrategy extends DiscoveryStrategy {
 // SharedWorkerRelayStrategy
 // ---------------------------------------------------------------------------
 
+/**
+ * Pages share one SharedWorker only if both its name and its URL are the same.
+ * A `blob:` URL is new for every page, so the script is a `data:` URL, which is
+ * the same text everywhere. Pages whose releases have a different WORKER_SCRIPT
+ * get a worker each and do not meet through this strategy.
+ */
+const WORKER_NAME = 'browsermesh-mesh-relay';
+
 const WORKER_SCRIPT = `
   const registry = new Map();
   const ports = new Map();
@@ -928,6 +936,10 @@ export function supportsSharedWorker() {
  * The SharedWorker maintains a peer registry and forwards messages
  * between connected ports.
  *
+ * The default worker is a `data:` URL: a page with a Content-Security-Policy
+ * needs `worker-src data:`, or a `createWorkerFn` that starts one from a URL
+ * the policy allows (the same URL and name in every page).
+ *
  * **Not available in Android WebView**, which ships no SharedWorker at all.
  * Check `supportsSharedWorker()` before starting this strategy, or supply
  * `createWorkerFn` to provide your own. `start()` throws a named error rather
@@ -948,7 +960,7 @@ export class SharedWorkerRelayStrategy extends DiscoveryStrategy {
 
   /**
    * @param {object} [opts]
-   * @param {Function} [opts.createWorkerFn] - Injectable factory for testing
+   * @param {Function} [opts.createWorkerFn] - Returns the SharedWorker to use instead of the default one
    */
   constructor({ createWorkerFn } = {}) {
     super({ type: 'shared-worker' })
@@ -971,16 +983,8 @@ export class SharedWorkerRelayStrategy extends DiscoveryStrategy {
       )
     }
 
-    const factory = this.#createWorkerFn ?? (() => {
-      const blob = new Blob([WORKER_SCRIPT], { type: 'application/javascript' })
-      const url = URL.createObjectURL(blob)
-      // The name is a rendezvous point: pages that pass the same name share one
-      // SharedWorker, so two releases with different names would never meet.
-      // It keeps its earlier value on purpose; supply `createWorkerFn` to use your own.
-      const worker = new SharedWorker(url, 'clawser-mesh-relay')
-      URL.revokeObjectURL(url)
-      return worker
-    })
+    const factory = this.#createWorkerFn ?? (() =>
+      new SharedWorker(`data:text/javascript,${encodeURIComponent(WORKER_SCRIPT)}`, WORKER_NAME))
 
     this.#worker = factory()
     this.#port = this.#worker.port

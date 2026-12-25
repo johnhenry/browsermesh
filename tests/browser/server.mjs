@@ -95,15 +95,16 @@ export async function buildImportMap() {
  * (`?frame-ancestors=<origin>`, `?frame-src=<origin>,<origin>`); the values
  * must be exact loopback origins of this test double. Every other page keeps
  * `frame-ancestors 'none'` and no `frame-src` (so `default-src 'none'` blocks frames).
+ * Likewise `?worker-src=data` allows workers from `data:` URLs; no other page can start one.
  */
 const LOOPBACK_ORIGIN = /^http:\/\/127\.0\.0\.1:\d+$/
 export function framing(search = '') {
   const params = new URLSearchParams(search)
   const origins = (name) => (params.get(name) ?? '').split(',').filter((o) => LOOPBACK_ORIGIN.test(o))
-  return { ancestors: origins('frame-ancestors'), src: origins('frame-src') }
+  return { ancestors: origins('frame-ancestors'), src: origins('frame-src'), dataWorkers: params.get('worker-src') === 'data' }
 }
 
-export const CSP = (nonce, { ancestors = [], src = [] } = {}) => [
+export const CSP = (nonce, { ancestors = [], src = [], dataWorkers = false } = {}) => [
   "default-src 'none'",
   `script-src 'self' 'nonce-${nonce}'`,
   "connect-src 'self'",
@@ -112,6 +113,7 @@ export const CSP = (nonce, { ancestors = [], src = [] } = {}) => [
   "base-uri 'none'",
   "form-action 'none'",
   ...(src.length ? [`frame-src ${src.join(' ')}`] : []),
+  ...(dataWorkers ? ['worker-src data:'] : []),
   `frame-ancestors ${ancestors.length ? ancestors.join(' ') : "'none'"}`,
 ].join('; ')
 

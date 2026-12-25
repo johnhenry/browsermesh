@@ -1077,6 +1077,23 @@ describe('SharedWorkerRelayStrategy', () => {
     await strategy.stop();
   });
 
+  it('two strategies ask for the same default worker: one URL, one name', async () => {
+    // A browser matches a SharedWorker by URL and name; a blob: URL is new each time, so nobody ever met.
+    const asked = [];
+    globalThis.SharedWorker = function (url, name) {
+      asked.push([url, name]);
+      return createMockSharedWorker();
+    };
+    try {
+      for (let i = 0; i < 2; i++) await new SharedWorkerRelayStrategy().start();
+    } finally {
+      delete globalThis.SharedWorker;
+    }
+    assert.deepEqual(asked[0], asked[1]);
+    assert.match(asked[0][0], /^data:text\/javascript,/);
+    assert.equal(asked[0][1], 'browsermesh-mesh-relay');
+  });
+
   it('start activates the strategy', async () => {
     await strategy.start();
     assert.equal(strategy.active, true);
