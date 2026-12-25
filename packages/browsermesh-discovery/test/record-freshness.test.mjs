@@ -634,6 +634,57 @@ describe('a peer that more than one strategy knows', () => {
     assert.deepEqual(a.lost, ['b'])
   })
 
+  const hooks = {
+    'throws': () => { throw new Error('no') },
+    'is not a function': 'text',
+    'is async': async (podId) => localRecord(podId),
+    'is async and rejects': async () => { throw new Error('no') },
+    'never settles': () => new Promise(() => {}),
+    'returns true': () => true,
+    'returns a plain object': (podId) => ({ podId, isExpired: () => false }),
+    'returns the record of another peer': () => localRecord('evil'),
+    'returns a record that throws': (podId) => Object.assign(localRecord(podId), { isExpired() { throw new Error('no') } }),
+  }
+  for (const [name, hook] of Object.entries(hooks)) {
+    it(`a _current() that ${name} counts as no record`, async () => {
+      class Own extends ManualStrategy {
+        constructor() { super(); Object.defineProperty(this, 'type', { value: 'own' }) }
+      }
+      const own = new Own()
+      own._current = hook
+      const rejected = []
+      const onRejected = (e) => rejected.push(e)
+      process.on('unhandledRejection', onRejected)
+      try {
+        const relayed = relay()
+        const a = await both(own, relayed)
+        receive({ type: 'peers', peers: ['a', 'b', 'c'] })
+        receive({ type: 'peer-left', podId: 'b' })
+        await pass(TTL + 15_000)
+        assert.equal(a.getPeer('b'), null)
+        assert.deepEqual(a.lost, ['b'])
+        assert.ok(a.getPeer('c'), 'the strategies after it are asked too')
+        assert.equal(a.removeStrategy('own'), true)
+        assert.equal(a.getPeer('c').source, 'relay')
+        await settle()
+        assert.deepEqual(rejected, [])
+      } finally { process.off('unhandledRejection', onRejected) }
+    })
+  }
+
+  it('DHT: a record of another peer, stored under the id of one that is gone, does not keep it', async () => {
+    const strategy = new DhtDiscoveryStrategy({ localId: 'a' })
+    const a = await both(strategy, relay())
+    receive({ type: 'peers', peers: ['a', 'b'] })
+    receive({ type: 'peer-left', podId: 'b' })
+    for (let i = 0; i < 4; i++) {
+      strategy.dhtNode.handleMessage('x', { type: DHT_STORE, key: 'b', value: localRecord('evil').toJSON() })
+      await pass(15_000)
+    }
+    assert.equal(a.getPeer('b'), null)
+    assert.deepEqual(a.lost, ['b'])
+  })
+
   it('a strategy of an app that does not extend DiscoveryStrategy has no say in it', async () => {
     const own = { type: 'own', onDiscovered() {}, async start() {}, async stop() {}, async announce() {}, async query() { return [] } }
     const manual = new ManualStrategy()

@@ -1571,9 +1571,9 @@ export class DiscoveryManager {
     if (idx === -1) return false;
     const [removed] = this.#strategies.splice(idx, 1);
     for (const [podId, record] of this.#peers) {
-      if (removed._current?.(podId) !== record) continue;
+      if (this.#heldBy(removed, podId) !== record) continue;
       // The strategy may keep its record alive: from here on, a copy.
-      this.#peers.set(podId, this.#currentRecord(podId) ?? DiscoveryRecord.fromJSON(record.toJSON()));
+      this.#peers.set(podId, this.#currentRecord(podId) ?? DiscoveryRecord.fromJSON(record));
     }
     return true;
   }
@@ -1614,9 +1614,24 @@ export class DiscoveryManager {
   /** What the strategies hold for a peer right now, or null. */
   #currentRecord(podId, now = Date.now()) {
     for (const s of this.#strategies) {
-      const record = s._current?.(podId);
-      if (record && !record.isExpired?.(now)) return record;
+      const record = this.#heldBy(s, podId, now);
+      if (record) return record;
     }
+    return null;
+  }
+
+  /**
+   * What one strategy holds for a peer right now, or null. A strategy may be an
+   * app's own, and what it holds may come from another peer: anything but a
+   * record of this very peer counts as no record.
+   */
+  #heldBy(strategy, podId, now = Date.now()) {
+    try {
+      const record = strategy._current?.(podId);
+      if (record instanceof DiscoveryRecord) return record.podId === podId && !record.isExpired(now) ? record : null;
+      // The hook is synchronous. Of an async one, only a rejection is taken care of.
+      if (typeof record?.then === 'function') Promise.resolve(record).catch(() => {});
+    } catch (e) { silentCatch('discovery', 'current-record', e) }
     return null;
   }
 
