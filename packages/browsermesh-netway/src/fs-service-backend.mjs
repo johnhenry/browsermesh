@@ -182,8 +182,10 @@ export class FsServiceBackend extends Backend {
             const file = await this.#resolveFile(cmd.path);
             const blob = await file.getFile();
             const data = new Uint8Array(await blob.arrayBuffer());
-            // Send as base64 for JSON transport
-            result = { data: btoa(String.fromCharCode(...data)), size: data.length };
+            // Send as base64 for JSON transport. In pieces: every byte spread into one call is on the call stack.
+            let text = '';
+            for (let i = 0; i < data.length; i += 8192) text += String.fromCharCode(...data.subarray(i, i + 8192));
+            result = { data: btoa(text), size: data.length };
             break;
           }
           case 'write': {

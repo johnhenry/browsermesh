@@ -161,6 +161,52 @@ export const uses = {
   },
 }
 
+/** `put()` and `get()` of objects of these sizes, compared byte for byte, and what `put()` says to one that is too large. */
+export async function largeObjects(sizes) {
+  const { CloudStorage } = await import('@johnhenry/browsermesh-apps')
+  const [alice] = await peers()
+  const store = new CloudStorage({ bucket: 'large', node: alice, dbName: crypto.randomUUID(), manifestWaitMs: 500 })
+  try {
+    const out = {}
+    for (const size of sizes) {
+      const data = new Uint8Array(size)
+      for (let i = 0; i < size; i++) data[i] = (i * 31) % 251
+      await store.put(`k${size}`, data)
+      const got = await store.get(`k${size}`)
+      let same = got.length === size
+      for (let i = 0; same && i < size; i++) same = got[i] === data[i]
+      out[size] = same
+    }
+    const refused = await store.put('too large', new Uint8Array(13_000_000)).then(() => 'stored', (e) => `${e.code}: ${e.message}`)
+    return { same: out, refused, keys: (await store.list()).length }
+  } finally {
+    await store.close()
+  }
+}
+
+/** One visit of a page that keeps its identity, as the README says: `write` puts an object, and every visit reads it. */
+export async function visitWithIdentity(write) {
+  const { createMeshNode, CloudStorage } = await import('@johnhenry/browsermesh-apps')
+  const { MeshIdentityManager, IndexedDBIdentityStorage } = await import('@johnhenry/browsermesh-core')
+  const identityManager = new MeshIdentityManager({ storage: new IndexedDBIdentityStorage() })
+  await identityManager.load()
+  if (!identityManager.getDefault()) {
+    await identityManager.create('me')
+    await identityManager.save()
+  }
+  const { podId } = identityManager.getDefault()
+  const node = await createMeshNode({ identityManager, identity: { podId }, iceServers: [], signalingTransport: { send() {}, onMessage() {} } })
+  const store = new CloudStorage({ bucket: 'kept', node, founder: podId })
+  try {
+    await store.becomeAdmin()
+    if (write) await store.put('note', 'from the first visit')
+    return { podId, note: text(await store.get('note')) }
+  } finally {
+    await store.close()
+    await node.shutdown()
+  }
+}
+
 /** What each of the synchronous calls throws in a page that did not import the peer. */
 export async function errorsWithoutPeers() {
   const apps = await import('@johnhenry/browsermesh-apps')

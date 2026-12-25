@@ -173,6 +173,7 @@
  * full rationale and the sibling `mesh-relay-backend.mjs` fix.
  */
 
+import { toBase64, fromBase64 } from './internal/base64.mjs'
 import { nodeBuiltin } from './internal/lazy-node-require.mjs'
 import { optionalPeer } from './internal/optional-peers.mjs'
 import { readJsonMessage, DEFAULT_MAX_MESSAGE_BYTES } from './internal/json-message.mjs'
@@ -292,29 +293,6 @@ async function aesDecrypt(ciphertext, key, iv) {
     const decrypted = await subtle.decrypt({ name: 'AES-GCM', iv }, cryptoKey, ciphertext)
     return new Uint8Array(decrypted)
   }
-}
-
-// ---------------------------------------------------------------------------
-// Base64 helpers (same rationale/duplication as mesh-relay-backend.mjs / peer-encrypted-store.mjs)
-// ---------------------------------------------------------------------------
-
-/** @param {Uint8Array} bytes @returns {string} */
-function toBase64(bytes) {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64')
-  }
-  return btoa(String.fromCharCode(...bytes))
-}
-
-/** @param {string} str @returns {Uint8Array} */
-function fromBase64(str) {
-  if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(str, 'base64'))
-  }
-  const bin = atob(str)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return bytes
 }
 
 /** Constant-time-ish byte equality (length-checked first; not a security-critical comparison, just correctness). @param {Uint8Array} a @param {Uint8Array} b @returns {boolean} */

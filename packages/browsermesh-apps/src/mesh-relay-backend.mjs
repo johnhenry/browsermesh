@@ -49,6 +49,7 @@
  * rationale and the sibling `cloud-storage-backend.mjs` fix.
  */
 
+import { toBase64, fromBase64 } from './internal/base64.mjs'
 import { optionalPeer } from './internal/optional-peers.mjs'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { randomUUID } from './internal/secure-id.mjs'
@@ -59,31 +60,6 @@ const DEFAULT_ENVELOPE_TYPE = 'mesh-relay'
 
 /** Default timeout (ms) for a relay `connect` awaiting `ok`/`refused` from the host peer. */
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
-
-// ---------------------------------------------------------------------------
-// Base64 helpers (see mesh-relay-host.mjs -- same rationale, duplicated
-// locally rather than shared, matching this family's existing convention of
-// small self-contained per-file helpers, e.g. peer-encrypted-store.mjs).
-// ---------------------------------------------------------------------------
-
-/** @param {Uint8Array} bytes @returns {string} */
-function toBase64(bytes) {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64')
-  }
-  return btoa(String.fromCharCode(...bytes))
-}
-
-/** @param {string} str @returns {Uint8Array} */
-function fromBase64(str) {
-  if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(str, 'base64'))
-  }
-  const bin = atob(str)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return bytes
-}
 
 // ---------------------------------------------------------------------------
 // MeshRelayBackend

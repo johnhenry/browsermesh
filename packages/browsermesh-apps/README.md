@@ -913,6 +913,35 @@ grant for the bucket yet cannot know that it will: a `put()` there starts a
 separate local bucket with its own key, and that peer then follows no other
 founder for it.
 
+### In a web page
+
+- **What the encryption covers.** Data is encrypted before it is stored or sent, so a replica without the key cannot read it. The bucket
+  key lies unencrypted in IndexedDB, on the same origin as the data. So the encryption does not protect against XSS, against other scripts
+  on the origin, or against somebody who has a copy of the browser profile.
+- **The storage can be cleared**, by the user or by the browser when space is short, and then the key and the data are gone together. An
+  object whose `durability` was `'local-only'` is lost. Ask for `navigator.storage.persist()`, and have a replica (`replicaPeers`) for what
+  must not be lost.
+- **Keep the pod identity.** `createMeshNode()` makes a new one at each call unless you pass one, and after a reload `becomeAdmin()` then
+  fails with "is not a current admin". Store it, and pass it to the node:
+
+  ```js
+  import { MeshIdentityManager, IndexedDBIdentityStorage } from '@johnhenry/browsermesh-core'
+
+  const identityManager = new MeshIdentityManager({ storage: new IndexedDBIdentityStorage() })
+  await identityManager.load()
+  if (!identityManager.getDefault()) {
+    await identityManager.create('me')
+    await identityManager.save()
+  }
+  const { podId } = identityManager.getDefault()
+  const node = await createMeshNode({ identityManager, identity: { podId }, signalingTransport })
+  ```
+
+- **A secure context is needed**: https, or localhost. Elsewhere the browser has no `crypto.subtle`.
+- **One object can be at most 12 MiB**, less its key, content type and metadata. This holds in Node too. `put()` refuses a larger one with
+  `code: 'CLOUD_STORAGE_TOO_LARGE'` and an error that says the exact limit, and stores nothing. Store a larger file in parts, under a key
+  each.
+
 ### Joining a bucket: pass the founder
 
 The founder is the peer that created the bucket. Only its `becomeAdmin()`

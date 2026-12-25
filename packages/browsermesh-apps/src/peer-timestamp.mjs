@@ -16,6 +16,7 @@
  *   cd packages/browsermesh-apps && node --import ./test/_setup-globals.mjs --test test/peer-timestamp.test.mjs
  */
 
+import { toBase64, fromBase64 } from './internal/base64.mjs'
 import { assertIdentityFirst, isVerifyOrderError } from './internal/verify-order.mjs'
 
 // ---------------------------------------------------------------------------
@@ -198,43 +199,6 @@ export class TimestampProof {
       signature: json.signature,
     })
   }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers — base64 encoding for signatures
-// ---------------------------------------------------------------------------
-
-/**
- * Encode a Uint8Array to base64 string.
- * Works in both browser (btoa) and Node.js (Buffer).
- *
- * @param {Uint8Array} bytes
- * @returns {string}
- */
-function toBase64(bytes) {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64')
-  }
-  return btoa(String.fromCharCode(...bytes))
-}
-
-/**
- * Decode a base64 string back to a Uint8Array.
- * Signatures travel through toJSON as base64; a verify callback expects the
- * bytes it was given at signing time, so passing the string through would
- * compare characters against byte values and never match.
- *
- * @param {string} b64
- * @returns {Uint8Array}
- */
-function fromBase64(b64) {
-  if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(b64, 'base64'))
-  }
-  const binary = atob(b64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return bytes
 }
 
 // ---------------------------------------------------------------------------

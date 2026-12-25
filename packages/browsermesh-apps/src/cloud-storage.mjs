@@ -256,10 +256,11 @@
  * No browser-only imports at module level.
  */
 
+import { toBase64, fromBase64 } from './internal/base64.mjs'
 import { attachService, createEventBus } from './mesh-service.mjs'
 import { createCloudStorageBackend } from './cloud-storage-backend.mjs'
 import { KEY_NOT_AVAILABLE } from './internal/bucket-key-error.mjs'
-import { readJsonMessage } from './internal/json-message.mjs'
+import { readJsonMessage, DEFAULT_MAX_MESSAGE_BYTES } from './internal/json-message.mjs'
 import { createGrantLogService } from './grant-log.mjs'
 import { createKeyDistributionService } from './key-distribution.mjs'
 import { createManifestSyncService } from './manifest-sync.mjs'
@@ -322,28 +323,8 @@ export class CloudStorageNotFoundError extends Error {
 }
 
 // ---------------------------------------------------------------------------
-// base64 / bytes helpers -- deliberately duplicated rather than shared,
-// matching this family's established per-file convention (see
-// cloud-storage-backend.mjs / key-distribution.mjs / chunk-replication.mjs,
-// all of which independently define the exact same pair).
+// Bytes helpers
 // ---------------------------------------------------------------------------
-
-/** @param {Uint8Array} bytes @returns {string} */
-function toBase64(bytes) {
-  if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64')
-  let bin = ''
-  for (const b of bytes) bin += String.fromCharCode(b)
-  return btoa(bin)
-}
-
-/** @param {string} str @returns {Uint8Array} */
-function fromBase64(str) {
-  if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(str, 'base64'))
-  const bin = atob(str)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return bytes
-}
 
 /**
  * Normalize `put()`'s `data` argument (a `Uint8Array`, `ArrayBuffer`, or
@@ -791,19 +772,25 @@ export class CloudStorage {
    * @param {number} [opts.manifestWaitMs] - Overrides the constructor default for this call only.
    * @returns {Promise<{stored: true, key: string, size: number, durability: 'local-only'|'replicated', replicatedTo: string[]}>}
    * @throws {Error} `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` if the bucket key was not delivered in time.
+   * @throws {Error} `code: 'CLOUD_STORAGE_TOO_LARGE'` if the object is too large (12 MiB, less its key, content type and metadata);
+   *   nothing is stored.
    */
   async put(key, data, opts = {}) {
     if (!key || typeof key !== 'string') {
       throw new Error('CloudStorage.put: key is required and must be a non-empty string')
     }
     const bytes = toUint8Array(data)
-    const cmd = {
-      op: 'put',
-      key,
-      data: toBase64(bytes),
-      contentType: opts.contentType ?? null,
-      metadata: opts.metadata ?? {},
+    const cmd = { op: 'put', key, data: '', contentType: opts.contentType ?? null, metadata: opts.metadata ?? {} }
+    // The object goes to the backend, and comes back, as base64 in one message.
+    const rest = new TextEncoder().encode(JSON.stringify(cmd)).length
+    const maxBytes = Math.max(0, Math.floor((DEFAULT_MAX_MESSAGE_BYTES - rest) / 4) * 3)
+    if (bytes.length > maxBytes) {
+      throw Object.assign(new Error(
+        `CloudStorage.put: '${key.slice(0, 100)}' is ${bytes.length} bytes, and one object can be at most ${maxBytes} bytes ` +
+        '(12 MiB, less its key, content type and metadata): store it in parts, under a key each'),
+      { code: 'CLOUD_STORAGE_TOO_LARGE' })
     }
+    cmd.data = toBase64(bytes)
     const deadline = Date.now() + Number(opts.manifestWaitMs ?? this.#manifestWaitMs)
     // Each put() waits for the key from the moment it is called, not from its
     // turn: one queued behind a longer wait still ends at its own deadline.

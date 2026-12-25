@@ -14,6 +14,7 @@
  *   cd packages/browsermesh-apps && node --import ./test/_setup-globals.mjs --test test/peer-encrypted-store.test.mjs
  */
 
+import { toBase64, fromBase64 } from './internal/base64.mjs'
 import { nodeBuiltin } from './internal/lazy-node-require.mjs'
 
 // ---------------------------------------------------------------------------
@@ -166,39 +167,6 @@ export async function computeCid(data) {
     const digest = await globalThis.crypto.subtle.digest('SHA-256', data)
     return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
   }
-}
-
-// ---------------------------------------------------------------------------
-// Base64 helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Encode bytes to standard base64.
- *
- * @param {Uint8Array} bytes
- * @returns {string}
- */
-function toBase64(bytes) {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64')
-  }
-  return btoa(String.fromCharCode(...bytes))
-}
-
-/**
- * Decode standard base64 to bytes.
- *
- * @param {string} str
- * @returns {Uint8Array}
- */
-function fromBase64(str) {
-  if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(str, 'base64'))
-  }
-  const bin = atob(str)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return bytes
 }
 
 // ---------------------------------------------------------------------------

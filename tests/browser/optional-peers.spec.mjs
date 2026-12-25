@@ -36,6 +36,29 @@ for (const [file, result] of Object.entries(RESULTS)) {
   })
 }
 
+test('CloudStorage: 1 MB and 11 MB come back byte for byte, and 13 MB is refused with the limit', async ({ servers, open }) => {
+  const page = await open(servers.a, { isolated: true })
+  const got = await page.evaluate(async (h) => {
+    await import('@johnhenry/browsermesh-apps/peers/netway')
+    return (await import(h)).largeObjects([130_000, 1_000_000, 11_000_000])
+  }, H)
+  expect(got.same).toEqual({ 130000: true, 1000000: true, 11000000: true })
+  expect(got.refused).toMatch(/^CLOUD_STORAGE_TOO_LARGE: .*at most \d+ bytes/)
+  expect(got.keys).toBe(3)
+})
+
+test('CloudStorage: a page that keeps its identity reads its files after a reload', async ({ servers, open }) => {
+  const page = await open(servers.a, { isolated: true })
+  const visit = (write) => page.evaluate(async ([h, w]) => {
+    await import('@johnhenry/browsermesh-apps/peers/netway')
+    return (await import(h)).visitWithIdentity(w)
+  }, [H, write])
+  const first = await visit(true)
+  await page.reload()
+  expect(await visit(false)).toEqual(first)
+  expect(first.note).toBe('from the first visit')
+})
+
 test('without the import, the error says which one to add', async ({ servers, open }) => {
   const page = await open(servers.a, { isolated: true })
   const errors = await page.evaluate(async (h) => (await import(h)).errorsWithoutPeers(), H)
