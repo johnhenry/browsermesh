@@ -616,6 +616,8 @@ export class MeshKv {
    * @param {string} pubKey
    * @param {string|string[]} scopes
    * @returns {Promise<void>}
+   * @throws {Error} `code: 'GRANT_LOG_NOT_CONFIRMED'` if the peer has answered before and does not confirm the grant, for
+   *   example because its store is closed. The grant is made here; call `grant()` again when the store is open.
    */
   async grant(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]

@@ -1059,6 +1059,8 @@ export class CloudStorage {
    * @param {string|string[]} scopes
    * @returns {Promise<void>}
    * @throws {Error} `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` if the bucket key was not delivered in time.
+   * @throws {Error} `code: 'GRANT_LOG_NOT_CONFIRMED'` if the peer has answered before and does not confirm the grant, for
+   *   example because its store is closed. The grant is made here; call `grant()` again when the store is open.
    */
   async grant(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]

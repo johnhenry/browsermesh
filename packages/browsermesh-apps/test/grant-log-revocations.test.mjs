@@ -42,8 +42,8 @@ async function waitFor(fn, what, timeoutMs = 5000) {
   throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${what}`)
 }
 
-/** Every pair is connected until `disconnect()`. `drop(from, to, data)`: a message that is lost without an error. */
-function createBus({ drop } = {}) {
+/** Every pair is connected until `disconnect()`. `drop(from, to, data)`: a message that is lost without an error. `wait(from, to, size)`: before one is sent. */
+function createBus({ drop, wait } = {}) {
   const nodes = new Map()
   const cut = new Set()
   const pair = (a, b) => [a, b].sort().join()
@@ -71,6 +71,7 @@ function createBus({ drop } = {}) {
           if (size > MAX_LINK_MESSAGE_BYTES) throw new Error(`message of ${size} bytes is over the limit`)
           if (!nodes.has(to) || cut.has(pair(peer.podId, to))) throw new Error('no connection to the peer')
           if (drop?.(peer.podId, to, data)) return
+          await wait?.(peer.podId, to, size)
           const copy = JSON.parse(JSON.stringify(data))
           queueMicrotask(() => { for (const cb of nodes.get(to).listeners) cb(peer.podId, copy) })
         },
@@ -458,6 +459,98 @@ describe('the grant-log service: transfers at the same time, a reopened store, a
     assert.ok((await alice.api.revocationsConfirmed()).confirmed.includes(bob.podId))
   })
 
+  /** How long after alice's revocation bob no longer thinks that carol may read. */
+  async function timeToRevoke({ alice, bob, carol }) {
+    const start = performance.now()
+    await alice.api.revoke(carol.podId, 'read')
+    await waitFor(() => !bob.api.effective().grants[carol.podId]?.includes(`${RESOURCE}:read`), 'bob has the revocation', 30_000)
+    return performance.now() - start
+  }
+
+  it('a revocation does not wait for the grants that are being sent: a slow link', { timeout: 60_000 }, async (t) => {
+    // One message at a time, 1 MB/s.
+    let slow = false
+    let link = Promise.resolve()
+    const pages = new Set()
+    const peers = await setup(t, ['alice', 'bob', 'carol'], {
+      drop: (_from, _to, data) => { if (slow && data.page?.n > 2) pages.add(data.page.i); return false },
+      wait: (from, to, size) => {
+        if (!slow || from !== peers.alice.podId || to !== peers.bob.podId) return undefined
+        link = link.then(() => sleep(size / 1000))
+        return link
+      },
+    })
+    const { alice, bob, carol } = peers
+    await alice.api.grant(carol.podId, 'read')
+    await alice.api.syncWith(bob.podId)
+    slow = true
+    const alone = await timeToRevoke(peers)
+    await alice.api.grant(carol.podId, 'read')
+    await alice.api.syncWith(bob.podId)
+    await alice.api.grant(alice.podId, Array.from({ length: 5000 }, (_, i) => `x${i}`))
+    await alice.api.grant(bob.podId, 'read')
+    pages.clear()
+    const granting = alice.api.syncWith(bob.podId)
+    await waitFor(() => pages.size > 0, 'the transfer has begun')
+    const behindGrant = await timeToRevoke(peers)
+    const sent = pages.size
+    await granting
+    assert.ok(pages.size > sent + 2, `${sent} of ${pages.size} pages when bob had the revocation (${behindGrant} ms, alone ${alone} ms)`)
+    assert.ok(sent <= 3, `only the page that was on its way: ${sent}`)
+    assert.deepEqual(bob.api.effective().grants[bob.podId], scopes('read'))
+    assert.equal(bob.api.effective().grants[carol.podId], undefined)
+  })
+
+  for (const [name, answersFirst] of [['a peer that never answers (0.31.0)', false], ['a peer whose answers stop, with 20 grants waiting', true]]) {
+    it(`a revocation does not wait for the grants that are being sent: ${name}`, { timeout: 60_000 }, async (t) => {
+      let mute = !answersFirst
+      const peers = await setup(t, ['alice', 'bob', 'carol'], { drop: (from, _to, data) => mute && data.answer !== undefined && from === peers.bob.podId })
+      const { alice, bob, carol } = peers
+      await alice.api.grant(carol.podId, ALL)
+      await alice.api.syncWith(bob.podId)
+      await alice.api.grant(alice.podId, Array.from({ length: 5000 }, (_, i) => `x${i}`))
+      mute = true
+      let done = false
+      const granting = Promise.allSettled(Array.from({ length: 20 }, async (_, i) => {
+        await alice.api.grant(bob.podId, `g${i}`)
+        await alice.api.syncWith(bob.podId)
+      })).then(() => { done = true })
+      await sleep(100)
+      // A page takes a moment to check. The grants wait for answers 10 s, or 0.5 s for each of about 20 pages.
+      assert.ok(await timeToRevoke(peers) < 5000)
+      assert.equal(done, false)
+      // The next ones do not wait until the first one is confirmed.
+      for (const scope of ['list', 'write']) {
+        const start = performance.now()
+        await alice.api.revoke(carol.podId, scope)
+        await waitFor(() => !bob.api.effective().grants[carol.podId]?.includes(`${RESOURCE}:${scope}`), `bob has the revocation of ${scope}`)
+        assert.ok(performance.now() - start < 5000)
+      }
+      assert.ok((await alice.api.revocationsConfirmed()).unconfirmed.some(({ peer }) => peer === bob.podId))
+      alice.api.handle.teardown()
+      await granting
+    })
+  }
+
+  for (const count of [5, 6, 12]) {
+    it(`${count} open stores of one pod send a log of several pages at the same time, also when the peer opens its store again`, { timeout: 120_000 }, async (t) => {
+      const { alice, bob } = await setup(t, ['alice', 'bob'])
+      const all = [alice.api, ...Array.from({ length: count - 1 }, () => alice.open())]
+      for (const [i, api] of all.entries()) {
+        await api.bootstrapAdmin()
+        await api.grant(alice.podId, MANY.map((scope) => `${i}-${scope}`))
+        await api.grant(bob.podId, `store-${i}`)
+      }
+      await Promise.all(all.map((api) => api.syncWith(bob.podId)))
+      const want = scopes(...all.map((_, i) => `store-${i}`)).sort()
+      assert.deepEqual(bob.api.effective().grants[bob.podId]?.sort(), want)
+
+      await bob.api.handle.teardown()
+      const again = bob.open()
+      await waitFor(() => again.effective().grants[bob.podId]?.length === count, 'every store has sent its log again', 60_000)
+    })
+  }
+
   it('a store that was opened again on the same node asks for the log', async (t) => {
     const { alice, bob, carol } = await setup(t, ['alice', 'bob', 'carol'])
     await alice.api.grant(bob.podId, ALL)
@@ -538,7 +631,7 @@ describe('the grant-log service: transfers at the same time, a reopened store, a
   }
 
   it('an admin identity that is not the pod id of the node: grants and revocations arrive', async (t) => {
-    const { bob, carol, root, a, b, c } = await twoIdentities(t)
+    const { alice, bob, carol, root, a, b, c } = await twoIdentities(t)
     const opts = { signedByPodId: root }
     await a.grant(bob.podId, ALL, opts)
     await a.grant(carol.podId, ALL, opts)
@@ -549,8 +642,45 @@ describe('the grant-log service: transfers at the same time, a reopened store, a
     await a.revoke(bob.podId, ALL, opts)
     const { confirmed, unconfirmed } = await a.revocationsConfirmed()
     assert.deepEqual(confirmed.sort(), [bob.podId, carol.podId].sort())
-    assert.deepEqual(unconfirmed, [])
+    // It may be the pod id of another device too.
+    assert.deepEqual(unconfirmed.map(({ peer, signsOn }) => ({ peer, signsOn })), [{ peer: root, signsOn: alice.podId }])
+    assert.match(unconfirmed[0].reason, /signs with this identity/)
     assert.equal(c.effective().grants[bob.podId], undefined)
+  })
+
+  it('one identity on two devices: the one that was not told is reported', async (t) => {
+    // The founder is the pod id of alice's laptop, which is not connected. Her phone has that identity in its wallet.
+    const { alice, bob, carol, root, a, b } = await twoIdentities(t)
+    const opts = { signedByPodId: root }
+    await a.grant(bob.podId, ['read', 'admin'], opts)
+    await a.grant(carol.podId, 'read', opts)
+    await a.syncWith(bob.podId)
+    await b.revoke(carol.podId, 'read')
+    const { confirmed, unconfirmed } = await b.revocationsConfirmed()
+    assert.ok(confirmed.includes(alice.podId))
+    const laptop = unconfirmed.find(({ peer }) => peer === root)
+    assert.equal(laptop?.signsOn, alice.podId)
+    assert.equal(laptop.hasAccess, true)
+  })
+
+  it('a stranger that sends a log gets no answer; the founder, an admin and a peer do', async (t) => {
+    const { bus, alice, bob } = await setup(t, ['alice', 'bob'])
+    const mallory = await createPeer('mallory')
+    const node = bus.node(mallory)
+    const got = []
+    node.onIncomingData((_from, data) => got.push(data))
+    const own = new GrantLog({ resource: RESOURCE, localPodId: mallory.podId, wallet: mallory.wallet, registry: newRegistry(mallory.podId), founder: mallory.podId })
+    await own.bootstrapAdmin()
+    const envelope = { type: 'grant-log', resource: RESOURCE, orSet: own.toJSON() }
+    for (const page of [{ id: 'a', i: 0, n: 1 }, { id: 'b', i: 0, n: 2 }]) await node.sendTo(alice.podId, { ...envelope, page })
+    await sleep(200)
+    assert.deepEqual(got, [])
+    // bob's log is empty: it does not know alice but as the founder.
+    await alice.api.grant(bob.podId, 'read')
+    await alice.api.syncWith(bob.podId)
+    await alice.api.grant(mallory.podId, 'read')
+    await node.sendTo(alice.podId, { ...envelope, page: { id: 'c', i: 0, n: 1 } })
+    await waitFor(() => got.some(({ answer }) => answer?.id === 'c'), 'a peer that the log names is answered')
   })
 
   it('what an admin identity says about its node holds for that node and that resource only', async (t) => {
@@ -567,10 +697,13 @@ describe('the grant-log service: transfers at the same time, a reopened store, a
     await sleep(100)
     assert.deepEqual(c.effective().admins, [])
 
-    const logOf = (resource) => new GrantLog({ resource, localPodId: carol.podId, wallet: carol.wallet, registry: newRegistry(carol.podId), founder: root })
+    const logOf = (resource, founder = root) => new GrantLog({ resource, localPodId: carol.podId, wallet: carol.wallet, registry: newRegistry(carol.podId), founder })
     assert.deepEqual(await logOf(RESOURCE).speakersOf(alice.podId, granted.speaksFor), [alice.podId, root])
     assert.deepEqual(await logOf(RESOURCE).speakersOf(bob.podId, granted.speaksFor), [bob.podId])
     assert.deepEqual(await logOf('s3:other').speakersOf(alice.podId, granted.speaksFor), [alice.podId])
+    // Another bucket with the same name.
+    assert.deepEqual(await logOf(RESOURCE, bob.podId).speakersOf(alice.podId, granted.speaksFor), [alice.podId])
+    assert.deepEqual(await logOf(RESOURCE, bob.podId).speakersOf(alice.podId, [{ ...granted.speaksFor[0], founder: bob.podId }]), [alice.podId])
   })
 
   it('an admin identity that was removed no longer counts for the node that has it', async (t) => {
@@ -709,6 +842,22 @@ describe('GrantLog.mergeFrom(): part of a log', () => {
     for (let i = 0; i < 40; i++) await c.mergeFrom(`stranger-${i}`, page(elementsOf(b).slice(0, 1)), { id: 'one', i: 0, n: 2 })
 
     assert.equal(await c.mergeFrom(alice.podId, page(all.slice(3)), { id: 'good', i: 1, n: 2 }), true)
+    assert.deepEqual(normal(c.effective()), normal(a.effective()))
+  })
+
+  it('too many transfers of one sender: the new one is refused, and those under way finish', async () => {
+    const { alice, carol, a, before } = await setup()
+    const c = logOf(carol, { founder: alice.podId })
+    await c.mergeRemote(before)
+    const some = page(elementsOf(a).slice(0, 1))
+    const send = async (peer, id, i) => c.mergeFrom(peer.podId, peer === alice ? page(elementsOf(a).slice(i * 3, i ? undefined : 3)) : some, { id, i, n: 2 })
+    for (const [peer, room] of [[carol, 4], [alice, 64]]) {
+      for (let k = 0; k < room; k++) assert.equal(await send(peer, `t${k}`, 0), true)
+      assert.equal(await send(peer, 'too-many', 0), null)
+      assert.equal(await send(peer, 'too-many', 1), null)
+      for (let k = 0; k < room; k++) assert.notEqual(await send(peer, `t${k}`, 1), null)
+      assert.equal(await send(peer, 'later', 0), true)
+    }
     assert.deepEqual(normal(c.effective()), normal(a.effective()))
   })
 
