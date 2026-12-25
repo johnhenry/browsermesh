@@ -214,7 +214,7 @@ const bm = {
     return bm.rtcIdentity.podId
   },
   /** `identity: true` proves this page's pod key on every connection (see `rtcIdentityCreate`). */
-  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false }) {
+  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer }) {
     const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
     const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [] }
     bm.rtc = st
@@ -226,6 +226,7 @@ const bm = {
         localPodId: local,
         remotePodId: remote,
         iceServers: [],
+        ...(sendBuffer ? { sendBuffer } : {}),
         ...(identity ? { identity: bm.rtcIdentity, ...(bindingTimeoutMs ? { bindingTimeoutMs } : {}), ...(requireSignedDescription ? { requireSignedDescription } : {}) } : {}),
       })
       conn.onIceCandidate((candidate) => signal({ kind: 'ice', candidate }))
@@ -356,6 +357,47 @@ const bm = {
     })
   },
   rtcSend(data) { bm.rtc.conn.send(data) },
+  /** Answer a burst from `rtcBurst`: say when its small frame came and when all of it had. */
+  rtcCounts: null,
+  rtcCount() {
+    bm.rtcCounts = []
+    bm.rtc.listeners.add((data) => {
+      if (data?.behind) { bm.rtcSend({ saw: 'control' }); bm.rtcCounts.expected = data.behind } else bm.rtcCounts.push(Number.parseInt(data, 10))
+      if (bm.rtcCounts.length === bm.rtcCounts.expected) bm.rtcSend({ saw: 'burst' })
+    })
+  },
+  /** The frame numbers in the order they came; starts a new count. */
+  rtcCounted() { const got = [...bm.rtcCounts]; bm.rtcCounts = []; return got },
+  /** Send numbered frames in one task on `channel`, then one small frame on the control channel. Resolves when the peer has it all. */
+  async rtcBurst({ channel, frames, bytes }) {
+    const { conn, listeners } = bm.rtc
+    // The channel's own buffer, seen from outside the package: the most it held after any send.
+    const native = RTCDataChannel.prototype.send
+    let buffered = 0
+    RTCDataChannel.prototype.send = function send(data) { native.call(this, data); buffered = Math.max(buffered, this.bufferedAmount) }
+    try {
+      const seen = {}
+      const started = performance.now()
+      let behind = 0
+      const done = new Promise((resolve) => {
+        const on = (data) => {
+          if (!data?.saw) return
+          seen[data.saw] = performance.now() - (data.saw === 'control' ? behind : started)
+          if (seen.control !== undefined && seen.burst !== undefined) { listeners.delete(on); resolve() }
+        }
+        listeners.add(on)
+      })
+      let held = 0
+      for (let i = 0; i < frames; i++) {
+        conn.send(String(i).padEnd(bytes, ' '), { channel })
+        held = Math.max(held, conn.queuedSends.frames)
+      }
+      behind = performance.now()
+      conn.send({ behind: frames })
+      await done
+      return { held, buffered, burstMs: seen.burst, controlMs: seen.control, left: conn.queuedSends }
+    } finally { RTCDataChannel.prototype.send = native }
+  },
   rtcClose() { bm.rtc.conn.close() },
   rtcUnregister() { bm.rtc?.conn?.close(); bm.rtc?.ws.close(); bm.rtc = null },
   async digest(text) {
