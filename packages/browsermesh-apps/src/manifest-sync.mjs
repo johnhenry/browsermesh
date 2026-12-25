@@ -222,7 +222,7 @@ function resourceFor(bucketId) {
  *   `put`/`delete` ops) are what gets broadcast to watched peers; remote,
  *   ACL-passed writes from other peers are merged back into it.
  * @param {string} [opts.envelopeType='manifest-sync']
- * @param {() => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: entries wait for the
+ * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: entries wait for the
  *   grants that arrived before them. Without it, an entry that comes while a grant is being checked is refused.
  * @param {(api: {bucketId: string, docId: string, watch: (pubKey: string) => void,
  *   unwatch: (pubKey: string) => void, syncWith: (pubKey: string, opts?: {missingOnly?: boolean}) => Promise<void>}) => void} [opts.onReady]
@@ -333,12 +333,12 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       // Remote input -- the ONLY path untrusted data enters this service.
       // See the module doc comment for why filtering happens here, on the
       // raw wire payload, strictly before any merge.
-      const whenGrantsAreKnown = afterGrants(grantsPending)
+      const whenGrantsAreKnown = afterGrants(grantsPending, (from) => log('manifest-sync:page-dropped', { bucketId, from, reason: 'too many wait for a grant that is being checked' }))
       const unsubscribeIncoming = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
         if (!data || data.docId !== docId) return
         if (data.answer) return handleAnswer(fromPubKey, data.answer)
         if (!data.payload || data.payload.type !== 'lww-map') return
-        whenGrantsAreKnown(() => {
+        whenGrantsAreKnown(fromPubKey, () => {
           if (!closed) handleIncoming(fromPubKey, data.payload, Number.isSafeInteger(data.page) ? data.page : null)
         })
       })

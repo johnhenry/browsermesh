@@ -312,7 +312,7 @@ function resourceFor(bucketId) {
  *   `createManifestSyncService()`'s API). A replica counts only then: without
  *   the entry it holds chunks that it cannot find. Without this option, the
  *   chunks alone count.
- * @param {() => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer sends or asks
+ * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer sends or asks
  *   for waits for the grants that arrived before it.
  * @param {number} [opts.replicationTimeoutMs=2000] - See `DEFAULT_REPLICATION_TIMEOUT_MS`'s doc comment.
  * @param {number} [opts.haveQueryTimeoutMs=1500] - See `DEFAULT_HAVE_QUERY_TIMEOUT_MS`'s doc comment.
@@ -388,7 +388,7 @@ export function createChunkReplicationService({
       // -----------------------------------------------------------------
       // Inbound dispatch
       // -----------------------------------------------------------------
-      const whenGrantsAreKnown = afterGrants(grantsPending)
+      const whenGrantsAreKnown = afterGrants(grantsPending, (from) => log('chunk-replication:message-dropped', { bucketId, from, reason: 'too many wait for a grant that is being checked' }))
       const handlers = {
         'chunk-push': handleChunkPush,
         'replicate-ack': handleReplicateAck,
@@ -408,7 +408,7 @@ export function createChunkReplicationService({
             log('chunk-replication:handler-error', { bucketId, kind: msg.kind, from: fromPubKey, error: err?.message || String(err) })
           })
         }
-        if (NEEDS_ACCESS.has(msg.kind)) whenGrantsAreKnown(handle)
+        if (NEEDS_ACCESS.has(msg.kind)) whenGrantsAreKnown(fromPubKey, handle)
         else handle()
       })
 

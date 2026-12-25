@@ -856,6 +856,11 @@ export class GrantLog {
     return this.#founder
   }
 
+  /** @param {string} podId @returns {boolean} Whether it is the founder, or an admin after the last replay. */
+  isAdministrator(podId) {
+    return podId === this.#founder || this.#effective.admins.has(podId)
+  }
+
   /**
    * @returns {object} The underlying `ORSet`'s serialized state, for wire
    *   transmission, without the bootstrap records of anyone but the founder
@@ -906,7 +911,7 @@ export class GrantLog {
  * @param {(api: {resource: string, grant: Function, revoke: Function,
  *   bootstrapAdmin: Function, syncWith: Function, effective: Function,
  *   founder: Function, claimFounder: Function, ready: Function,
- *   pending: () => Promise<void>|null, toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
+ *   pending: (pubKey: string) => Promise<void>|null, toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
  *   inside `attach()` with the service's public API. This is the only way
  *   to get a handle back to call `grant()`/`bootstrapAdmin()`/etc. later
  *   (see the friction note above).
@@ -960,14 +965,41 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         },
       })
 
-      /** Grants that have arrived and are still being checked. @type {Set<Promise<void>>} */
-      const merging = new Set()
+      /** Grants that have arrived and are still being checked: sender -> merge -> its number. @type {Map<string, Map<Promise<void>, number>>} */
+      const merging = new Map()
+      let arrivals = 0
+
+      /**
+       * Wait for the grants that have arrived by now and can matter for `pubKey`: those that it sent itself, and those of the founder
+       * and the known admins. Anybody can send grants, so waiting for all would let a stranger hold up everybody.
+       * @param {string} pubKey
+       * @returns {Promise<void>|null} When they are in the registry, or refused. `null`: none is being checked.
+       */
+      function pending(pubKey) {
+        const until = arrivals
+        const open = () => {
+          const merges = []
+          for (const [from, own] of merging) {
+            if (from !== pubKey && !grantLog.isAdministrator(from)) continue
+            for (const [merge, number] of own) if (number <= until) merges.push(merge)
+          }
+          // These can make another sender an admin whose grants have arrived too.
+          return merges.length > 0 ? Promise.all(merges).then(open) : null
+        }
+        return open()
+      }
+
       const unsubscribe = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
         if (!data || data.resource !== resource || !data.orSet) return
         const merge = grantLog.mergeRemote(data.orSet).catch((err) => {
           if (onLog) onLog('grant-log-service:merge-error', { from: fromPubKey, resource, error: err?.message || String(err) })
-        }).finally(() => { merging.delete(merge) })
-        merging.add(merge)
+        }).finally(() => {
+          const own = merging.get(fromPubKey)
+          own.delete(merge)
+          if (own.size === 0) merging.delete(fromPubKey)
+        })
+        if (!merging.has(fromPubKey)) merging.set(fromPubKey, new Map())
+        merging.get(fromPubKey).set(merge, ++arrivals)
       })
 
       async function syncWith(pubKey) {
@@ -984,8 +1016,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         founder: () => grantLog.founder(),
         claimFounder: (podId) => grantLog.claimFounder(podId),
         ready: () => grantLog.ready(),
-        // Until the grants that have arrived by now are in the registry (or refused). `null`: none is being checked.
-        pending: () => (merging.size > 0 ? Promise.all(merging).then(() => {}) : null),
+        pending,
         toJSON: () => grantLog.toJSON(),
       }
 
