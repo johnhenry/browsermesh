@@ -9,7 +9,7 @@ A `CloudStorage` bucket with about a thousand objects or more now syncs over Web
 - One object whose key and metadata alone are too large for a message does not hold up the others. New event of `createManifestSyncService()`: `manifest-sync:entry-not-sent`.
 - `manifest-sync:entry-merged` now names only the keys that changed.
 - Access is checked before every page.
-- New option of its API: `syncWith(peer, { missingOnly: true })`. `syncWith()` to a peer that is neither watched nor has `read` access rejects with `code: 'MANIFEST_SYNC_NO_ACCESS'`.
+- New option of its API: `syncWith(peer, { missingOnly: true })`. `syncWith()` to a peer that is neither watched nor has `read` access rejects with `code: 'MANIFEST_SYNC_NO_ACCESS'`: call `watch(peer)` first.
 
 `put()` now answers `durability: 'replicated'` only when a replica has confirmed the object's entry in its list as well. Before, the acknowledged data was enough, also when the list never arrived, and the replica could not find the object.
 
