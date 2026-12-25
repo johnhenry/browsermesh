@@ -182,6 +182,7 @@ import {
   saveChunks,
   createByteBucket,
 } from './internal/torrent-store.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 /** Default `envelope.type` used to route all mesh-torrent wire traffic. */
 const DEFAULT_ENVELOPE_TYPE = 'mesh-torrent'
@@ -774,16 +775,18 @@ export function createTorrentService({
         clearTimeout(pending.timer)
         pendingChunkFetches.delete(msg.requestId)
         if (msg.error) {
-          const err = new Error(`mesh-torrent: chunk ${msg.cid} fetch from ${fromPubKey} failed: ${msg.error}`)
-          err.code = msg.error
+          const code = remoteErrorText(msg.error)
+          const err = new Error(`mesh-torrent: chunk ${typeof msg.cid === 'string' ? msg.cid : ''} fetch from ${fromPubKey} failed: ${code}`)
+          err.code = code
           pending.reject(err)
           return
         }
-        if (typeof msg.data !== 'string') {
-          pending.reject(new Error(`mesh-torrent: malformed chunk response from ${fromPubKey}`))
-          return
-        }
-        pending.resolve(fromBase64(msg.data))
+        let bytes = null
+        try {
+          if (typeof msg.data === 'string') bytes = fromBase64(msg.data)
+        } catch { /* not base64: a browser throws */ }
+        if (bytes) pending.resolve(bytes)
+        else pending.reject(new Error(`mesh-torrent: malformed chunk response from ${fromPubKey}`))
       }
 
       const handlers = {

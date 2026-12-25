@@ -54,6 +54,7 @@ import { optionalPeer } from './internal/optional-peers.mjs'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { randomUUID } from './internal/secure-id.mjs'
 import { CreditReceiver, CreditSender, resolveFlowOptions } from './internal/relay-flow.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 /** Default `envelope.type` used to route relay payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'mesh-relay'
@@ -255,7 +256,7 @@ function resolveMeshRelayBackendClass() {
       if (!pending) return
       this.#pending.delete(connId)
       pending.reject(new ConnectionRefusedError(
-        `mesh-relay://${this.#relayPeerPubKey}/${pending.service}${data.reason ? ` (${data.reason})` : ''}`,
+        `mesh-relay://${this.#relayPeerPubKey}/${pending.service}${data.reason ? ` (${remoteErrorText(data.reason, 'no reason given')})` : ''}`,
       ))
       return
     }

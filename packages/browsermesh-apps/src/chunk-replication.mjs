@@ -205,6 +205,7 @@
 
 import { randomRequestId } from './internal/secure-id.mjs'
 import { MAX_LINK_MESSAGE_BYTES, SEAL_BYTES, STORED_CHUNK_BYTES } from './internal/link-limits.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 /** Default `envelope.type` used to route chunk-replication payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
@@ -343,7 +344,7 @@ export function createChunkReplicationService({
       const pendingHaveQueries = new Map()
 
       /**
-       * @type {Map<string, {peer: string, resolve: (bytes: Uint8Array) => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout>}>}
+       * @type {Map<string, {peer: string, cid: string, resolve: (bytes: Uint8Array) => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout>}>}
        * requestId -> in-flight chunk-fetch tracking, see `fetchFrom()`.
        */
       const pendingFetches = new Map()
@@ -511,18 +512,16 @@ export function createChunkReplicationService({
         clearTimeout(pending.timer)
 
         if (msg.error) {
-          pending.reject(new Error(`chunk-replication: fetch of ${msg.cid} from ${fromPubKey} failed: ${msg.error}`))
+          pending.reject(new Error(`chunk-replication: fetch of ${pending.cid} from ${fromPubKey} failed: ${remoteErrorText(msg.error)}`))
           return
         }
-        if (Array.isArray(data)) {
-          pending.resolve(concat(data.map(fromBase64)))
-          return
-        }
-        if (typeof data !== 'string') {
-          pending.reject(new Error(`chunk-replication: malformed fetch response from ${fromPubKey}`))
-          return
-        }
-        pending.resolve(fromBase64(data))
+        let bytes = null
+        try {
+          if (Array.isArray(data)) bytes = concat(data.map(fromBase64))
+          else if (typeof data === 'string') bytes = fromBase64(data)
+        } catch { /* not base64: a browser throws */ }
+        if (bytes) pending.resolve(bytes)
+        else pending.reject(new Error(`chunk-replication: malformed fetch response from ${fromPubKey}`))
       }
 
       // -----------------------------------------------------------------
@@ -674,7 +673,7 @@ export function createChunkReplicationService({
             pendingFetches.delete(requestId)
             reject(new Error(`chunk-replication: fetch of ${cid} from ${pubKey} timed out after ${fetchTimeoutMs}ms`))
           }, fetchTimeoutMs)
-          pendingFetches.set(requestId, { peer: pubKey, resolve, reject, timer })
+          pendingFetches.set(requestId, { peer: pubKey, cid, resolve, reject, timer })
         })
 
         try {
