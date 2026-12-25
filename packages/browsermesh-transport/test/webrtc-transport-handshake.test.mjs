@@ -258,6 +258,95 @@ describe('WebRTCTransport: a channel that closes before it opened', () => {
   })
 })
 
+describe('WebRTCTransport: a handshake step that fails (#552)', () => {
+  const offer = { type: 'offer', sdp: 'offer' }
+  const answer = { type: 'answer', sdp: 'answer' }
+  async function connectsNow({ alice, pcs, heard }) {
+    const again = alice.connect()
+    again.catch(() => {})
+    await settle()
+    heard.alice.answer({ answer }, 'bob')
+    await settle()
+    pcs.alice.channels[0].open()
+    assert.equal(await outcome(again), 'resolved')
+    assert.equal(alice.connected, true)
+  }
+
+  it('sendOffer() throws: connect() rejects with that error, lets go of the connection, and works the next time', async () => {
+    let down = true
+    const made = pair({ sendOffer: async () => { if (down) throw new Error('signaler is down') } })
+    const connecting = made.alice.connect()
+    connecting.catch(() => {})
+    assert.match((await outcome(connecting)).message, /signaler is down/)
+    assert.equal(made.alice.state, 'closed')
+    assert.equal(made.pcs.alice.closed, true)
+    assert.equal(made.heard.alice.ice, null)
+    down = false
+    await connectsNow(made)
+  })
+
+  it('an answer that cannot be used: the same', async () => {
+    const made = pair()
+    const connecting = made.alice.connect()
+    connecting.catch(() => {})
+    await settle()
+    const old = made.pcs.alice
+    old.setRemoteDescription = async () => { throw new Error('bad sdp') }
+    made.heard.alice.answer({ answer }, 'bob')
+    assert.match((await outcome(connecting)).message, /bad sdp/)
+    assert.equal(old.closed, true)
+    assert.equal(made.heard.alice.ice, null)
+    await connectsNow(made)
+  })
+
+  it('sendAnswer() throws: handleOffer() rejects, and takes the next offer on a new connection', async () => {
+    let down = true
+    const { bob, pcs } = pair({ sendAnswer: async () => { if (down) throw new Error('signaler is down') } })
+    const accepting = bob.handleOffer(offer)
+    accepting.catch(() => {})
+    assert.match((await outcome(accepting)).message, /signaler is down/)
+    const old = pcs.bob
+    assert.equal(old.closed, true)
+    down = false
+    const again = bob.handleOffer(offer)
+    again.catch(() => {})
+    await settle()
+    assert.notEqual(pcs.bob, old)
+    const channel = new Channel('mesh')
+    pcs.bob.fire('datachannel', { channel })
+    channel.open()
+    assert.equal(await outcome(again), 'resolved')
+  })
+
+  it('an offer to a transport that is open is refused, and the connection stays', async () => {
+    const { bob, pcs } = pair()
+    const accepting = bob.handleOffer(offer)
+    await settle()
+    const channel = new Channel('mesh')
+    pcs.bob.fire('datachannel', { channel })
+    channel.open()
+    await accepting
+    const pc = pcs.bob
+    await assert.rejects(bob.handleOffer(offer), /already connected/)
+    assert.equal(bob.connected, true)
+    assert.equal(pcs.bob, pc)
+    assert.equal(pc.closed, false)
+    assert.deepEqual(bob.events, ['open'])
+  })
+
+  it('an offer to a transport that is connecting (glare) is refused, and connect() goes on', async () => {
+    const { alice, pcs, heard } = pair()
+    const connecting = alice.connect()
+    await settle()
+    await assert.rejects(alice.handleOffer(offer), /already connecting/)
+    heard.alice.answer({ answer }, 'bob')
+    await settle()
+    pcs.alice.channels[0].open()
+    await connecting
+    assert.equal(alice.connected, true)
+  })
+})
+
 describe('WebRTCTransport: a peer that is faster than the signalling call', () => {
   it('the answer is heard when it arrives before sendOffer() returns', async () => {
     const { alice, pcs, heard } = pair({
