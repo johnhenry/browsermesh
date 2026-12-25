@@ -863,6 +863,19 @@ admin that knows of the revocation is open: the log is in memory. Peers with
 `unconfirmed`. With `createGrantLogService()` directly, await
 `revocationsConfirmed()` after `revoke()` for the same result.
 
+`syncWith()` of that service sends one log at a time to each peer. It rejects
+with `code: 'GRANT_LOG_NOT_CONFIRMED'` if a peer that answers does not confirm
+the log; the grant is kept here, so call it again. A store that was closed and
+opened again asks the founder, and the admins that it had the log from, for it.
+An admin identity need not be the pod id of a node (`signedByPodId`): the node
+shows its peers a statement signed by that identity. Peers after 0.31.0 take
+grants from such a node only if it is newer than 0.31.0 too.
+
+Revoking `admin` stops what that admin signs from then on. The time in a record
+is the signer's own claim, so a removed admin can still write a grant with a
+time from before its removal, and it counts if somebody else passes it on. To cut
+off an admin that you no longer trust, make a new bucket.
+
 ```js
 const { unconfirmed } = await store.revoke(peer, ['read', 'write', 'list'])
 if (unconfirmed.length > 0) console.warn('not told yet:', unconfirmed)

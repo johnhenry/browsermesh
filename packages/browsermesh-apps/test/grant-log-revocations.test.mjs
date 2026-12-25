@@ -362,6 +362,239 @@ describe('the grant-log service', () => {
   })
 })
 
+describe('the grant-log service: transfers at the same time, a reopened store, another admin identity', () => {
+  function attach(node, opts = {}) {
+    let api
+    const handle = attachService(node, null, createGrantLogService({ resource: RESOURCE, onReady: (a) => { api = a }, ...opts }))
+    return { ...api, handle }
+  }
+  const revocations = (api) => api.toJSON().elements.map(({ element }) => JSON.parse(element)).filter(({ action }) => action === 'revoke')
+  const scopes = (...actions) => actions.map((action) => `${RESOURCE}:${action}`)
+
+  async function setup(t, labels, opts = {}) {
+    const bus = createBus(opts)
+    const out = { bus }
+    for (const label of labels) {
+      const peer = await createPeer(label)
+      const node = bus.node(peer)
+      const founder = out[labels[0]]?.podId ?? peer.podId
+      const open = () => {
+        const api = attach(node, { founder })
+        t.after(() => api.handle.teardown())
+        return api
+      }
+      out[label] = { ...peer, node, open, api: open() }
+    }
+    await out[labels[0]].api.bootstrapAdmin()
+    return out
+  }
+
+  it('two grants at once, of a log in several pages, both arrive', async (t) => {
+    const { alice, bob } = await setup(t, ['alice', 'bob'])
+    await alice.api.grant(alice.podId, MANY)
+    await Promise.all(['read', 'write'].map(async (scope) => {
+      await alice.api.grant(bob.podId, scope)
+      await alice.api.syncWith(bob.podId)
+    }))
+    assert.deepEqual(bob.api.effective().grants[bob.podId]?.sort(), scopes('read', 'write'))
+  })
+
+  it('two services of one pod send their logs at the same time', async (t) => {
+    const { alice, bob } = await setup(t, ['alice', 'bob'])
+    const second = alice.open()
+    await second.bootstrapAdmin()
+    for (const [api, scope] of [[alice.api, 'read'], [second, 'write']]) {
+      await api.grant(alice.podId, MANY)
+      await api.grant(bob.podId, scope)
+    }
+    await Promise.all([alice.api.syncWith(bob.podId), second.syncWith(bob.podId)])
+    assert.deepEqual(bob.api.effective().grants[bob.podId]?.sort(), scopes('read', 'write'))
+  })
+
+  it('syncWith() sends the log again if the peer does not take it, and rejects if it never does', async (t) => {
+    const ids = new Set()
+    let refusals = 0
+    const { alice, bob } = await setup(t, ['alice', 'bob'], {
+      drop: (_from, _to, data) => {
+        if (data.page) ids.add(data.page.id)
+        if (data.answer && refusals-- > 0) data.answer.taken = false
+        return false
+      },
+    })
+    await alice.api.grant(alice.podId, MANY)
+    await alice.api.grant(bob.podId, 'read')
+    refusals = 1
+    await alice.api.syncWith(bob.podId)
+    assert.equal(ids.size, 2)
+    assert.deepEqual(bob.api.effective().grants[bob.podId], scopes('read'))
+    refusals = Infinity
+    await assert.rejects(alice.api.syncWith(bob.podId), { code: 'GRANT_LOG_NOT_CONFIRMED' })
+  })
+
+  it('a peer that answered before and does not any more: syncWith() rejects', { timeout: 20_000 }, async (t) => {
+    const { alice, bob } = await setup(t, ['alice', 'bob'])
+    await alice.api.grant(bob.podId, 'read')
+    await alice.api.syncWith(bob.podId)
+    await bob.api.handle.teardown()
+    await alice.api.grant(bob.podId, 'write')
+    await assert.rejects(alice.api.syncWith(bob.podId), { code: 'GRANT_LOG_NOT_CONFIRMED' })
+  })
+
+  it('a grant that is being sent while the peer connects again, with a revocation to be told, arrives', async (t) => {
+    const { bus, alice, bob, carol } = await setup(t, ['alice', 'bob', 'carol'])
+    await alice.api.grant(alice.podId, MANY)
+    await alice.api.grant(carol.podId, ALL)
+    await alice.api.grant(bob.podId, 'read')
+    await alice.api.syncWith(bob.podId)
+    await alice.api.revoke(carol.podId, ALL)
+    await alice.api.revocationsConfirmed()
+    await alice.api.grant(bob.podId, 'write')
+    const syncing = alice.api.syncWith(bob.podId)
+    await sleep(0)
+    bus.disconnect(alice, bob)
+    bus.connect(alice, bob)
+    await syncing
+    assert.deepEqual(bob.api.effective().grants[bob.podId]?.sort(), scopes('read', 'write'))
+    assert.ok((await alice.api.revocationsConfirmed()).confirmed.includes(bob.podId))
+  })
+
+  it('a store that was opened again on the same node asks for the log', async (t) => {
+    const { alice, bob, carol } = await setup(t, ['alice', 'bob', 'carol'])
+    await alice.api.grant(bob.podId, ALL)
+    await alice.api.grant(carol.podId, ALL)
+    await alice.api.syncWith(carol.podId)
+    await alice.api.revoke(bob.podId, ALL)
+    await alice.api.revocationsConfirmed()
+    await carol.api.handle.teardown()
+    const again = carol.open()
+    await waitFor(() => again.effective().grants[carol.podId]?.length === 3, 'carol has the log again')
+    assert.equal(revocations(again).length, 3)
+  })
+
+  it('a store that was opened again is not reported as told before it has every revocation', async (t) => {
+    let asks = 0
+    const { alice, bob, carol, dave } = await setup(t, ['alice', 'bob', 'carol', 'dave'], { drop: (_from, _to, data) => data.ask !== undefined && ++asks > 0 })
+    for (const peer of [bob, carol, dave]) await alice.api.grant(peer.podId, 'read')
+    await alice.api.syncWith(carol.podId)
+    await alice.api.revoke(bob.podId, 'read')
+    assert.ok((await alice.api.revocationsConfirmed()).confirmed.includes(carol.podId))
+    await carol.api.handle.teardown()
+    const again = carol.open()
+    await alice.api.revoke(dave.podId, 'read')
+    assert.ok((await alice.api.revocationsConfirmed()).confirmed.includes(carol.podId))
+    assert.equal(revocations(again).length, 2)
+    if (asks === 0) assert.fail('it did not ask')
+  })
+
+  it('two open stores of one pod: it is told when both have the revocations', async (t) => {
+    const { alice, bob, carol, dave } = await setup(t, ['alice', 'bob', 'carol', 'dave'], { drop: (_from, _to, data) => data.ask !== undefined })
+    for (const peer of [bob, carol, dave]) await alice.api.grant(peer.podId, 'read')
+    await alice.api.syncWith(carol.podId)
+    await alice.api.revoke(bob.podId, 'read')
+    await alice.api.revocationsConfirmed()
+    const late = carol.open()
+    await alice.api.revoke(dave.podId, 'read')
+    await alice.api.revocationsConfirmed()
+    await waitFor(() => revocations(late).length === 2, 'the second store has both')
+    assert.equal(revocations(carol.api).length, 2)
+    assert.ok((await alice.api.revocationsConfirmed()).confirmed.includes(carol.podId))
+  })
+
+  it('who asks for the log without access gets the revocations only, and a stranger nothing', async (t) => {
+    const { bus, alice, bob, carol } = await setup(t, ['alice', 'bob', 'carol'])
+    const mallory = await createPeer('mallory')
+    const node = bus.node(mallory)
+    const got = []
+    node.onIncomingData((_from, data) => got.push(data))
+    await alice.api.grant(bob.podId, 'read')
+    await alice.api.grant(carol.podId, 'read')
+    await alice.api.revoke(bob.podId, 'read')
+    await alice.api.revocationsConfirmed()
+    const atBob = []
+    let messages = 0
+    bob.node.onIncomingData((_from, data) => { if (data.orSet) { messages++; atBob.push(...data.orSet.elements.map(({ element }) => JSON.parse(element))) } })
+    await node.sendTo(alice.podId, { type: 'grant-log', resource: RESOURCE, ask: {} })
+    for (let i = 0; i < 50; i++) await bob.node.sendTo(alice.podId, { type: 'grant-log', resource: RESOURCE, ask: {} })
+    await waitFor(() => atBob.length > 0, 'bob is told')
+    await sleep(100)
+    assert.deepEqual(got, [])
+    assert.ok(atBob.every(({ scope, action }) => action === 'revoke' || scope === `${RESOURCE}:admin`))
+    assert.equal(messages, 1)
+  })
+
+  /** alice's node signs with a second identity of its wallet, which is the founder. */
+  async function twoIdentities(t) {
+    const bus = createBus()
+    const [alice, bob, carol] = await Promise.all(['alice', 'bob', 'carol'].map(createPeer))
+    const { podId: root } = await alice.wallet.createIdentity('root')
+    const open = (peer) => {
+      const api = attach(bus.node(peer), { founder: root })
+      t.after(() => api.handle.teardown())
+      return api
+    }
+    const [a, b, c] = [alice, bob, carol].map(open)
+    await a.bootstrapAdmin(root)
+    return { bus, alice, bob, carol, root, a, b, c }
+  }
+
+  it('an admin identity that is not the pod id of the node: grants and revocations arrive', async (t) => {
+    const { bob, carol, root, a, b, c } = await twoIdentities(t)
+    const opts = { signedByPodId: root }
+    await a.grant(bob.podId, ALL, opts)
+    await a.grant(carol.podId, ALL, opts)
+    await a.syncWith(bob.podId)
+    await a.syncWith(carol.podId)
+    assert.equal(b.effective().grants[bob.podId]?.length, 3)
+    assert.equal(c.effective().grants[bob.podId]?.length, 3)
+    await a.revoke(bob.podId, ALL, opts)
+    const { confirmed, unconfirmed } = await a.revocationsConfirmed()
+    assert.deepEqual(confirmed.sort(), [bob.podId, carol.podId].sort())
+    assert.deepEqual(unconfirmed, [])
+    assert.equal(c.effective().grants[bob.podId], undefined)
+  })
+
+  it('what an admin identity says about its node holds for that node and that resource only', async (t) => {
+    const { bus, alice, bob, carol, root, a, c } = await twoIdentities(t)
+    let granted
+    const node = bus.node({ ...bob, registry: newRegistry(bob.podId) })
+    node.onIncomingData((_from, data) => { if (data.orSet) granted = data })
+    await a.grant(bob.podId, 'read', { signedByPodId: root })
+    await a.syncWith(bob.podId)
+    assert.equal(granted.speaksFor.length, 1)
+    // bob repeats what it was sent, and changes it.
+    await node.sendTo(carol.podId, granted)
+    await node.sendTo(carol.podId, { ...granted, speaksFor: [7, null, {}, { ...granted.speaksFor[0], signature: 'AAAA' }] })
+    await sleep(100)
+    assert.deepEqual(c.effective().admins, [])
+
+    const logOf = (resource) => new GrantLog({ resource, localPodId: carol.podId, wallet: carol.wallet, registry: newRegistry(carol.podId), founder: root })
+    assert.deepEqual(await logOf(RESOURCE).speakersOf(alice.podId, granted.speaksFor), [alice.podId, root])
+    assert.deepEqual(await logOf(RESOURCE).speakersOf(bob.podId, granted.speaksFor), [bob.podId])
+    assert.deepEqual(await logOf('s3:other').speakersOf(alice.podId, granted.speaksFor), [alice.podId])
+  })
+
+  it('an admin identity that was removed no longer counts for the node that has it', async (t) => {
+    const { alice, bob, carol, root, a, b, c } = await twoIdentities(t)
+    const opts = { signedByPodId: root }
+    await a.grant(bob.podId, [...ALL, 'admin'], opts)
+    await a.grant(carol.podId, 'read', opts)
+    await a.syncWith(bob.podId)
+    await a.syncWith(carol.podId)
+    // alice has a log from before.
+    const old = new GrantLog({ resource: RESOURCE, localPodId: alice.podId, wallet: alice.wallet, registry: newRegistry(alice.podId), founder: root })
+    await old.mergeRemote(a.toJSON())
+    await b.revoke(root, 'admin')
+    await b.revocationsConfirmed()
+    assert.deepEqual(c.effective().admins, [bob.podId])
+    await old.grant(carol.podId, 'write', opts)
+    const now = new GrantLog({ resource: RESOURCE, localPodId: carol.podId, wallet: carol.wallet, registry: newRegistry(carol.podId), founder: root })
+    await now.mergeRemote(c.toJSON())
+    await now.mergeFrom(alice.podId, old.toJSON(), null, await now.speakersOf(alice.podId, await old.speaksFor()))
+    assert.deepEqual(now.effective().grants[carol.podId], scopes('read'))
+    await assert.rejects(a.grant(carol.podId, 'write', opts), /not a current admin/)
+  })
+})
+
 describe('GrantLog.mergeFrom(): part of a log', () => {
   const logOf = (peer, opts) => new GrantLog({ resource: RESOURCE, localPodId: peer.podId, wallet: peer.wallet, registry: newRegistry(peer.podId), ...opts })
   const page = (elements) => ({ elements: elements.map((element) => ({ element, tags: ['r'] })), tombstones: [] })
