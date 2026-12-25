@@ -256,7 +256,7 @@ export interface MeshEgressOptions {
    * learns every destination.
    */
   wisp?: boolean | { rules?: StreamRulesBlock; rulesFor?: (podId: string) => true | StreamRulesBlock | undefined; classifyAddress?: (address: string) => string }
-  /** The shared Wisp core of wsh 0.69.0 or later; `nodeDialer()` returns it. The blocks of `wisp` are then read by it. */
+  /** The shared Wisp core of wsh 0.69.0 or later; `nodeDialer()` returns it. Wisp needs it: with `wisp` on and no core, `start()` throws. */
   wispCore?: WispCore
   /** Methods the fetch form serves (default `['GET', 'HEAD']`; CONNECT and TRACE are never served). */
   fetchMethods?: Array<'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS'>
