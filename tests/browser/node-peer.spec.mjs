@@ -87,3 +87,16 @@ for (const method of ['handleOffer', 'addIceCandidate']) {
     expect(info.annotations).toEqual([])
   })
 }
+
+test('a stall in which a candidate was refused is not tried again', async ({ servers, open }, info) => {
+  const page = await openPage(servers, open)
+  const { WebRTCPeerConnection: { prototype } } = await import('@johnhenry/browsermesh-transport')
+  const { handleAnswer, addIceCandidate } = prototype
+  prototype.handleAnswer = async () => {} // never applied, so the channel cannot open
+  prototype.addIceCandidate = async () => false // how the package reports a candidate it cannot use
+  try {
+    await expect(connectNodePeer({ port: servers.a.port, page, local: NODE, remote: PAGE, attempts: 2, waitMs: 1500 }))
+      .rejects.toThrow(/the handshake failed: a candidate of the page was refused/)
+  } finally { Object.assign(prototype, { handleAnswer, addIceCandidate }) }
+  expect(info.annotations).toEqual([])
+})

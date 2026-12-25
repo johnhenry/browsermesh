@@ -216,7 +216,7 @@ const bm = {
   /** `identity: true` proves this page's pod key on every connection (see `rtcIdentityCreate`). */
   async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer }) {
     const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
-    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [] }
+    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0 }
     bm.rtc = st
 
     const signal = (payload) => st.ws.send(JSON.stringify({ type: 'signal', target: remote, envelope: payload }))
@@ -254,7 +254,9 @@ const bm = {
         } catch (e) { st.refusals.push(e.message) }
       } else if (kind === 'ice') {
         // Candidates for a description this side refused have no connection to go to.
-        try { await st.conn?.addIceCandidate(candidate) } catch (e) {
+        try {
+          if (st.conn && !(await st.conn.addIceCandidate(candidate))) st.candidatesRefused += 1
+        } catch (e) {
           if (st.refusals.length) return
           st.iceErrors.push(`addIceCandidate: ${e.message}`)
           throw e
@@ -308,7 +310,7 @@ const bm = {
         pairs: stats.filter((s) => s.type === 'candidate-pair').map((s) => ({ state: s.state, nominated: s.nominated, sent: s.bytesSent, received: s.bytesReceived })),
       }
     }))
-    return { events: bm.rtc?.events, refusals: bm.rtc?.refusals, iceErrors: bm.rtc?.iceErrors, connections }
+    return { events: bm.rtc?.events, refusals: bm.rtc?.refusals, iceErrors: bm.rtc?.iceErrors, candidatesRefused: bm.rtc?.candidatesRefused, connections }
   },
   rtcStatus() {
     const c = bm.rtc.conn
