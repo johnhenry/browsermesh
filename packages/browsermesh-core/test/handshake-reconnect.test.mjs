@@ -798,14 +798,15 @@ describe('HandshakeCoordinator: the first answer belongs to another offer (#574)
 
 describe('HandshakeCoordinator: a new connection closes by itself (#570)', () => {
   const early = (t) => { t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY' })); t.over(false) }
-  /** The first `times` connections close on `sides` when the answer is there. */
+  /** The first `times` connections do not open, and close on `sides` when the answer is there. */
   async function dialled(dialler, sides, { times = 1, code, lostOffer } = {}, dialOpts = {}) {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     let n = 0
     const w = world({ drop: (kind, nth) => {
       if (kind === 'offer' && nth === lostOffer) return true
-      if (kind !== 'answer' || ++n > times) return false
+      if (kind !== 'answer' || w.sent.at(-1).data.answer.to === 'nobody' || ++n > times) return false
       queueMicrotask(() => {
+        w.deliver(HI, LO, 'answer', { answer: { type: 'answer', to: 'nobody' } }) // an answer is there, and nothing opens
         for (const side of sides) {
           const t = w[side].live()[0]
           if (code === null) { t.abort(new Error('closed')); t.over(false) } else early(t)
@@ -846,6 +847,45 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
       assert.equal(w.lo.made.length, 1)
     })
   }
+
+  it('hi dials, and only hi notices: lo gives the attempt 3 s, offers again, and the dial connects', async () => {
+    const { w, run, result } = await dialled('hi', ['hi'])
+    await run(2950)
+    assert.deepEqual([w.lo.made.length, result()], [1, null])
+    await run(1000)
+    assert.equal(result()?.session?.transport.state, 'connected')
+    assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
+  })
+
+  it('requests after the answer replace an attempt once, however many come, and none that has connected', async () => {
+    const { w, run } = await dialled('lo', [], { times: Infinity })
+    const ask = () => w.hi.signalingClient.requestOffer(LO)
+    for (let i = 0; i < 10; i++) { ask(); await run(1000) }
+    assert.equal(w.lo.made.length, 2)
+    assert.equal(w.lo.live().length, 1)
+    mock.timers.reset()
+
+    const next = await dialled('lo', [], { times: 0 })
+    assert.equal(next.result()?.session?.transport.state, 'connected')
+    next.w.hi.signalingClient.requestOffer(LO)
+    await next.run(5000)
+    assert.equal(next.w.lo.made.length, 1)
+  })
+
+  it('a request that its answer has overtaken: the attempt connects within the 3 s, and stays', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    let answer = null
+    const w = world({ drop: (kind) => { if (kind !== 'answer' || answer) return false; answer = w.sent.at(-1).data; return true } })
+    const dial = w.lo.coord.connectToPeer(HI)
+    await flush()
+    w.deliver(HI, LO, 'answer', { answer: { ...answer.answer, to: sdpOf(1) } })
+    w.hi.signalingClient.requestOffer(LO)
+    await flush()
+    const { transport } = await dial
+    mock.timers.tick(5000)
+    await flush()
+    assert.deepEqual([w.lo.made.length, transport.state], [1, 'connected'])
+  })
 
   it('the second attempt has the time that is left of the dial', async () => {
     const { w, run, result } = await dialled('lo', ['lo', 'hi'], { lostOffer: 2 }, { timeout: 1000 })

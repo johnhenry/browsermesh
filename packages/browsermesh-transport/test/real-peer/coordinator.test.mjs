@@ -124,6 +124,13 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     }
   }
 
+  it('only the answering side loses the first connection, and it dials: the dial connects all the same (#570)', async () => {
+    const p = pair({ described: (me, n, pc) => { if (me === HI && n === 1) setTimeout(() => ndc.RTCPeerConnection.prototype.close.call(pc), 0) } })
+    await p.hi.coord.connectToPeer(LO, { timeout: 15_000 })
+    await talk(p)
+    await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
+  })
+
   it('the side that answers knows how long ICE took (#572)', async () => {
     const p = pair()
     const start = Date.now()

@@ -1219,6 +1219,9 @@ export class HandshakeCoordinator {
    * @property {number|null} [startedAt] - Answering side: when the attempt that is under way began, null between two attempts.
    * @property {object} [replaceTimer] - Answering side: runs until `next` takes over.
    * @property {boolean} [answered] - Offering side: an answer has come.
+   * @property {number} [answeredAt] - Offering side: when it came.
+   * @property {boolean} [retried] - Offering side: it has offered once more, as a connection closed by itself. It does so only once.
+   * @property {object} [deserted] - Offering side: the transport that the peer has given up, see `#handleOfferRequest()`.
    * @property {(err: Error) => void} [abort] - Answering side: end the attempt that is under way.
    */
   #peerConnections = new Map()
@@ -1284,7 +1287,7 @@ export class HandshakeCoordinator {
       this.#signalingClient.onRequestOffer?.((_data, fromPodId) => this.#handleOfferRequest(fromPodId))
       this.#signalingClient.onAnswer?.((_data, fromPodId) => {
         const entry = this.#peerConnections.get(fromPodId)
-        if (entry) entry.answered = true
+        if (entry && !entry.answered) Object.assign(entry, { answered: true, answeredAt: Date.now() })
       })
     }
   }
@@ -1421,7 +1424,6 @@ export class HandshakeCoordinator {
     entry.promise = (async () => {
       let attempt = offerOnce()
       let again = 0
-      let closedEarly = false
       while (true) {
         try {
           const transport = await attempt
@@ -1430,7 +1432,7 @@ export class HandshakeCoordinator {
           // The answer in use belonged to another offer, for example one that this pod sent before its page was reloaded, or the
           // connection closed by itself (once). An offer takes only one answer, so make a new one, in the time that is left.
           const left = entry.deadline - Date.now()
-          const early = err?.code === CLOSED_EARLY && !closedEarly
+          const early = !entry.retried && (err?.code === CLOSED_EARLY || (entry.deserted && entry.deserted === entry.transport))
           if (!(early || err?.code === TWO_ANSWERS) || left <= 0 || this.#signalingClient.connected === false) throw err
           // The close of that transport has just taken this entry out. If somebody has dialled since, that dial goes on instead.
           const newer = this.#peerConnections.get(remotePodId)
@@ -1439,7 +1441,7 @@ export class HandshakeCoordinator {
           Object.assign(entry, { transport: null, answered: false })
           this.#peerConnections.set(remotePodId, entry)
           const pause = early || again === 0 ? 0 : Math.min(left, this.#random() * OFFER_AGAIN_PAUSE_MS)
-          if (early) closedEarly = true
+          if (early) entry.retried = true
           else again += 1
           for (const until = Date.now() + pause; Date.now() < until;) {
             await sleep(Math.min(PAUSE_CHECK_MS, until - Date.now()))
@@ -1809,9 +1811,25 @@ export class HandshakeCoordinator {
       this.#onLog(2, `Ignoring offer request from ${remotePodId}: already negotiating or connected`)
       // Before its answer, the peer asks for the offer that is on its way (glare). After it, it has closed and dials again.
       if (existing.connected || existing.answered) existing.next = { offer: { type: REQUEST_OFFER }, at: Date.now() }
+      if (existing.answered && !existing.connected && !existing.retried) this.#replaceIfDeserted(remotePodId, existing)
       return
     }
     this.#fire('incoming', { remotePodId, offer: { type: REQUEST_OFFER } })
+  }
+
+  /**
+   * A peer that asks for an offer after its answer has probably lost its side of the connection, which this side cannot see. Give
+   * the attempt 3 s from the answer, as the request may have been overtaken by it, and then offer once more.
+   * @param {string} remotePodId
+   * @param {PeerEntry} entry
+   */
+  #replaceIfDeserted(remotePodId, entry) {
+    const { transport, answeredAt } = entry
+    setTimeout(() => {
+      if (entry.connected || entry.retried || entry.transport !== transport || this.#peerConnections.get(remotePodId) !== entry) return
+      entry.deserted = transport
+      closeQuietly(transport)
+    }, Math.max(0, answeredAt + SLOW_ANSWER_MS - Date.now()))
   }
 
   /**
