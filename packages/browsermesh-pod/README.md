@@ -816,6 +816,10 @@ await driver.spawn({ name: 'g1', lane: 'node', run: { kind: 'module', ref: 'gree
 await driver.send('g1', { payload: { hello: 'world' } }) // { delivered: true, reply }
 ```
 
+What `handle()` returns must be JSON if it goes to another peer, or if the pod runs in a process: a pod host
+(`createPodHostService()`) answers with an error if it is not (a BigInt, a cycle), or is too much for the link. Return
+binary data as base64 text. A `Uint8Array` arrives as an object with a key for each byte, and a large one is refused.
+
 ## InjectedPod
 
 Lightweight subclass for Chrome extension injection or bookmarklet use. Adds page text extraction, structured data extraction, and a visual overlay indicator.
