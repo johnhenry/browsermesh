@@ -215,6 +215,25 @@ describe('SharedWorkerRelayStrategy', () => {
   })
 })
 
+describe('SharedWorkerRelayStrategy, odd ttl', () => {
+  it('a ttl that is no duration is the default, and one of years is a day, in every message', async () => {
+    const port = { postMessage() {}, close() {} }
+    const a = new SharedWorkerRelayStrategy({ createWorkerFn: () => ({ port }) })
+    await a.start()
+    const record = (podId, ttl) => ({ podId, ttl, discoveredAt: Date.now() })
+    port.onmessage({ data: { type: 'peers', peers: [record('p-nan', NaN), record('p-huge', 1e300)] } })
+    port.onmessage({ data: { type: 'announce', record: record('a-text', '1e99') } })
+    port.onmessage({ data: { type: 'announce', record: record('a-huge', 1e300) } })
+    port.onmessage({ data: { type: 'relay', payload: record('r-huge', Infinity) } })
+    assert.equal((await a.query()).length, 5)
+    mock.timers.setTime(Date.now() + TTL)
+    assert.deepEqual(ids(await a.query()), ['a-huge', 'p-huge', 'r-huge'])
+    mock.timers.setTime(Date.now() + 24 * HOUR)
+    assert.deepEqual(await a.query(), [])
+    await a.stop()
+  })
+})
+
 describe('RelayStrategy', () => {
   let sockets
   beforeEach(() => {
