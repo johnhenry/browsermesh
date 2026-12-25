@@ -139,6 +139,9 @@ const DEFAULT_MAX_CONSUMED_NONCES = 10_000
 /** Default connection timeout in milliseconds. */
 const DEFAULT_TIMEOUT_MS = 30_000
 
+/** How long an answer may take to become a connection: longer than the offering side waits for it, so that that side is free again. */
+const ANSWER_TIMEOUT_MS = DEFAULT_TIMEOUT_MS + 5_000
+
 /**
  * What a pod that may not offer (it lost the glare tie-break) sends to ask the
  * designated offerer for one. It travels as `{ type: 'signal', signal: 'request-offer' }`
@@ -1080,6 +1083,26 @@ export class DirectInputHandshake {
 // HandshakeCoordinator
 // ---------------------------------------------------------------------------
 
+/** Ends an attempt to answer an offer when a newer offer of the same peer has come. */
+const REPLACED = new Error('replaced by a newer offer')
+
+/** `promise`, or a rejection after `ms`. */
+function within(promise, ms) {
+  let timer
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Connection timeout')), ms) }),
+  ]).finally(() => clearTimeout(timer))
+}
+
+/** Close a transport that was given up. */
+function closeQuietly(transport) {
+  if (transport.state === 'closed') return
+  try {
+    Promise.resolve(transport.close?.()).catch((e) => silentCatch('handshake', 'close-given-up-transport', e))
+  } catch (e) { silentCatch('handshake', 'close-given-up-transport', e) }
+}
+
 /**
  * Orchestrates the full connection flow: discovery -> transport selection ->
  * handshake -> session establishment.
@@ -1112,7 +1135,15 @@ export class HandshakeCoordinator {
    * always settles on exactly one negotiation instead of each side racing
    * its own offerer AND answerer RTCPeerConnection for the same remote pod
    * (four connections total for one pair instead of one each). See #202.
-   * @type {Map<string, Promise<{transport: object, sessionInfo: object}>>}
+   * @type {Map<string, PeerEntry>}
+   *
+   * @typedef {object} PeerEntry
+   * @property {Promise<{transport: object, sessionInfo: object}>} promise - The session, for everybody who asks for it.
+   * @property {object|null} transport - The transport it is (being) set up on: one at a time.
+   * @property {boolean} connected
+   * @property {object} [offer] - Answering side: the offer that is being answered.
+   * @property {object} [opts] - Answering side: the options of that acceptConnection().
+   * @property {(err: Error) => void} [abort] - Answering side: end the attempt that is under way.
    */
   #peerConnections = new Map()
 
@@ -1220,10 +1251,19 @@ export class HandshakeCoordinator {
     // Glare handling (#202): reuse whatever negotiation with this
     // remotePodId is already in flight or established, rather than
     // starting a second, competing one.
-    const existing = this.#peerConnections.get(remotePodId)
+    const deadline = Date.now() + timeout
+    const existing = this.#current(remotePodId)
     if (existing) {
       this.#onLog(2, `Reusing existing connection/negotiation with ${remotePodId}`)
-      return existing
+      if (existing.connected || this.#isDesignatedOfferer(remotePodId)) return existing.promise
+      // An offer that is being answered. It may be one that remotePodId has given up on (our answer was lost): if it comes to
+      // nothing, ask for a new one in the time that is left (#559).
+      try {
+        return await within(existing.promise, timeout)
+      } catch (e) {
+        if (Date.now() >= deadline) throw e
+        this.#onLog(2, `The negotiation with ${remotePodId} failed, asking for a new offer: ${e?.message ?? e}`)
+      }
     }
 
     if (!this.#isDesignatedOfferer(remotePodId)) {
@@ -1237,7 +1277,7 @@ export class HandshakeCoordinator {
       // adopt that session instead. remotePodId may only be listening, with
       // no reason of its own to dial us, so ask it for that offer (#507).
       this.#onLog(2, `Deferring to ${remotePodId} as designated offerer (glare tie-break)`)
-      const waiting = this.#waitForPeerConnection(remotePodId, timeout)
+      const waiting = this.#waitForPeerConnection(remotePodId, deadline - Date.now())
       try {
         this.#signalingClient.requestOffer?.(remotePodId)
       } catch (e) {
@@ -1251,20 +1291,16 @@ export class HandshakeCoordinator {
 
     const endpointOpts = opts.endpoints || { webrtc: this.#iceOpts(opts) }
 
-    const promise = (async () => {
-      let timeoutHandle
-      const transport = await Promise.race([
-        this.#transportFactory.negotiate(
-          this.#localPodId,
-          remotePodId,
-          this.#signalingClient,
-          endpointOpts,
-        ),
-        new Promise((_, reject) => {
-          timeoutHandle = setTimeout(() => reject(new Error('Connection timeout')), timeout)
-        }),
-      ])
-      clearTimeout(timeoutHandle)
+    const entry = { transport: null, connected: false }
+    entry.promise = (async () => {
+      const transport = await within(this.#transportFactory.negotiate(
+        this.#localPodId,
+        remotePodId,
+        this.#signalingClient,
+        endpointOpts,
+      ), timeout)
+      entry.transport = transport
+      this.#forgetWhenClosed(remotePodId, entry, transport)
 
       // TransportFactory.negotiate() returns a transport that has been
       // created but not yet connected (see its docstring) -- no offer,
@@ -1276,22 +1312,11 @@ export class HandshakeCoordinator {
         await transport.connect()
       }
 
-      const sessionInfo = {
-        localPodId: this.#localPodId,
-        remotePodId,
-        transportType: transport.type,
-        establishedAt: Date.now(),
-      }
-
-      this.#onLog(2, `Connected to ${remotePodId} via ${transport.type}`)
-      const result = { transport, sessionInfo }
-      this.#forgetPeerConnectionOnClose(remotePodId, transport)
-      this.#fire('connected', { remotePodId, transport, sessionInfo })
-      return result
+      return this.#connected(remotePodId, entry, transport, `Connected to ${remotePodId} via ${transport.type}`)
     })()
 
-    this.#settlePeerConnection(remotePodId, promise)
-    return promise
+    this.#settlePeerConnection(remotePodId, entry)
+    return entry.promise
   }
 
   /**
@@ -1301,6 +1326,11 @@ export class HandshakeCoordinator {
    * factory and invoking its handleOffer method. When `offer` is a request
    * for one (`{ type: 'request-offer' }`, see onIncomingConnection), accepting
    * means sending our own offer.
+   *
+   * One offer of a peer is answered at a time, on one transport. The same offer again joins the answer that is under way. A
+   * different one means that the peer gave up on the first (our answer was lost): that attempt is closed and the new offer is
+   * answered instead, and everybody who waits gets the connection that comes up. An answer that leads to no connection in 35 s is
+   * given up; the side that offered has given up by then, after 30 s, and can be asked for a new offer. Once connected, an offer changes nothing until the transport has closed.
    *
    * @param {string} remotePodId - Initiating peer identifier
    * @param {object} offer - SDP offer, or the request as `incoming` delivered it
@@ -1322,54 +1352,82 @@ export class HandshakeCoordinator {
     if (offer?.type === REQUEST_OFFER) return this.connectToPeer(remotePodId, opts)
 
     // Glare handling (#202): mirror connectToPeer()'s dedup.
-    const existing = this.#peerConnections.get(remotePodId)
+    const existing = this.#current(remotePodId)
     if (existing) {
-      if (this.#isDesignatedOfferer(remotePodId)) {
+      if (!existing.offer) {
         // We are the designated offerer for this pair and already have our
         // own negotiation with remotePodId in flight or established. This
         // incoming offer is a late/duplicate glare offer from the side
         // that should have deferred to ours -- ignore it instead of
         // starting a second, competing negotiation.
         this.#onLog(1, `Ignoring incoming offer from ${remotePodId}: already the designated offerer (glare tie-break)`)
-        return existing
+      } else if (existing.connected || existing.offer.sdp === offer?.sdp) {
+        this.#onLog(2, `Reusing existing negotiation with ${remotePodId}`)
+      } else {
+        this.#onLog(2, `New offer from ${remotePodId}: it replaces the one that was being answered`)
+        existing.offer = offer
+        existing.opts = opts
+        existing.transport = null // its close is not the end of this entry
+        existing.abort(REPLACED)
       }
-      // Not the designated offerer, and already negotiating/negotiated
-      // with remotePodId (a duplicate/retried offer for the same pair,
-      // or this accept is already underway) -- reuse it.
-      this.#onLog(2, `Reusing existing negotiation with ${remotePodId}`)
-      return existing
+      return existing.promise
     }
 
     this.#onLog(2, `Accepting connection from ${remotePodId}`)
 
-    const promise = (async () => {
-      const transport = await this.#transportFactory.create('webrtc', {
+    const entry = { transport: null, connected: false, offer, opts }
+    entry.promise = (async () => {
+      while (true) {
+        try {
+          return await this.#answer(remotePodId, entry)
+        } catch (err) {
+          if (err !== REPLACED) throw err
+        }
+      }
+    })()
+
+    this.#settlePeerConnection(remotePodId, entry)
+    return entry.promise
+  }
+
+  /**
+   * Answer `entry.offer` on a transport of its own.
+   * @param {string} remotePodId
+   * @param {PeerEntry} entry
+   * @returns {Promise<{ transport: object, sessionInfo: object }>}
+   * @throws `REPLACED` when `entry.offer` is another one by now. The transport is closed whenever this throws.
+   */
+  async #answer(remotePodId, entry) {
+    const { offer, opts } = entry
+    let over = false
+    let transport = null
+    const aborted = new Promise((_, reject) => { entry.abort = reject })
+    const timer = setTimeout(() => entry.abort(new Error('Connection timeout')), ANSWER_TIMEOUT_MS)
+    const answered = (async () => {
+      const created = await this.#transportFactory.create('webrtc', {
         localPodId: this.#localPodId,
         remotePodId,
         signaler: this.#signalingClient,
         ...this.#iceOpts(opts),
       })
-
-      if (typeof transport.handleOffer === 'function') {
-        await transport.handleOffer(offer)
-      }
-
-      const sessionInfo = {
-        localPodId: this.#localPodId,
-        remotePodId,
-        transportType: transport.type,
-        establishedAt: Date.now(),
-      }
-
-      this.#onLog(2, `Accepted connection from ${remotePodId}`)
-      const result = { transport, sessionInfo }
-      this.#forgetPeerConnectionOnClose(remotePodId, transport)
-      this.#fire('connected', { remotePodId, transport, sessionInfo })
-      return result
+      if (over || entry.offer !== offer) return closeQuietly(created)
+      transport = entry.transport = created
+      this.#forgetWhenClosed(remotePodId, entry, transport)
+      if (typeof transport.handleOffer === 'function') await transport.handleOffer(offer)
     })()
-
-    this.#settlePeerConnection(remotePodId, promise)
-    return promise
+    try {
+      await Promise.race([answered, aborted])
+      if (entry.offer !== offer) throw REPLACED
+      return this.#connected(remotePodId, entry, transport, `Accepted connection from ${remotePodId}`)
+    } catch (err) {
+      over = true
+      if (transport) closeQuietly(transport)
+      throw entry.offer === offer ? err : REPLACED
+    } finally {
+      clearTimeout(timer)
+      answered.catch(() => {})
+      aborted.catch(() => {})
+    }
   }
 
   /**
@@ -1384,6 +1442,8 @@ export class HandshakeCoordinator {
    * created is therefore kept open past negotiate() and torn down on the
    * transport's `close` event instead. When the transport exposes no
    * `onClose()`, ownership passes to the caller via the returned `signaler`.
+   * That is so for `WebRTCTransport`: its `connect()` can be called again after a
+   * `close`, and needs the signaler for that.
    *
    * @param {ConnectionToken} token - Decoded connection token
    * @param {object} [transportFactory] - Override transport factory
@@ -1541,7 +1601,7 @@ export class HandshakeCoordinator {
   #handleOfferRequest(remotePodId) {
     // Not ours to send: honouring it would bring glare back.
     if (!remotePodId || !this.#isDesignatedOfferer(remotePodId)) return
-    if (this.#peerConnections.has(remotePodId)) {
+    if (this.#current(remotePodId)) {
       this.#onLog(2, `Ignoring offer request from ${remotePodId}: already negotiating or connected`)
       return
     }
@@ -1561,8 +1621,8 @@ export class HandshakeCoordinator {
   #waitForPeerConnection(remotePodId, timeoutMs) {
     // Re-check: acceptConnection() may have already settled this between
     // connectToPeer()'s own check and this call.
-    const existing = this.#peerConnections.get(remotePodId)
-    if (existing) return existing
+    const existing = this.#current(remotePodId)
+    if (existing) return existing.promise
 
     return new Promise((resolve, reject) => {
       const entry = {}
@@ -1583,57 +1643,83 @@ export class HandshakeCoordinator {
     })
   }
 
+  /** @param {string} remotePodId @returns {PeerEntry|undefined} The negotiation or session with a peer, unless it has closed. */
+  #current(remotePodId) {
+    const entry = this.#peerConnections.get(remotePodId)
+    if (entry?.connected && entry.transport.state === 'closed') {
+      this.#peerConnections.delete(remotePodId)
+      return undefined
+    }
+    return entry
+  }
+
   /**
-   * Record `promise` as this coordinator's one negotiation with
+   * The handshake is done: make the session and announce it.
+   * @param {string} remotePodId
+   * @param {PeerEntry} entry
+   * @param {object} transport
+   * @param {string} message
+   */
+  #connected(remotePodId, entry, transport, message) {
+    const sessionInfo = {
+      localPodId: this.#localPodId,
+      remotePodId,
+      transportType: transport.type,
+      establishedAt: Date.now(),
+    }
+    entry.connected = true
+    this.#onLog(2, message)
+    this.#fire('connected', { remotePodId, transport, sessionInfo })
+    return { transport, sessionInfo }
+  }
+
+  /**
+   * Record `entry` as this coordinator's one negotiation with
    * remotePodId, and wake any connectToPeer() calls that deferred to it
    * (see #waitForPeerConnection) once it settles. On rejection, forgets
    * the entry so a later, genuine reconnection attempt isn't permanently
    * blocked by a failed one.
    * @param {string} remotePodId
-   * @param {Promise<{transport: object, sessionInfo: object}>} promise
+   * @param {PeerEntry} entry
    */
-  #settlePeerConnection(remotePodId, promise) {
-    this.#peerConnections.set(remotePodId, promise)
-    promise.then(
-      (value) => {
-        const waiters = this.#glareWaiters.get(remotePodId)
-        if (!waiters) return
-        this.#glareWaiters.delete(remotePodId)
-        for (const w of waiters) w.resolve(value)
-      },
+  #settlePeerConnection(remotePodId, entry) {
+    this.#peerConnections.set(remotePodId, entry)
+    const wake = (how, value) => {
+      const waiters = this.#glareWaiters.get(remotePodId)
+      if (!waiters) return
+      this.#glareWaiters.delete(remotePodId)
+      for (const w of waiters) w[how](value)
+    }
+    entry.promise.then(
+      (value) => wake('resolve', value),
       (err) => {
-        if (this.#peerConnections.get(remotePodId) === promise) {
-          this.#peerConnections.delete(remotePodId)
-        }
-        const waiters = this.#glareWaiters.get(remotePodId)
-        if (!waiters) return
-        this.#glareWaiters.delete(remotePodId)
-        for (const w of waiters) w.reject(err)
+        const current = this.#peerConnections.get(remotePodId)
+        if (current === entry) this.#peerConnections.delete(remotePodId)
+        // Forgotten before it failed, and another one is under way: those who wait, wait for that one.
+        else if (current) return
+        wake('reject', err)
       },
     )
   }
 
   /**
-   * Once an established session's transport actually closes, forget it so
-   * a genuine future reconnection to remotePodId isn't permanently blocked
-   * by #peerConnections/#isDesignatedOfferer dedup (#202). No-op when the
-   * transport exposes no onClose (mirrors connectViaToken()'s own handling
-   * of that case).
+   * Once a transport closes, forget its negotiation or session, so that the
+   * next connectToPeer(), also one in the application's own close handler,
+   * makes a new connection (#558). Only if the entry is still this one and is
+   * still on this transport: an old transport can close (again) after a new
+   * one took its place.
    * @param {string} remotePodId
+   * @param {PeerEntry} entry
    * @param {object} transport
    */
-  #forgetPeerConnectionOnClose(remotePodId, transport) {
-    if (typeof transport.onClose !== 'function') return
-    transport.onClose(() => {
-      // Only delete if this transport's own entry is still the current
-      // one -- a newer negotiation for the same remotePodId may already
-      // have replaced it by the time this fires.
-      const current = this.#peerConnections.get(remotePodId)
-      if (!current) return
-      current.then((v) => {
-        if (v && v.transport === transport) this.#peerConnections.delete(remotePodId)
-      }, () => {})
-    })
+  #forgetWhenClosed(remotePodId, entry, transport) {
+    const forget = () => {
+      // A WebSocketTransport that lost its connection says so and then connects again by itself.
+      if (transport.reconnectEnabled && transport.state !== 'closed') return
+      if (entry.transport === transport && this.#peerConnections.get(remotePodId) === entry) this.#peerConnections.delete(remotePodId)
+    }
+    if (typeof transport.onClose === 'function') transport.onClose(forget)
+    else if (typeof transport.on === 'function') transport.on('close', forget)
   }
 
   /**
