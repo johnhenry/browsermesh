@@ -41,29 +41,24 @@
  * TRANSPORT DESIGN: one `sendTo()` call per chunk, not a smaller-frame
  * streaming protocol.
  *
- * `CloudStorageBackend.#encryptAndChunk()` (Phase B) already caps every
- * chunk at 256KB (`TRANSFER_DEFAULTS.chunkSize`, `browsermesh-sync/src/
- * files.mjs`) before it ever reaches the chunk store. Since that upper
- * bound already exists on the write side, this phase's data-plane simply
- * base64-encodes one whole ciphertext chunk into one JSON envelope and
- * sends it with one `ctx.sendTo()` call (`chunk-push` for eager replication,
- * `chunk-fetch-response` for lazy pull) -- no further fragmentation, no
- * reassembly state machine, no flow-control window. This is a deliberate
- * "simplest thing that works" choice, not an oversight:
+ * One message between peers can be at most 262,144 bytes (a WebRTC data
+ * channel, in Node and in Chromium; `internal/link-limits.mjs`).
+ * `CloudStorageBackend` stores chunks of 128 KiB, which encrypted, as base64
+ * and in JSON make a message of about 175,000 bytes. So a chunk goes out in one
+ * `ctx.sendTo()` call (`chunk-push` for eager replication,
+ * `chunk-fetch-response` for lazy pull).
  *
- *   - Pro: reuses the exact same envelope-type-filtered dispatch every
- *     control message already uses, so there is exactly one transport
- *     concept in this file, not two. A 256KB ciphertext chunk base64-encodes
- *     to ~342KB of JSON payload -- comfortably inside what every transport
- *     this family targets (WebRTC data channels, in-memory loopback) can
- *     move in a single message today.
- *   - Con (throughput tradeoff, stated plainly): base64 inflates the wire
- *     size by ~33%, and JSON.stringify/parse of a several-hundred-KB string
- *     is not free CPU-wise. There is also no windowing/pipelining here --
- *     `replicatePut()` fires all (target x chunk) pushes concurrently via
- *     `Promise.all`, but a single slow/unresponsive peer's chunks are not
- *     retried or resumed mid-flight; a failed push simply never gets acked,
- *     and that peer is absent from `replicatedTo`.
+ *   - Chunks stored by a release up to 0.31.0 are up to 256 KiB and do not fit
+ *     (#561). They are sent in parts, to a peer that says it can put them
+ *     together (`parts: true` in its `chunk-fetch-request`). The CID is checked
+ *     over the whole chunk, so nothing about it or its manifest entry changes.
+ *     Any other peer gets an `error` answer at once if the send fails.
+ *   - `replicatePut()` has at most `PUSH_WINDOW` chunks on the way to a peer,
+ *     so that a large object does not overflow the send buffer of a link (4 MiB
+ *     on a wsh link, 16 MiB in Chromium). A target whose send fails, or that
+ *     acknowledges nothing for `replicationTimeoutMs`, is given up. If `put()`
+ *     has answered before all is sent, the rest is still sent.
+ *   - Con: base64 inflates the wire size by ~33%.
  *   - This is fine as a v1: none of the OTHER phases' contracts (the
  *     durability flag's shape, the manifest CRDT, the GrantLog) depend on
  *     HOW bytes moved. A future revision (raw binary WebRTC datachannel
@@ -92,9 +87,13 @@
  *          the requester's `queryHave()` simply times out if nobody answers.
  *
  *   Lazy pull / read-repair, step 2 (fetch from a peer that answered "have"):
- *     `{ type, bucketId, kind: 'chunk-fetch-request', requestId, cid }`
+ *     `{ type, bucketId, kind: 'chunk-fetch-request', requestId, cid, parts: true }`
+ *       -- `parts`: the sender can put a chunk together that comes in parts.
  *     `{ type, bucketId, kind: 'chunk-fetch-response', requestId, cid, data }`
- *       -- or `{ ..., error: 'unauthorized' | 'not found' }` instead of `data`.
+ *       -- or `{ ..., error }` instead of `data`: 'unauthorized', 'not found',
+ *          or why it could not be sent.
+ *       -- or, for a chunk too large for one message, several of them with
+ *          `part` (from 0) and `parts` (how many), in any order.
  *
  * None of these messages carry a signature. This matches `manifest-sync.mjs`'s
  * own established precedent (its module doc comment's "Known, deliberate
@@ -205,6 +204,7 @@
  */
 
 import { randomRequestId } from './internal/secure-id.mjs'
+import { MAX_LINK_MESSAGE_BYTES, SEAL_BYTES, STORED_CHUNK_BYTES } from './internal/link-limits.mjs'
 
 /** Default `envelope.type` used to route chunk-replication payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
@@ -213,7 +213,7 @@ const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
  * How long `replicatePut()` waits for admin-designated replica peers to
  * acknowledge a push before giving up and reporting whatever subset (if
  * any) actually confirmed in time. Chosen as "long enough for a real
- * WebRTC/loopback round trip of a base64'd 256KB-ish chunk under ordinary
+ * WebRTC/loopback round trip of a few chunks under ordinary
  * load, short enough that a `put()` call feels responsive rather than
  * hung" -- this is a starting default, not a tuned constant; callers with
  * different latency/throughput expectations should override it via
@@ -242,6 +242,14 @@ function toBase64(bytes) {
   return btoa(bin)
 }
 
+/** @param {Uint8Array[]} list @returns {Uint8Array} */
+function concat(list) {
+  const out = new Uint8Array(list.reduce((n, b) => n + b.length, 0))
+  let at = 0
+  for (const b of list) { out.set(b, at); at += b.length }
+  return out
+}
+
 /** @param {string} str @returns {Uint8Array} */
 function fromBase64(str) {
   if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(str, 'base64'))
@@ -250,6 +258,15 @@ function fromBase64(str) {
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
   return bytes
 }
+
+/** The largest ciphertext chunk this release stores, and so the largest that goes out in one message. */
+const MAX_WHOLE_CHUNK_BYTES = STORED_CHUNK_BYTES + SEAL_BYTES
+
+/** Most parts one chunk is accepted in. A chunk of an earlier release needs 2. */
+const MAX_PARTS = 16
+
+/** Chunks on the way to one replica, sent and not yet acknowledged. */
+const PUSH_WINDOW = 8
 
 /** @param {string} bucketId @returns {string} The scope-grammar resource string GrantLog/PeerRegistry expect (`s3:<bucketId>`). */
 function resourceFor(bucketId) {
@@ -313,12 +330,11 @@ export function createChunkReplicationService({
       const nextRequestId = randomRequestId
 
       /**
-       * @type {Map<string, {expectedByTarget: Map<string, Set<string>>,
-       *   ackedByTarget: Map<string, Set<string>>, fullyAcked: Set<string>,
-       *   resolve: () => void, timer: ReturnType<typeof setTimeout>}>}
-       * requestId -> in-flight eager-push tracking, see `replicatePut()`.
+       * @type {Map<string, Map<string, {unacked: Set<string>, wake: () => void}>>}
+       * requestId -> replica -> the chunks on the way to it, see `pushTo()`.
        */
       const pendingReplications = new Map()
+      let detached = false
 
       /**
        * @type {Map<string, {responders: Set<string>, asked: Set<string>, timer: ReturnType<typeof setTimeout>}>}
@@ -396,21 +412,8 @@ export function createChunkReplicationService({
 
       /** @param {string} fromPubKey @param {object} msg */
       function handleReplicateAck(fromPubKey, msg) {
-        const pending = pendingReplications.get(msg.requestId)
-        if (!pending) return
-        const expected = pending.expectedByTarget.get(fromPubKey)
-        const acked = pending.ackedByTarget.get(fromPubKey)
-        if (!expected || !acked || typeof msg.cid !== 'string') return
-
-        acked.add(msg.cid)
-        if (acked.size < expected.size) return
-
-        pending.fullyAcked.add(fromPubKey)
-        if (pending.fullyAcked.size >= pending.expectedByTarget.size) {
-          clearTimeout(pending.timer)
-          pendingReplications.delete(msg.requestId)
-          pending.resolve()
-        }
+        const push = pendingReplications.get(msg.requestId)?.get(fromPubKey)
+        if (push?.unacked.delete(msg.cid)) push.wake()
       }
 
       // -----------------------------------------------------------------
@@ -469,9 +472,21 @@ export function createChunkReplicationService({
           return
         }
 
-        await ctx.sendTo(fromPubKey, envelopeType, { bucketId, kind: 'chunk-fetch-response', requestId: msg.requestId, cid: msg.cid, data: toBase64(bytes) }, { channel: 'bulk' }).catch((err) => {
+        const answer = { bucketId, kind: 'chunk-fetch-response', requestId: msg.requestId, cid: msg.cid }
+        const parts = msg.parts === true ? Math.ceil(bytes.length / MAX_WHOLE_CHUNK_BYTES) : 1
+        try {
+          for (let part = 0; part < parts; part++) {
+            const data = toBase64(parts === 1 ? bytes : bytes.subarray(part * MAX_WHOLE_CHUNK_BYTES, (part + 1) * MAX_WHOLE_CHUNK_BYTES))
+            await ctx.sendTo(fromPubKey, envelopeType, parts === 1 ? { ...answer, data } : { ...answer, part, parts, data }, { channel: 'bulk' })
+          }
+        } catch (err) {
           log('chunk-replication:fetch-response-send-failed', { bucketId, to: fromPubKey, cid: msg.cid, error: err?.message || String(err) })
-        })
+          // Say so, or the other side waits for its timeout.
+          const error = bytes.length > MAX_WHOLE_CHUNK_BYTES
+            ? `the chunk has ${bytes.length} bytes, too many for one message (at most ${MAX_LINK_MESSAGE_BYTES} bytes with its encoding)`
+            : 'the chunk could not be sent'
+          await ctx.sendTo(fromPubKey, envelopeType, { ...answer, error }).catch(() => {})
+        }
       }
 
       /** @param {string} fromPubKey @param {object} msg */
@@ -479,6 +494,19 @@ export function createChunkReplicationService({
         const pending = pendingFetches.get(msg.requestId)
         if (!pending) return
         if (pending.peer !== fromPubKey) return // only the peer the request went to can answer it
+        let data = msg.data
+        if (!msg.error && msg.parts !== undefined) {
+          const { part, parts } = msg
+          const known = pending.parts ??= { count: parts, data: new Map() }
+          if (Number.isInteger(parts) && parts > 1 && parts <= MAX_PARTS && parts === known.count &&
+            Number.isInteger(part) && part >= 0 && part < parts && typeof data === 'string') {
+            known.data.set(part, data)
+            if (known.data.size < parts) return
+            data = Array.from({ length: parts }, (_, i) => known.data.get(i))
+          } else {
+            data = undefined
+          }
+        }
         pendingFetches.delete(msg.requestId)
         clearTimeout(pending.timer)
 
@@ -486,16 +514,53 @@ export function createChunkReplicationService({
           pending.reject(new Error(`chunk-replication: fetch of ${msg.cid} from ${fromPubKey} failed: ${msg.error}`))
           return
         }
-        if (typeof msg.data !== 'string') {
+        if (Array.isArray(data)) {
+          pending.resolve(concat(data.map(fromBase64)))
+          return
+        }
+        if (typeof data !== 'string') {
           pending.reject(new Error(`chunk-replication: malformed fetch response from ${fromPubKey}`))
           return
         }
-        pending.resolve(fromBase64(msg.data))
+        pending.resolve(fromBase64(data))
       }
 
       // -----------------------------------------------------------------
       // Eager push -- the replication hook CloudStorageBackend.put() awaits.
       // -----------------------------------------------------------------
+
+      /**
+       * Send `cids` to one replica, `PUSH_WINDOW` at a time.
+       * @param {string} target
+       * @param {string[]} cids
+       * @param {string} requestId
+       * @param {Map<string, {unacked: Set<string>, wake: () => void}>} pushes
+       * @returns {Promise<void>} Once it has acknowledged every one.
+       * @throws {Error} At the first one that cannot be sent, or when it acknowledges nothing for `replicationTimeoutMs`.
+       */
+      async function pushTo(target, cids, requestId, pushes) {
+        const push = { unacked: new Set(), wake() {} }
+        pushes.set(target, push)
+        const roomFor = async (max) => {
+          while (push.unacked.size > max) {
+            const before = push.unacked.size
+            let timer
+            await new Promise((resolve) => { push.wake = resolve; timer = setTimeout(resolve, replicationTimeoutMs) })
+            clearTimeout(timer)
+            if (detached) throw new Error('the store was closed')
+            if (push.unacked.size === before) throw new Error(`no acknowledgement within ${replicationTimeoutMs}ms`)
+          }
+        }
+        for (const cid of cids) {
+          await roomFor(PUSH_WINDOW - 1)
+          const bytes = await cloudStorageBackend.getChunkRaw(cid)
+          if (detached) throw new Error('the store was closed')
+          if (!bytes) throw new Error(`chunk ${cid} is not held here`)
+          push.unacked.add(cid)
+          await ctx.sendTo(target, envelopeType, { bucketId, kind: 'chunk-push', requestId, cid, data: toBase64(bytes) }, { channel: 'bulk' })
+        }
+        await roomFor(0)
+      }
 
       /**
        * @param {{key: string, entry: {chunks: Array<{cid: string, iv: string}>}}} info
@@ -508,41 +573,20 @@ export function createChunkReplicationService({
           return { durability: 'local-only', replicatedTo: [] }
         }
 
-        const chunkBytesByCid = new Map()
-        for (const cid of cids) {
-          const bytes = await cloudStorageBackend.getChunkRaw(cid)
-          if (bytes) chunkBytesByCid.set(cid, bytes)
-        }
-
         const requestId = nextRequestId()
-        const expectedByTarget = new Map(targets.map((t) => [t, new Set(cids)]))
-        const ackedByTarget = new Map(targets.map((t) => [t, new Set()]))
-        const fullyAcked = new Set()
+        const pushes = new Map()
+        pendingReplications.set(requestId, pushes)
+        const fullyAcked = []
+        const all = Promise.all(targets.map((target) => pushTo(target, cids, requestId, pushes).then(
+          () => { fullyAcked.push(target) },
+          (err) => { log('chunk-replication:push-failed', { bucketId, to: target, error: err?.message || String(err) }) },
+        ))).then(() => { pendingReplications.delete(requestId) })
 
-        const donePromise = new Promise((resolve) => {
-          const timer = setTimeout(() => {
-            pendingReplications.delete(requestId)
-            resolve()
-          }, replicationTimeoutMs)
-          pendingReplications.set(requestId, { expectedByTarget, ackedByTarget, fullyAcked, resolve, timer })
-        })
+        let timer
+        await Promise.race([all, new Promise((resolve) => { timer = setTimeout(resolve, replicationTimeoutMs) })])
+        clearTimeout(timer)
 
-        const sends = []
-        for (const target of targets) {
-          for (const cid of cids) {
-            const bytes = chunkBytesByCid.get(cid)
-            if (!bytes) continue // we don't hold this chunk ourselves -- nothing to push
-            sends.push(
-              ctx.sendTo(target, envelopeType, { bucketId, kind: 'chunk-push', requestId, cid, data: toBase64(bytes) }, { channel: 'bulk' }).catch((err) => {
-                log('chunk-replication:push-send-failed', { bucketId, to: target, cid, error: err?.message || String(err) })
-              }),
-            )
-          }
-        }
-        await Promise.all(sends)
-        await donePromise
-
-        const replicatedTo = [...fullyAcked]
+        const replicatedTo = [...fullyAcked] // what is acknowledged later does not count
         if (replicatedTo.length > 0) {
           ctx.emit('chunk-replication:chunk-replicated', { bucketId, cids, replicatedTo })
         }
@@ -634,7 +678,7 @@ export function createChunkReplicationService({
         })
 
         try {
-          await ctx.sendTo(pubKey, envelopeType, { bucketId, kind: 'chunk-fetch-request', requestId, cid })
+          await ctx.sendTo(pubKey, envelopeType, { bucketId, kind: 'chunk-fetch-request', requestId, cid, parts: true })
         } catch (err) {
           const pending = pendingFetches.get(requestId)
           if (pending) {
@@ -735,7 +779,8 @@ export function createChunkReplicationService({
           unsubscribe()
           cloudStorageBackend.setReplicationHook(null)
 
-          for (const p of pendingReplications.values()) clearTimeout(p.timer)
+          detached = true
+          for (const targets of pendingReplications.values()) for (const push of targets.values()) push.wake()
           pendingReplications.clear()
           for (const p of pendingHaveQueries.values()) clearTimeout(p.timer)
           pendingHaveQueries.clear()

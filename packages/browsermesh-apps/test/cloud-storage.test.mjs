@@ -35,6 +35,8 @@ import { describe, it, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { CloudStorage, CloudStorageNotFoundError } from '../src/cloud-storage.mjs'
+import { createCloudStorageBackend } from '../src/cloud-storage-backend.mjs'
+import { MAX_LINK_MESSAGE_BYTES, STORED_CHUNK_BYTES } from '../src/internal/link-limits.mjs'
 import { PeerRegistry } from '../src/peer-registry.mjs'
 import {
   IdentityWallet,
@@ -72,8 +74,9 @@ async function createPeer(label) {
  * "unauthorized third peer" test. Each node exposes exactly the surface
  * `mesh-service.mjs`'s `createServiceContext()` (and therefore this class)
  * needs: `podId`, `wallet`, `registry`, `sendTo()`, `onIncomingData()`.
+ * `maxMessageBytes`: a larger message is refused, as a WebRTC data channel does.
  */
-function createBus({ hold } = {}) {
+function createBus({ hold, maxMessageBytes = Infinity, onSend } = {}) {
   const listenersByPod = new Map()
   /** Sends `hold(toPodId, data)` kept back, in order, until `release()`. */
   const held = []
@@ -100,6 +103,9 @@ function createBus({ hold } = {}) {
         async sendTo(pubKey, data) {
           const set = listenersByPod.get(pubKey)
           if (!set) return
+          const size = enc.encode(JSON.stringify(data)).length
+          onSend?.({ to: pubKey, data, size })
+          if (size > maxMessageBytes) throw new Error(`message of ${size} bytes is over the limit`)
           const deliver = () => {
             for (const cb of set) cb(podId, data)
           }
@@ -1272,5 +1278,164 @@ describe('CloudStorage: the founder of a bucket', () => {
         await store.close()
       }
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Messages between peers have a size limit (#561)
+// ---------------------------------------------------------------------------
+
+describe('CloudStorage: every chunk fits one message between peers', () => {
+  const pattern = (n) => { const d = new Uint8Array(n); for (let i = 0; i < n; i++) d[i] = (i * 31) % 251; return d }
+  const same = (a, b) => Buffer.from(a).equals(Buffer.from(b))
+
+  /** alice (admin) and bob (granted) on a bus with the smallest limit any link has. */
+  async function pair(t, { replica = true, aliceDb = freshDbName('limit-a'), maxMessageBytes = MAX_LINK_MESSAGE_BYTES } = {}) {
+    const [alice, bob] = [await createPeer('alice'), await createPeer('bob')]
+    markConnected(alice, bob)
+    markConnected(bob, alice)
+    const sent = []
+    const bus = createBus({ maxMessageBytes, onSend: (m) => sent.push(m) })
+    const logs = []
+    const node = { a: bus.nodeFor(alice), b: bus.nodeFor(bob) }
+    const a = new CloudStorage({ bucket: BUCKET, node: node.a, dbName: aliceDb, onLog: (event, info) => logs.push({ event, ...info }) })
+    const b = new CloudStorage({ bucket: BUCKET, node: node.b, dbName: freshDbName('limit-b') })
+    t.after(async () => { await a.close(); await b.close() })
+    await a.becomeAdmin()
+    await a.grant(bob.podId, ['read', 'write', 'list'])
+    if (replica) await a.designateReplica(bob.podId)
+    return { alice, bob, a, b, sent, logs, node }
+  }
+
+  it('the largest chunk makes a message well under the limit', async (t) => {
+    const { a, sent } = await pair(t)
+    assert.equal((await a.put('k', pattern(STORED_CHUNK_BYTES + 1))).durability, 'replicated')
+    const pushes = sent.filter((m) => m.data.kind === 'chunk-push')
+    assert.equal(pushes.length, 2)
+    const largest = Math.max(...pushes.map((m) => m.size))
+    assert.ok(largest <= MAX_LINK_MESSAGE_BYTES * 0.75, `${largest} bytes`)
+    assert.ok(largest > MAX_LINK_MESSAGE_BYTES / 2, `${largest} bytes: chunks could be larger`)
+  })
+
+  for (const size of [1, 190_000, 250_000, 1_000_000, 11_000_000]) {
+    it(`${size} bytes: pushed to a replica, and fetched`, async (t) => {
+      const data = pattern(size)
+      const pushed = await pair(t)
+      assert.equal((await pushed.a.put('k', data)).durability, 'replicated')
+      assert.ok(same(await pushed.b.get('k'), data))
+      const fetched = await pair(t, { replica: false })
+      assert.equal((await fetched.a.put('k', data)).durability, 'local-only')
+      assert.ok(same(await fetched.b.get('k'), data))
+    })
+  }
+
+  it('only a few chunks are on the way to a replica at a time', async (t) => {
+    const { a, bob, sent, node } = await pair(t)
+    let most = 0
+    const acked = () => sent.filter((m) => m.data.kind === 'replicate-ack').length
+    node.a.onIncomingData(() => { most = Math.max(most, sent.filter((m) => m.to === bob.podId && m.data.kind === 'chunk-push').length - acked()) })
+    assert.equal((await a.put('k', pattern(40 * STORED_CHUNK_BYTES))).durability, 'replicated')
+    assert.ok(most > 1 && most <= 8, `${most} chunks`)
+  })
+
+  it('a chunk that cannot be sent is reported at once, not after a timeout', async (t) => {
+    // a link with a smaller limit than any we know
+    const { a, b, logs } = await pair(t, { maxMessageBytes: 100_000 })
+    let start = Date.now()
+    const res = await a.put('k', pattern(STORED_CHUNK_BYTES))
+    assert.equal(res.durability, 'local-only')
+    assert.ok(Date.now() - start < 1000, `put took ${Date.now() - start} ms`)
+    assert.match(logs.find((l) => l.event === 'chunk-replication:push-failed').error, /over the limit/)
+    start = Date.now()
+    await assert.rejects(b.get('k'), /the chunk could not be sent/)
+    assert.ok(Date.now() - start < 1000, `get took ${Date.now() - start} ms`)
+  })
+
+  /** Store `data` as releases up to 0.31.0 did: in chunks of 256 KiB. Returns the manifest's chunks. */
+  async function storeAsBefore(dbName, podId, key, data) {
+    const backend = createCloudStorageBackend({ bucket: BUCKET, dbName, nodeId: podId })
+    const aes = await crypto.subtle.importKey('raw', await backend.exportKeyRaw(), 'AES-GCM', false, ['encrypt'])
+    const chunks = []
+    for (let at = 0; at < data.length; at += 256 * 1024) {
+      const iv = crypto.getRandomValues(new Uint8Array(12))
+      const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, data.subarray(at, at + 256 * 1024)))
+      const cid = Buffer.from(await crypto.subtle.digest('SHA-256', sealed)).toString('hex')
+      await backend.putChunkRaw(cid, sealed)
+      chunks.push({ cid, iv: Buffer.from(iv).toString('base64') })
+    }
+    const value = { chunks, size: data.length, contentType: null, metadata: {}, version: 1, updatedAt: Date.now() }
+    await backend.mergeManifestEntries({ entries: { [key]: { value, timestamp: Date.now(), nodeId: podId, tombstone: false } } })
+    await backend.close()
+    return chunks
+  }
+
+  it('an object stored with 256 KiB chunks reaches another peer as it is, in parts', async (t) => {
+    const aliceDb = freshDbName('before')
+    const data = pattern(600_000)
+    const { a, b, alice, bob, sent } = await pair(t, { replica: false, aliceDb })
+    const chunks = await storeAsBefore(aliceDb, alice.podId, 'old', data)
+    await a.close()
+    // the same peer again, on what is stored
+    const bus = createBus({ maxMessageBytes: MAX_LINK_MESSAGE_BYTES, onSend: (m) => sent.push(m) })
+    const a2 = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: aliceDb })
+    const b2 = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('before-b') })
+    t.after(async () => { await a2.close(); await b2.close() })
+    await a2.becomeAdmin()
+    await a2.grant(bob.podId, ['read', 'list'])
+    await b.close()
+    sent.length = 0
+    assert.ok(same(await b2.get('old'), data))
+    const answers = sent.filter((m) => m.data.kind === 'chunk-fetch-response').map((m) => m.data)
+    assert.deepEqual(answers.map((m) => [chunks.findIndex((c) => c.cid === m.cid), m.part, m.parts]),
+      [[0, 0, 2], [0, 1, 2], [1, 0, 2], [1, 1, 2], [2, undefined, undefined]])
+
+    // a peer with an earlier release does not say `parts`: it is told at once that the chunk does not fit
+    const answer = new Promise((resolve) => bus.nodeFor(bob).onIncomingData((from, m) => { if (m.requestId === 'x') resolve(m) }))
+    await bus.nodeFor(bob).sendTo(alice.podId, { type: 'chunk-replication', bucketId: BUCKET, kind: 'chunk-fetch-request', requestId: 'x', cid: chunks[0].cid })
+    assert.match((await answer).error, /too many for one message/)
+  })
+
+  it('parts that do not make sense end the fetch', async (t) => {
+    const { a, b, node } = await pair(t, { replica: false })
+    await a.put('k', pattern(10))
+    const send = node.a.sendTo
+    for (const bad of [{ part: 0, parts: 1000 }, { part: 2, parts: 2 }, { part: 0, parts: 1 }, { part: -1, parts: 2 }, { part: 0, parts: '2' }]) {
+      node.a.sendTo = (to, m, opts) => send(to, m.kind === 'chunk-fetch-response' ? { ...m, ...bad } : m, opts)
+      await assert.rejects(b.get('k'), /malformed fetch response/, JSON.stringify(bad))
+    }
+    node.a.sendTo = send
+    assert.ok(same(await b.get('k'), pattern(10)))
+  })
+})
+
+describe('CloudStorage: what is too large leaves the store usable', () => {
+  const store = async (t, dbName = freshDbName('large')) => {
+    const peer = await createPeer('p')
+    const s = new CloudStorage({ bucket: BUCKET, node: createBus().nodeFor(peer), dbName })
+    t.after(() => s.close())
+    return s
+  }
+
+  it('put() refuses a key or metadata over the limit, also with no data', async (t) => {
+    const s = await store(t)
+    await s.put('ok', 'fine')
+    await assert.rejects(s.put('k', '', { metadata: { m: 'x'.repeat(17e6) } }), { code: 'CLOUD_STORAGE_TOO_LARGE' })
+    await assert.rejects(s.put('k'.repeat(17e6), ''), { code: 'CLOUD_STORAGE_TOO_LARGE' })
+    assert.equal(dec.decode(await s.get('ok')), 'fine')
+  })
+
+  it('a get() that is too large, or a delete() with a huge key, fails, and the next call works', async (t) => {
+    const dbName = freshDbName('oversized')
+    const backend = createCloudStorageBackend({ bucket: BUCKET, dbName, maxMessageBytes: 64 << 20 })
+    const socket = await backend.connect()
+    await socket.write(enc.encode(JSON.stringify({ op: 'put', key: 'huge', data: Buffer.alloc(15e6, 3).toString('base64') })))
+    await socket.read()
+    await backend.close()
+    const s = await store(t, dbName)
+    await assert.rejects(s.get('huge'), /larger than/)
+    assert.equal((await s.stat('huge')).size, 15e6)
+    await assert.rejects(s.delete('k'.repeat(17e6)), { code: 'CLOUD_STORAGE_TOO_LARGE' })
+    await s.put('ok', 'fine')
+    assert.equal(dec.decode(await s.get('ok')), 'fine')
   })
 })

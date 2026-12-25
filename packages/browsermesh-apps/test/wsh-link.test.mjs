@@ -13,6 +13,7 @@ import 'fake-indexeddb/auto'
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 
+import { CloudStorage } from '../src/cloud-storage.mjs'
 import { createMeshNode } from '../src/mesh-bootstrap.mjs'
 import { createMeshRpcService } from '../src/mesh-rpc.mjs'
 import { createMeshRelayBackend } from '../src/mesh-relay-backend.mjs'
@@ -198,6 +199,27 @@ describe('mesh nodes over a wsh link', () => {
     await waitFor(() => got.length >= 2)
     await new Promise((r) => setTimeout(r, 100))
     assert.deepEqual(got, ['once', 'again'])
+  })
+
+  it('CloudStorage: 11 MB reach a replica, more than the 4 MiB a wsh link queues', async (t) => {
+    const { alice, bob } = await pair()
+    bob.registry.grantCapabilities(alice.podId, ['mesh:link:connect'])
+    await alice.connectToPeer(bob.podId, { wsh: bob.podId })
+    await waitFor(() => bob.hasActiveSession(alice.podId))
+    const failed = []
+    const store = (node, name) => {
+      const s = new CloudStorage({ bucket: 'big', node, dbName: `wsh-big-${name}-${runId}`, manifestWaitMs: 10_000, onLog: (event, info) => { if (/fail/.test(event)) failed.push([event, info.error]) } })
+      t.after(() => s.close())
+      return s
+    }
+    const [a, b] = [store(alice, 'a'), store(bob, 'b')]
+    await a.becomeAdmin()
+    await a.grant(bob.podId, ['read', 'write', 'list'])
+    await a.designateReplica(bob.podId)
+    const data = Buffer.alloc(11_000_000, 'some content')
+    await a.put('k', data)
+    assert.ok(data.equals(Buffer.from(await b.get('k'))))
+    assert.deepEqual(failed, [])
   })
 
   it('carries raw PeerNode data both ways, with fromPubKey the authenticated key', async () => {

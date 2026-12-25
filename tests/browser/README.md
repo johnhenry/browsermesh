@@ -112,6 +112,8 @@ Locally you may point Playwright at a browser you already have with
 - The six modules of the apps package that need an optional peer or a mesh URL at once (`optional-peers.spec.mjs`, #550), each used
   between two peers: a `CloudStorage` put and get over real IndexedDB, the relay backend, the DHT, the swarm, a mesh WebSocket and a
   serverless fetch. Without the `peers/...` import, the error names it. `createMeshNode()` with the DHT and the swarm needs no import.
+- `CloudStorage` between a page and a peer in Node (`cloud-storage.spec.mjs`, #561): 1 MB each way over a real data channel, pushed to
+  a replica and fetched.
 - `SharedWorkerRelayStrategy` with its default worker (`shared-worker.spec.mjs`): two pages of one origin end up on the
   same `SharedWorker` and find each other; a page of another origin does not, nor does a page of that origin embedded in
   another site. Only these pages get `worker-src data:`; on a page without it `start()` rejects. Firefox runs with
