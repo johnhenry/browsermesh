@@ -319,6 +319,7 @@ import { attachService } from './mesh-service.mjs'
 import { AuditChain } from './audit.mjs'
 import { createHardenedNegotiator } from './mesh-hardening.mjs'
 import { createMeshDht, shareTransport } from './mesh-dht.mjs'
+import { provideOptionalPeer } from './internal/optional-peers.mjs'
 import { createMeshKeepaliveService } from './mesh-keepalive.mjs'
 import { createMeshRoutingService } from './peer-routing.mjs'
 import { createFileShareService } from './peer-files.mjs'
@@ -962,13 +963,16 @@ export async function createMeshNode(options = {}) {
   // adds no signature change.
   const [
     { IdentityWallet, MeshIdentityManager, MeshPeerManager, TrustGraph, MeshACL, CapabilityValidator, CapabilityToken },
-    { DiscoveryManager, DiscoveryRecord, BroadcastChannelStrategy },
+    discoveryPeer,
     { MeshTransportNegotiator, WebRTCMeshManager, mergeIceServers },
   ] = await Promise.all([
     import('@johnhenry/browsermesh-core'),
     import('@johnhenry/browsermesh-discovery'),
     import('@johnhenry/browsermesh-transport'),
   ])
+  const { DiscoveryManager, DiscoveryRecord, BroadcastChannelStrategy } = discoveryPeer
+  // For the DHT and the swarm below, which need it synchronously: a browser has no other way to find it.
+  provideOptionalPeer('discovery', discoveryPeer)
 
   // -- Identity ---------------------------------------------------------
   if (!enableDht && (dhtSignStores || dhtStorePolicy !== undefined || dhtStoreLifetimeMs !== undefined)) {

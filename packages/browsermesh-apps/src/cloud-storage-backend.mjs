@@ -147,19 +147,18 @@
  *
  * No browser-only imports at module level.
  *
- * `@johnhenry/browsermesh-netway` (an optional peerDependency) is lazily
- * resolved via `createLazyRequire(import.meta.url)`
- * (`./internal/lazy-node-require.mjs`, using
- * `process.getBuiltinModule('module')` rather than a static
- * `import ... from 'node:module'`, so no Node-only code runs merely from
- * importing this file -- see issue #183). `Backend` is used as a
+ * `@johnhenry/browsermesh-netway` (an optional peerDependency) is looked up when it is
+ * first needed (`./internal/optional-peers.mjs`), so importing this file needs neither
+ * the peer nor Node. A browser page imports `@johnhenry/browsermesh-apps/peers/netway`
+ * first; Node finds the peer by itself (#183, #550).
+ * `Backend` is the base class of `CloudStorageBackend`, and an
  * `extends` clause is evaluated at class-DECLARATION time, and a
  * `class ... extends ... {}` statement written at module top level always
  * runs at module-LOAD time, no matter how the `Backend` reference feeding
  * it is obtained -- there is no way to defer that with a plain lazy
  * import, sync or async. The fix here instead moves the class declaration
  * itself out of module-top-level scope, into a function that resolves
- * `Backend` via `require()` and builds+memoizes the class on first call, so
+ * `Backend` and builds+memoizes the class on first call, so
  * it still only runs once, lazily, the first time this file is actually
  * used, not merely imported. (`@johnhenry/browsermesh-sync` and
  * `@johnhenry/browsermesh-primitives`, imported below, are both REQUIRED
@@ -174,7 +173,9 @@
  * full rationale and the sibling `mesh-relay-backend.mjs` fix.
  */
 
-import { createLazyRequire } from './internal/lazy-node-require.mjs'
+import { toBase64, fromBase64 } from './internal/base64.mjs'
+import { nodeBuiltin } from './internal/lazy-node-require.mjs'
+import { optionalPeer } from './internal/optional-peers.mjs'
 import { readJsonMessage, DEFAULT_MAX_MESSAGE_BYTES } from './internal/json-message.mjs'
 import { randomUUID } from './internal/secure-id.mjs'
 import { KEY_NOT_AVAILABLE } from './internal/bucket-key-error.mjs'
@@ -236,7 +237,7 @@ function generateIV() {
  */
 async function aesEncrypt(data, key, iv) {
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const cipher = nodeCrypto.createCipheriv('aes-256-gcm', key, iv)
     const encrypted = cipher.update(data)
     const final = cipher.final()
@@ -267,7 +268,7 @@ async function aesEncrypt(data, key, iv) {
  */
 async function aesDecrypt(ciphertext, key, iv) {
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const authTag = ciphertext.slice(ciphertext.length - 16)
     const data = ciphertext.slice(0, ciphertext.length - 16)
 
@@ -294,29 +295,6 @@ async function aesDecrypt(ciphertext, key, iv) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Base64 helpers (same rationale/duplication as mesh-relay-backend.mjs / peer-encrypted-store.mjs)
-// ---------------------------------------------------------------------------
-
-/** @param {Uint8Array} bytes @returns {string} */
-function toBase64(bytes) {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64')
-  }
-  return btoa(String.fromCharCode(...bytes))
-}
-
-/** @param {string} str @returns {Uint8Array} */
-function fromBase64(str) {
-  if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(str, 'base64'))
-  }
-  const bin = atob(str)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return bytes
-}
-
 /** Constant-time-ish byte equality (length-checked first; not a security-critical comparison, just correctness). @param {Uint8Array} a @param {Uint8Array} b @returns {boolean} */
 function bytesEqual(a, b) {
   if (a.length !== b.length) return false
@@ -341,8 +319,7 @@ let _CloudStorageBackendClass = null
  */
 function resolveCloudStorageBackendClass() {
   if (_CloudStorageBackendClass) return _CloudStorageBackendClass
-  const require = createLazyRequire(import.meta.url)
-  const { Backend, StreamSocket } = require('@johnhenry/browsermesh-netway')
+  const { Backend, StreamSocket } = optionalPeer('netway', 'createCloudStorageBackend()')
 
   /**
    * A `Backend` exposing a durable, encrypted-at-rest, single-peer S3-like

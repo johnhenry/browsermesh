@@ -57,11 +57,22 @@ Needs Node 26 or later. `@johnhenry/browsermesh-pod`, `-primitives` and `-sync` 
 | --- | --- |
 | `@johnhenry/browsermesh-core` | the peer registry's parts (`MeshPeerManager`, `TrustGraph`, `MeshACL`), the node, key distribution, hardening and keepalive; the quick start below uses it |
 | `@johnhenry/browsermesh-transport` (`>=0.13.1 <1.0.0`) | `createMeshNode()` over WebRTC or a sealed wsh link (0.13.1 is the first release that passes `authorize(peer, { restricted: true })`, which link admission over wsh needs) |
-| `@johnhenry/browsermesh-discovery` | discovery in `createMeshNode()`, the DHT, swarm and WebSocket modules |
+| `@johnhenry/browsermesh-discovery` | discovery in `createMeshNode()`, the DHT and swarm modules, `createServerlessFetchRouter()` |
 | `@johnhenry/browsermesh-netway` | the relay, marketplace, mesh KV, CloudStorage and quota modules |
 | `@johnhenry/browsermesh-kernel` | the kernel-gated mesh capability |
 | `@johnhenry/browsermesh-realm` | `createMeshNode({ realm })` |
 | `@johnhenry/andbox` | the sandboxed serverless executor |
+
+### In a browser
+
+The package runs in a page, with a bundler or with an import map. A few functions need an optional peer at once, not after an `await`. Node finds it by itself; a page imports it first, once:
+
+| Before you use | Import |
+| --- | --- |
+| `CloudStorage`, `createCloudStorageBackend()`, `createMeshRelayBackend()` | `import '@johnhenry/browsermesh-apps/peers/netway'` |
+| `createMeshDht()`, `createSwarmService()`, `createServerlessFetchRouter()` | `import '@johnhenry/browsermesh-apps/peers/discovery'` |
+
+`createMeshNode()` does the second one itself. Without the import, the function throws an error that names the line to add. Only a page that has the line loads that peer.
 
 ## Quick start
 
@@ -121,6 +132,7 @@ Every export, with its kind, signature and source file, is listed in the [genera
 | `.../mesh-service` | `attachService` and `MeshService`, the attach convention |
 | `.../lean-node` | `createLeanMeshNode`: the smallest connected node, for a page that reaches one pod (about a megabyte less than the root) |
 | `.../peer-registry` | `PeerRegistry` on its own |
+| `.../peers/netway`, `.../peers/discovery` | for a browser: make an optional peer available to the functions that need it at once (see [In a browser](#in-a-browser)) |
 
 ## Modules
 
@@ -871,6 +883,7 @@ surface the whole plan above was building toward:
 
 ```js
 import { CloudStorage as s3 } from '@johnhenry/browsermesh-apps'
+// In a browser, first: import '@johnhenry/browsermesh-apps/peers/netway'
 const store = new s3({ bucket: 'my-bucket', node: peerNode, founder: peerNode.podId })
 await store.becomeAdmin()                      // bootstrap: this peer owns the bucket
 await store.grant(otherPubKey, ['read', 'write'])
@@ -899,6 +912,35 @@ one lost message does not lock a peer out. A peer that has no `founder` (below) 
 grant for the bucket yet cannot know that it will: a `put()` there starts a
 separate local bucket with its own key, and that peer then follows no other
 founder for it.
+
+### In a web page
+
+- **What the encryption covers.** Data is encrypted before it is stored or sent, so a replica without the key cannot read it. The bucket
+  key lies unencrypted in IndexedDB, on the same origin as the data. So the encryption does not protect against XSS, against other scripts
+  on the origin, or against somebody who has a copy of the browser profile.
+- **The storage can be cleared**, by the user or by the browser when space is short, and then the key and the data are gone together. An
+  object whose `durability` was `'local-only'` is lost. Ask for `navigator.storage.persist()`, and have a replica (`replicaPeers`) for what
+  must not be lost.
+- **Keep the pod identity.** `createMeshNode()` makes a new one at each call unless you pass one, and after a reload `becomeAdmin()` then
+  fails with "is not a current admin". Store it, and pass it to the node:
+
+  ```js
+  import { MeshIdentityManager, IndexedDBIdentityStorage } from '@johnhenry/browsermesh-core'
+
+  const identityManager = new MeshIdentityManager({ storage: new IndexedDBIdentityStorage() })
+  await identityManager.load()
+  if (!identityManager.getDefault()) {
+    await identityManager.create('me')
+    await identityManager.save()
+  }
+  const { podId } = identityManager.getDefault()
+  const node = await createMeshNode({ identityManager, identity: { podId }, signalingTransport })
+  ```
+
+- **A secure context is needed**: https, or localhost. Elsewhere the browser has no `crypto.subtle`.
+- **One object can be at most 12 MiB**, less its key, content type and metadata. This holds in Node too. `put()` refuses a larger one with
+  `code: 'CLOUD_STORAGE_TOO_LARGE'` and an error that says the exact limit, and stores nothing. Store a larger file in parts, under a key
+  each.
 
 ### Joining a bucket: pass the founder
 

@@ -50,24 +50,23 @@
  *
  * No browser-only imports at module level.
  *
- * `@johnhenry/browsermesh-discovery` (an optional peerDependency) is
- * lazily resolved via `createLazyRequire(import.meta.url)`
- * (`./internal/lazy-node-require.mjs`, using
- * `process.getBuiltinModule('module')` rather than a static
- * `import ... from 'node:module'`, so no Node-only code runs merely from
- * importing this file -- see issue #183), not a dynamic `import()`.
+ * `@johnhenry/browsermesh-discovery` (an optional peerDependency) is looked up when it is
+ * first needed (`./internal/optional-peers.mjs`), so importing this file needs neither
+ * the peer nor Node. A browser page imports `@johnhenry/browsermesh-apps/peers/discovery`
+ * first; Node finds the peer by itself (#183, #550).
+ * It is looked up synchronously, not with a dynamic `import()`:
  * `createMeshDht()` is synchronous, has a directly-tested synchronous
  * validation-throw contract (`test/mesh-dht.test.mjs`'s
  * `assert.throws(...)`), and returns `{strategy, dhtNode, teardown}`
  * directly to ~11 synchronous call sites in its own test file -- an async
  * `import()` would have broken all of that (see the CHANGELOG entry
- * documenting this fix across the package). `require()` resolves lazily
+ * documenting this fix across the package). The peer is looked up
  * (only when `createMeshDht()` is actually called, after its own
  * validation throws) while staying fully synchronous, so none of that
  * changes.
  */
 
-import { createLazyRequire } from './internal/lazy-node-require.mjs'
+import { optionalPeer } from './internal/optional-peers.mjs'
 
 /** Default `type` tag for DHT wire messages multiplexed onto a shared transport. */
 const DEFAULT_MESSAGE_TYPE = 'dht-relay'
@@ -200,8 +199,7 @@ export function createMeshDht({
 
   // Lazy, synchronous (see module doc comment) -- only reached once
   // validation above has already passed.
-  const require = createLazyRequire(import.meta.url)
-  const { DhtDiscoveryStrategy, signDhtStore } = require('@johnhenry/browsermesh-discovery')
+  const { DhtDiscoveryStrategy, signDhtStore } = optionalPeer('discovery', 'createMeshDht()')
 
   const sendFn = (targetId, msg) => {
     transport.send({ type: messageType, from: localPodId, to: targetId, payload: msg })

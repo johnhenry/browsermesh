@@ -109,6 +109,9 @@ Locally you may point Playwright at a browser you already have with
   spec loads, boots under the strict policy with the `realm` option (the realm package imported lazily, the signed
   descriptor made in the test process and handed in as text) and `node.realm` holds the descriptor; without the option
   the realm package is never fetched. Joining a realm from a page is not covered yet (the later slices of #479).
+- The six modules of the apps package that need an optional peer or a mesh URL at once (`optional-peers.spec.mjs`, #550), each used
+  between two peers: a `CloudStorage` put and get over real IndexedDB, the relay backend, the DHT, the swarm, a mesh WebSocket and a
+  serverless fetch. Without the `peers/...` import, the error names it. `createMeshNode()` with the DHT and the swarm needs no import.
 - `SharedWorkerRelayStrategy` with its default worker (`shared-worker.spec.mjs`): two pages of one origin end up on the
   same `SharedWorker` and find each other; a page of another origin does not, nor does a page of that origin embedded in
   another site. Only these pages get `worker-src data:`; on a page without it `start()` rejects. Firefox runs with
@@ -121,7 +124,7 @@ Locally you may point Playwright at a browser you already have with
 
 - Anything needing STUN/TURN, NAT traversal, or a non-loopback network.
 - The real `browsermesh-servers` relay/signalling (a test double stands in).
-- WebTransport, GPU, service workers, IndexedDB-backed storage.
+- WebTransport, GPU, service workers.
 - Firefox and WebKit run in CI as allowed-to-fail legs.
 - WebKit and WebRTC: WebKit replaces a host ICE candidate's address with a
   random `<uuid>.local` name that only multicast DNS can resolve, so two

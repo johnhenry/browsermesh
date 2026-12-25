@@ -57,6 +57,21 @@ describe('FsServiceBackend', () => {
     await socket.close();
   });
 
+  it('reads a file of 1 MB', async () => {
+    const root = fakeRoot();
+    const data = new Uint8Array(1_000_000).map((_, i) => i % 251);
+    root.files.set('big.bin', data);
+    const socket = await new FsServiceBackend(root).connect('fs');
+
+    await socket.write(enc.encode(JSON.stringify({ op: 'read', path: 'big.bin' })));
+    const answer = await readMessage(socket);
+    assert.equal(answer.error, undefined);
+    assert.equal(answer.size, data.length);
+    assert.ok(Buffer.from(answer.data, 'base64').equals(data));
+
+    await socket.close();
+  });
+
   it('a message of exactly one window and of exact multiples of the window parses', async () => {
     for (const windows of [1, 2, 5]) {
       const root = fakeRoot();

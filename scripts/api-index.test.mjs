@@ -56,7 +56,7 @@ describe('api index: the repository', () => {
     }
     assert.ok(total > 1300, `expected over 1300 names, found ${total}`)
     const apps = models.find((m) => m.dirName === 'browsermesh-apps')
-    assert.equal(apps.entries.length, 12)
+    assert.equal(apps.entries.length, 14)
   })
 })
 

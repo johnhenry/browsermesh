@@ -14,6 +14,9 @@
  *   cd packages/browsermesh-apps && node --import ./test/_setup-globals.mjs --test test/peer-encrypted-store.test.mjs
  */
 
+import { toBase64, fromBase64 } from './internal/base64.mjs'
+import { nodeBuiltin } from './internal/lazy-node-require.mjs'
+
 // ---------------------------------------------------------------------------
 // Crypto helpers — Node.js-first for testability
 // ---------------------------------------------------------------------------
@@ -30,7 +33,7 @@ async function getCrypto() {
   if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.getRandomValues) {
     _crypto = globalThis.crypto
   } else {
-    const mod = await import('node:crypto')
+    const mod = nodeBuiltin('node:crypto')
     _crypto = mod.default || mod
   }
   return _crypto
@@ -77,7 +80,7 @@ async function generateIV() {
 async function aesEncrypt(data, key, iv) {
   // Try Node.js crypto first (always available in test env)
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const cipher = nodeCrypto.createCipheriv('aes-256-gcm', key, iv)
     const encrypted = cipher.update(data)
     const final = cipher.final()
@@ -114,7 +117,7 @@ async function aesEncrypt(data, key, iv) {
 async function aesDecrypt(ciphertext, key, iv) {
   // Try Node.js crypto first
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const authTag = ciphertext.slice(ciphertext.length - 16)
     const data = ciphertext.slice(0, ciphertext.length - 16)
 
@@ -157,46 +160,13 @@ async function aesDecrypt(ciphertext, key, iv) {
  */
 export async function computeCid(data) {
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const hash = nodeCrypto.createHash('sha256').update(data).digest()
     return Buffer.from(hash).toString('hex')
   } catch {
     const digest = await globalThis.crypto.subtle.digest('SHA-256', data)
     return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
   }
-}
-
-// ---------------------------------------------------------------------------
-// Base64 helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Encode bytes to standard base64.
- *
- * @param {Uint8Array} bytes
- * @returns {string}
- */
-function toBase64(bytes) {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64')
-  }
-  return btoa(String.fromCharCode(...bytes))
-}
-
-/**
- * Decode standard base64 to bytes.
- *
- * @param {string} str
- * @returns {Uint8Array}
- */
-function fromBase64(str) {
-  if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(str, 'base64'))
-  }
-  const bin = atob(str)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return bytes
 }
 
 // ---------------------------------------------------------------------------
