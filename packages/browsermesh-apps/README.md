@@ -868,6 +868,13 @@ const { unconfirmed } = await store.revoke(peer, ['read', 'write', 'list'])
 if (unconfirmed.length > 0) console.warn('not told yet:', unconfirmed)
 ```
 
+A revocation does not change the bucket's key. The peer that lost access keeps
+the key, the entries of the list and the objects that it has. It can also read
+another object, a later one too, if it gets both the object's entry and its
+data from anywhere: a peer in `unconfirmed`, a member that passes them on, or a
+copy of somebody's storage. For data that must stay secret from it whatever the
+others do, make a new bucket and grant the remaining peers access to that.
+
 `key-distribution.mjs`'s `createKeyDistributionService()` builds on top of
 `GrantLog`'s change notifications: whenever a peer's merged, effective grants
 on a bucket go from none to some, a peer that already holds that bucket's

@@ -12,7 +12,7 @@ import 'fake-indexeddb/auto'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { CloudStorage } from '../src/cloud-storage.mjs'
+import { CloudStorage, CloudStorageNotFoundError } from '../src/cloud-storage.mjs'
 import { MeshKv } from '../src/mesh-kv.mjs'
 import { GrantLog, createGrantLogService } from '../src/grant-log.mjs'
 import { attachService } from '../src/mesh-service.mjs'
@@ -246,6 +246,34 @@ for (const Store of [CloudStorage, MeshKv]) {
     })
   })
 }
+
+describe('CloudStorage: what a revoked peer that still has the key can read', () => {
+  it('not what another admin stores later, nor an object that it had not fetched', async (t) => {
+    const { alice, bob, carol } = await stores(t, ['alice', 'bob', 'carol'])
+    await alice.store.grant(bob.podId, 'replica')
+    await alice.store.grant(carol.podId, 'admin')
+    await waitFor(() => carol.store.effectiveGrants().admins.includes(carol.podId), 'carol is an admin')
+    await alice.store.put('before', 'secret')
+    await waitFor(async () => (await list(bob)).includes('before'), 'bob has the entry')
+    await alice.store.revoke(bob.podId, [...ALL, 'replica'])
+
+    await carol.store.put('later', 'secret')
+    await sleep(100)
+    assert.ok(!(await list(bob)).includes('later'))
+    await assert.rejects(bob.store.get('later', { manifestWaitMs: 300 }), CloudStorageNotFoundError)
+  })
+
+  it('an object whose entry it has is refused by every peer that was told', async (t) => {
+    const { alice, bob, carol } = await stores(t, ['alice', 'bob', 'carol'])
+    await alice.store.put('before', 'secret')
+    await waitFor(async () => (await list(bob)).includes('before'), 'bob has the entry')
+    await carol.store.get('before') // carol has the data now, bob has not
+    await alice.store.revoke(bob.podId, ALL)
+    await assert.rejects(bob.store.get('before', { manifestWaitMs: 300 }))
+  })
+
+  const list = async (peer) => (await peer.store.list()).map(({ key }) => key)
+})
 
 describe('the grant-log service', () => {
   function attach(node, opts = {}) {
