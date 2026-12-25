@@ -670,15 +670,27 @@ export class CloudStorage {
    */
   #sendCommand(cmd) {
     const run = async () => {
-      const socket = await this.#ensureSocket()
-      const encoder = new TextEncoder()
-      await socket.write(encoder.encode(JSON.stringify(cmd)))
-      const msg = await readJsonMessage(socket)
-      if (msg.eof) {
-        throw new Error('CloudStorage: local backend socket closed unexpectedly')
+      const message = new TextEncoder().encode(JSON.stringify(cmd))
+      if (message.length > DEFAULT_MAX_MESSAGE_BYTES) {
+        // The backend would answer with an error and close the socket.
+        throw Object.assign(new Error(`CloudStorage.${cmd.op}: the key is too large (${message.length} bytes as JSON, and at most ${DEFAULT_MAX_MESSAGE_BYTES})`),
+          { code: 'CLOUD_STORAGE_TOO_LARGE' })
       }
-      if (msg.error) throw msg.error
-      return msg.value
+      const socket = await this.#ensureSocket()
+      try {
+        await socket.write(message)
+        const msg = await readJsonMessage(socket)
+        if (msg.eof) {
+          throw new Error('CloudStorage: local backend socket closed unexpectedly')
+        }
+        if (msg.error) throw msg.error
+        return msg.value
+      } catch (err) {
+        // This socket is closed, or in the middle of an answer that was too large: the next command takes a new one.
+        this.#socket = null
+        Promise.resolve(socket.close()).catch(() => {})
+        throw err
+      }
     }
 
     const result = this.#socketQueue.then(run, run)
@@ -783,6 +795,11 @@ export class CloudStorage {
     const cmd = { op: 'put', key, data: '', contentType: opts.contentType ?? null, metadata: opts.metadata ?? {} }
     // The object goes to the backend, and comes back, as base64 in one message.
     const rest = new TextEncoder().encode(JSON.stringify(cmd)).length
+    if (rest > DEFAULT_MAX_MESSAGE_BYTES) {
+      throw Object.assign(new Error(
+        `CloudStorage.put: the key, content type and metadata of '${key.slice(0, 100)}' take ${rest} bytes as JSON, and ` +
+        `can take at most ${DEFAULT_MAX_MESSAGE_BYTES}`), { code: 'CLOUD_STORAGE_TOO_LARGE' })
+    }
     const maxBytes = Math.max(0, Math.floor((DEFAULT_MAX_MESSAGE_BYTES - rest) / 4) * 3)
     if (bytes.length > maxBytes) {
       throw Object.assign(new Error(

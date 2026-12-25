@@ -228,6 +228,42 @@ describeIfReal('CloudStorage: real WebRTC peers (Phase K capstone)', () => {
   })
 
   // ---------------------------------------------------------------------
+  // 1b. Objects of any size (#561): a message over 262,144 bytes does not
+  //     get through a data channel, and the in-memory bus has no such limit.
+  // ---------------------------------------------------------------------
+  it('the chunk size is derived from a limit that the data channel really has', async () => {
+    const { MAX_LINK_MESSAGE_BYTES } = await import('../../src/internal/link-limits.mjs')
+    const { DEFAULT_MAX_FRAME_BYTES } = await import('@johnhenry/browsermesh-transport')
+    await nodeA.sendTo(nodeB.podId, 'x'.repeat(MAX_LINK_MESSAGE_BYTES), { channel: 'bulk' })
+    await assert.rejects(nodeA.sendTo(nodeB.podId, 'x'.repeat(MAX_LINK_MESSAGE_BYTES + 1), { channel: 'bulk' }))
+    assert.ok(DEFAULT_MAX_FRAME_BYTES >= MAX_LINK_MESSAGE_BYTES, 'a wsh link takes as much')
+  })
+
+  for (const size of [1, 190_000, 250_000, 1_000_000, 11_000_000]) {
+    for (const replica of [true, false]) {
+      it(`${size} bytes ${replica ? 'pushed to a replica' : 'fetched by get()'}: the same bytes arrive`, async () => {
+        const bucket = freshBucket('size')
+        const storeA = new CloudStorage({ bucket, node: nodeA, dbName: freshDbName('alice-size'), manifestWaitMs: 5000 })
+        const storeB = new CloudStorage({ bucket, node: nodeB, dbName: freshDbName('bob-size'), manifestWaitMs: 10_000 })
+        try {
+          await storeA.becomeAdmin()
+          await storeA.grant(nodeB.podId, ['read', 'write', 'list'])
+          if (replica) await storeA.designateReplica(nodeB.podId)
+          const data = Buffer.alloc(size)
+          for (let i = 0; i < size; i++) data[i] = (i * 31) % 251
+          const put = await storeA.put('big', data)
+          // put() waits 2 s for the replica; 11 MB may need longer on a loaded machine, and then goes on after the answer
+          if (size <= 1_000_000) assert.equal(put.durability, replica ? 'replicated' : 'local-only')
+          assert.ok(data.equals(Buffer.from(await storeB.get('big'))))
+        } finally {
+          await storeA.close()
+          await storeB.close()
+        }
+      })
+    }
+  }
+
+  // ---------------------------------------------------------------------
   // 2. Revoke denies bob's NEXT read: a key alice writes AFTER revoking bob
   //    never reaches bob (grant()'s watch()/unwatch() bookkeeping, proven
   //    over the real connection). See this file's header comment for why

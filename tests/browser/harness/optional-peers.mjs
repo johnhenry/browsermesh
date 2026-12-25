@@ -222,3 +222,53 @@ export async function errorsWithoutPeers() {
     try { call(); return [name, 'did not throw'] } catch (e) { return [name, e.message] }
   }))
 }
+
+/** The test content: the same bytes in the page and in the test process. */
+const pattern = (size) => Uint8Array.from({ length: size }, (_, i) => (i * 31) % 251)
+
+/**
+ * This page as a CloudStorage peer over the live data channel (`bm.rtc`), against one in the test process.
+ * `identity()` comes first: its pod id is the name to signal under.
+ */
+export const cloudPeer = {
+  node: null,
+  stores: new Map(),
+  async identity() {
+    const { MeshIdentityManager, IdentityWallet, MeshPeerManager, TrustGraph, MeshACL } = await import('@johnhenry/browsermesh-core')
+    const { PeerRegistry } = await import('@johnhenry/browsermesh-apps')
+    const wallet = new IdentityWallet({ identityManager: new MeshIdentityManager({}) })
+    const { podId } = await wallet.createIdentity('page')
+    const registry = new PeerRegistry({ localPodId: podId, peerManager: new MeshPeerManager({}), trustGraph: new TrustGraph(), acl: new MeshACL({ owner: podId }) })
+    this.node = {
+      podId, wallet, registry,
+      onIncomingData(cb) {
+        const { listeners, remote } = window.bm.rtc
+        const listener = (data) => cb(remote, data)
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      async sendTo(_to, data, opts) { window.bm.rtc.conn.send(data, opts) },
+    }
+    return podId
+  },
+  /** Join a bucket of the other peer (`founder`), or make one and grant the other peer access. */
+  async open({ bucket, founder, replica }) {
+    const { CloudStorage } = await import('@johnhenry/browsermesh-apps')
+    const { remote } = window.bm.rtc
+    this.node.registry.addPeer(remote)
+    this.node.registry.connect(remote)
+    const store = new CloudStorage({ bucket, founder, node: this.node, dbName: crypto.randomUUID(), manifestWaitMs: 10_000 })
+    this.stores.set(bucket, store)
+    if (founder) return
+    await store.becomeAdmin()
+    await store.grant(remote, ['read', 'list', 'write'])
+    if (replica) await store.designateReplica(remote)
+  },
+  async put(bucket, size) { return (await this.stores.get(bucket).put('k', pattern(size))).durability },
+  async same(bucket, size) {
+    const got = await this.stores.get(bucket).get('k')
+    const want = pattern(size)
+    return got.length === want.length && got.every((b, i) => b === want[i])
+  },
+  async close() { for (const s of this.stores.values()) await s.close() },
+}
