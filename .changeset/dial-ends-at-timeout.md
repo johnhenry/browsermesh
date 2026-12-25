@@ -7,3 +7,4 @@
 - The error has `code: 'CONNECTION_TIMEOUT'`, on the side that offers and on the side that waits for an offer. When no answer comes, the message is now usually "Connection timeout" instead of "WebRTC answer timeout".
 - The attempt is closed, and the next call starts a new one.
 - Calls for the same peer still share one attempt, and each now has its own `timeout`. The attempt is closed when the last one is over.
+- A `timeout` over 2,147,483,647 ms, also `Infinity`, counts as that much (about 24.8 days). Before, the side that waits for an offer gave up at once.

@@ -139,6 +139,9 @@ const DEFAULT_MAX_CONSUMED_NONCES = 10_000
 /** Default connection timeout in milliseconds. */
 const DEFAULT_TIMEOUT_MS = 30_000
 
+/** The longest that a timer can wait, about 24.8 days. With more, also `Infinity`, it would end at once. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1
+
 /** How long an answer may take to become a connection: longer than the offering side waits for it, so that that side is free again. */
 const ANSWER_TIMEOUT_MS = DEFAULT_TIMEOUT_MS + 5_000
 
@@ -1202,6 +1205,7 @@ export class HandshakeCoordinator {
    * @property {object|null} transport - The transport it is (being) set up on: one at a time.
    * @property {boolean} connected
    * @property {number} [callers] - Offering side: how many connectToPeer() calls still wait for it.
+   * @property {number} [deadline] - Offering side: when the time of the last of them is over.
    * @property {() => void} [end] - Offering side: give it up.
    * @property {boolean} [over] - Offering side: it was given up.
    * @property {object} [offer] - Answering side: the offer that is being answered.
@@ -1332,7 +1336,7 @@ export class HandshakeCoordinator {
       throw new Error('SignalingClient is required for connectToPeer')
     }
 
-    const timeout = opts.timeout || DEFAULT_TIMEOUT_MS
+    const timeout = Math.min(opts.timeout || DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
 
     // Glare handling (#202): reuse whatever negotiation with this
     // remotePodId is already in flight or established, rather than
@@ -1379,13 +1383,17 @@ export class HandshakeCoordinator {
     const endpointOpts = opts.endpoints || { webrtc: this.#iceOpts(opts) }
 
     const entry = { transport: null, connected: false }
-    const offerOnce = async (ms) => {
-      const transport = await within(this.#transportFactory.negotiate(
+    const offerOnce = async () => {
+      const transport = await this.#transportFactory.negotiate(
         this.#localPodId,
         remotePodId,
         this.#signalingClient,
         endpointOpts,
-      ), ms)
+      )
+      if (entry.over) {
+        closeQuietly(transport)
+        throw timeoutError()
+      }
       entry.transport = transport
       this.#forgetWhenClosed(remotePodId, entry, transport)
 
@@ -1401,7 +1409,7 @@ export class HandshakeCoordinator {
       return transport
     }
     entry.promise = (async () => {
-      let attempt = offerOnce(timeout)
+      let attempt = offerOnce()
       for (let again = 0; ; again++) {
         try {
           const transport = await attempt
@@ -1409,11 +1417,11 @@ export class HandshakeCoordinator {
         } catch (err) {
           // The answer in use belonged to another offer, for example one that this pod sent before its page was reloaded. An offer
           // takes only one answer, so make a new one, in the time that is left.
-          const left = deadline - Date.now()
+          const left = entry.deadline - Date.now()
           if (err?.code !== TWO_ANSWERS || left <= 0 || this.#signalingClient.connected === false) throw err
           // The close of that transport has just taken this entry out. If somebody has dialled since, that dial goes on instead.
           const newer = this.#peerConnections.get(remotePodId)
-          if (newer) return within(newer.promise, left)
+          if (newer) return this.#upTo(newer, left)
           this.#onLog(2, `Offering to ${remotePodId} again: the answer was not for our offer`)
           Object.assign(entry, { transport: null, answered: false })
           this.#peerConnections.set(remotePodId, entry)
@@ -1422,9 +1430,8 @@ export class HandshakeCoordinator {
             await sleep(Math.min(PAUSE_CHECK_MS, until - Date.now()))
             if (this.#signalingClient.connected === false) throw err
           }
-          const rest = deadline - Date.now()
-          if (rest <= 0) throw err
-          attempt = within(offerOnce(rest), rest).catch((e) => {
+          if (entry.over || Date.now() >= entry.deadline) throw err
+          attempt = offerOnce().catch((e) => {
             if (entry.transport) closeQuietly(entry.transport)
             throw e
           })
@@ -1844,6 +1851,7 @@ export class HandshakeCoordinator {
    */
   #endable(remotePodId, entry) {
     entry.callers = 0
+    entry.deadline = 0
     const ended = new Promise((_, reject) => {
       entry.end = () => {
         entry.over = true
@@ -1863,6 +1871,7 @@ export class HandshakeCoordinator {
    */
   #upTo(entry, ms) {
     entry.callers += 1
+    entry.deadline = Math.max(entry.deadline, Date.now() + ms)
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(timeoutError())
