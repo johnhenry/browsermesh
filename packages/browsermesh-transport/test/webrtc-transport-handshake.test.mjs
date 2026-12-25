@@ -16,7 +16,12 @@ class Channel extends Target {
   readyState = 'connecting'
   constructor(label) { super(); this.label = label }
   open() { this.readyState = 'open'; this.fire('open') }
-  close() { this.readyState = 'closed' }
+  /** As in a browser, the event comes later. */
+  close() {
+    if (this.readyState === 'closed') return
+    this.readyState = 'closed'
+    setImmediate(() => this.fire('close'))
+  }
 }
 /** Like a real one, it refuses a candidate that comes before the remote description. */
 class PC extends Target {
@@ -37,7 +42,12 @@ class PC extends Target {
     this.candidates.push(c.candidate)
   }
   become(state) { this.connectionState = state; this.iceConnectionState = state; this.fire('connectionstatechange') }
-  close() { this.closed = true; this.become('closed') }
+  close() {
+    if (this.closed) return
+    this.closed = true
+    for (const c of this.channels) c.close()
+    this.become('closed')
+  }
 }
 
 /** Two ends; `on` may replace a signalling call, and gets the usual one. */
@@ -53,7 +63,7 @@ function pair(on = {}) {
     const signaler = {
       onOffer: (cb) => { heard[me].offer = cb },
       onAnswer: (cb) => { heard[me].answer = cb },
-      onIceCandidate: (cb) => { heard[me].ice = cb },
+      onIceCandidate: (cb) => { heard[me].ice = cb; return () => { if (heard[me].ice === cb) heard[me].ice = null } },
     }
     for (const [name, usual] of Object.entries(send)) signaler[name] = async (_to, data) => (on[name] ? on[name](data, usual) : usual(data))
     const t = new WebRTCTransport({
@@ -158,6 +168,96 @@ describe('WebRTCTransport: a connection that fails before the channel opens', ()
   })
 })
 
+describe('WebRTCTransport: connect() again', () => {
+  const answer = async (heard) => { await settle(); heard.alice.answer({ answer: { type: 'answer', sdp: 'answer' } }, 'bob'); await settle() }
+  async function connected() {
+    const made = pair()
+    const connecting = made.alice.connect()
+    await answer(made.heard)
+    made.pcs.alice.channels[0].open()
+    await connecting
+    return made
+  }
+
+  it('right after close()', async () => {
+    const { alice, pcs, heard } = await connected()
+    await alice.close()
+    const again = alice.connect()
+    again.catch(() => {})
+    await answer(heard)
+    pcs.alice.channels[0].open()
+    assert.equal(await outcome(again), 'resolved')
+    assert.equal(alice.connected, true)
+    assert.deepEqual(alice.events, ['open', 'close', 'open'])
+  })
+
+  for (const [how, end] of [
+    ['the connection failed', (pc) => pc.become('failed')],
+    ['the peer closed the channel', (pc) => pc.channels[0].close()],
+  ]) {
+    it(`in the close handler, after ${how}`, async () => {
+      const { alice, pcs, heard } = await connected()
+      let again = null
+      alice.on('close', () => { if (!again) { again = alice.connect(); again.catch(() => {}) } })
+      const old = pcs.alice
+      end(old)
+      await answer(heard)
+      assert.notEqual(pcs.alice, old)
+      assert.equal(old.closed, true)
+      pcs.alice.channels[0].open()
+      assert.equal(await outcome(again), 'resolved')
+      assert.equal(alice.connected, true)
+      assert.equal(pcs.alice.closed, false)
+    })
+  }
+
+  it('while the first attempt still waits for sendOffer(): the first leaves the second alone', async () => {
+    const waiting = []
+    const { alice, pcs, heard } = pair({ sendOffer: () => new Promise((resolve) => { waiting.push(resolve) }) })
+    const first = alice.connect()
+    first.catch(() => {})
+    await settle()
+    await alice.close()
+    const second = alice.connect()
+    second.catch(() => {})
+    await settle()
+    for (const go of waiting) go()
+    await answer(heard)
+    pcs.alice.channels[0].open()
+    assert.ok(await outcome(first) instanceof Error)
+    assert.equal(await outcome(second), 'resolved')
+  })
+
+  it('while the first attempt still makes its offer: only the second is sent, and on its own connection', async () => {
+    const offers = []
+    const { alice, pcs, heard } = pair({ sendOffer: async (offer) => { offers.push(offer) } })
+    const first = alice.connect()
+    first.catch(() => {})
+    await alice.close()
+    const second = alice.connect()
+    second.catch(() => {})
+    await answer(heard)
+    pcs.alice.channels[0].open()
+    assert.ok(await outcome(first) instanceof Error)
+    assert.equal(await outcome(second), 'resolved')
+    assert.equal(offers.length, 1)
+  })
+})
+
+describe('WebRTCTransport: a channel that closes before it opened', () => {
+  it('rejects connect(), closes the peer connection and stops listening on the signaler', async () => {
+    const { alice, pcs, heard } = pair()
+    const connecting = alice.connect()
+    connecting.catch(() => {})
+    await settle()
+    pcs.alice.channels[0].close()
+    assert.ok(await outcome(connecting) instanceof Error)
+    assert.equal(pcs.alice.closed, true)
+    assert.equal(heard.alice.ice, null)
+    assert.deepEqual(alice.events, ['close'])
+  })
+})
+
 describe('WebRTCTransport: a peer that is faster than the signalling call', () => {
   it('the answer is heard when it arrives before sendOffer() returns', async () => {
     const { alice, pcs, heard } = pair({
@@ -191,6 +291,20 @@ describe('WebRTCTransport: a peer that is faster than the signalling call', () =
     assert.deepEqual(bob.events, ['open'])
   })
 
+  it('the answer and the candidates are used even when the channel opens before sendOffer() returns', async () => {
+    const { alice, pcs, heard } = pair({
+      sendOffer: async () => {
+        heard.alice.ice({ candidate: { candidate: 'c1', sdpMid: '0' } }, 'bob')
+        heard.alice.answer({ answer: { type: 'answer', sdp: 'answer' } }, 'bob')
+        pcs.alice.channels[0].open()
+        await settle()
+      },
+    })
+    await alice.connect()
+    assert.equal(pcs.alice.remote?.sdp, 'answer')
+    assert.deepEqual(pcs.alice.candidates, ['c1'])
+  })
+
   it('candidates that arrive before the answer are used once it is there, in order', async () => {
     const { alice, pcs, heard } = pair()
     const connecting = alice.connect()
@@ -206,14 +320,14 @@ describe('WebRTCTransport: a peer that is faster than the signalling call', () =
     await connecting
   })
 
-  it('no more than 64 are held', async () => {
+  it('no more than 256 are held', async () => {
     const { alice, pcs, heard } = pair()
     const connecting = alice.connect()
     await settle()
     for (let i = 0; i < 1000; i++) heard.alice.ice({ candidate: { candidate: `c${i}`, sdpMid: '0' } }, 'bob')
     heard.alice.answer({ answer: { type: 'answer', sdp: 'answer' } }, 'bob')
     await settle()
-    assert.equal(pcs.alice.candidates.length, 64)
+    assert.equal(pcs.alice.candidates.length, 256)
     pcs.alice.channels[0].open()
     await connecting
   })

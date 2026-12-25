@@ -546,7 +546,7 @@ const CONTROL_CHANNEL_LABEL = 'mesh';
 const BULK_CHANNEL_LABEL = 'mesh-bulk';
 
 /** Candidates a WebRTCTransport holds until the remote description is set; the rest are dropped. */
-const MAX_HELD_CANDIDATES = 64;
+const MAX_HELD_CANDIDATES = 256;
 
 /**
  * `ordered: false`, still fully reliable (no `maxRetransmits`/
@@ -763,12 +763,26 @@ export class WebRTCTransport {
     const is = this.#pc.connectionState;
     if (is !== 'failed' && is !== 'closed') return;
     if (this.#state === 'closed' || this.#state === 'closing') return;
+    this.#shutDown(is);
+  }
+
+  /**
+   * The connection is over. Everything of it is let go here, as this transport
+   * does not restart ICE and a caller whose connect() rejected may never call
+   * close(). `close` is fired last: its handler may call connect() again, and
+   * nothing after it may touch the new connection.
+   */
+  #shutDown(reason) {
     this.#state = 'closed';
     this.#detachSignaler();
+    this.#abort(reason);
+    try { this.#pc?.close(); } catch (e) { silentCatch('websocket', 'close-peer-connection', e) }
     this._fireEvent('close');
-    this.#abort(is);
-    // This transport does not restart ICE, and a caller whose connect() rejected may never call close().
-    if (is === 'failed') this.#pc.close();
+  }
+
+  /** Whether `pc` is still in use: close(), and connect() after it, may have come in between. */
+  #isCurrent(pc) {
+    return this.#pc === pc && this.#state !== 'closed' && this.#state !== 'closing';
   }
 
   /**
@@ -780,6 +794,7 @@ export class WebRTCTransport {
     if (!this.#pc) return;
     if (!this.#remoteDescribed) {
       if (this.#heldCandidates.length < MAX_HELD_CANDIDATES) this.#heldCandidates.push(candidate);
+      else silentCatch('websocket', 'drop-early-ice-candidate', new Error(`more than ${MAX_HELD_CANDIDATES} candidates before the remote description`));
       return;
     }
     // The promise must not be dropped: addIceCandidate rejects on a malformed
@@ -790,8 +805,9 @@ export class WebRTCTransport {
     });
   }
 
-  async #setRemoteDescription(description) {
-    await this.#pc.setRemoteDescription(description);
+  async #setRemoteDescription(pc, description) {
+    await pc.setRemoteDescription(description);
+    if (this.#pc !== pc) return;
     this.#remoteDescribed = true;
     for (const candidate of this.#heldCandidates.splice(0)) this.#addRemoteCandidate(candidate);
   }
@@ -844,8 +860,12 @@ export class WebRTCTransport {
     this.#bulkChannel = this.#pc.createDataChannel(BULK_CHANNEL_LABEL, BULK_CHANNEL_OPTIONS);
     this._attachDataChannelListeners(this.#bulkChannel, 'bulk');
 
-    const offer = await this.#pc.createOffer();
-    await this.#pc.setLocalDescription(offer);
+    const pc = this.#pc;
+    const channel = this.#dataChannel;
+    const offer = await pc.createOffer();
+    if (!this.#isCurrent(pc)) return;
+    await pc.setLocalDescription(offer);
+    if (!this.#isCurrent(pc)) return;
 
     // Listen before the offer is sent: the answer may be here before sendOffer() returns.
     let offAnswer;
@@ -866,22 +886,22 @@ export class WebRTCTransport {
       if (typeof offAnswer === 'function') offAnswer();
       throw err;
     }
-    if (this.#state === 'closed' || this.#state === 'closing') return;
+    if (!this.#isCurrent(pc)) return;
 
     const answer = await Promise.race([answered, new Promise((_resolve, reject) => {
       this.#answerTimer = setTimeout(() => reject(new Error('WebRTC answer timeout')), 30000);
     })]);
     clearTimeout(this.#answerTimer);
     try {
-      await this.#setRemoteDescription(answer);
+      await this.#setRemoteDescription(pc, answer);
     } catch (err) {
-      if (this.#state === 'connecting') this.#state = 'disconnected';
+      if (this.#pc === pc && this.#state === 'connecting') this.#state = 'disconnected';
       throw err;
     }
-    if (this.#dataChannel.readyState !== 'open') {
-      await new Promise((resolve) => { this.#dataChannel.addEventListener('open', resolve); });
+    if (channel.readyState !== 'open') {
+      await new Promise((resolve) => { channel.addEventListener('open', resolve); });
     }
-    this.#opened();
+    if (this.#pc === pc) this.#opened();
   }
 
   /**
@@ -954,12 +974,16 @@ export class WebRTCTransport {
       });
     });
 
-    await this.#setRemoteDescription(offer);
-    const answer = await this.#pc.createAnswer();
-    await this.#pc.setLocalDescription(answer);
+    const pc = this.#pc;
+    await this.#setRemoteDescription(pc, offer);
+    if (!this.#isCurrent(pc)) return;
+    const answer = await pc.createAnswer();
+    if (!this.#isCurrent(pc)) return;
+    await pc.setLocalDescription(answer);
+    if (!this.#isCurrent(pc)) return;
     await this.#signaler.sendAnswer(this.#remotePodId, answer);
     await opened;
-    this.#opened();
+    if (this.#pc === pc) this.#opened();
   }
 
   /**
@@ -1029,13 +1053,7 @@ export class WebRTCTransport {
     if (this.#bulkChannel) {
       try { this.#bulkChannel.close(); } catch (e) { silentCatch('websocket', 'this', e) }
     }
-    if (this.#pc) {
-      this.#pc.close();
-    }
-    this.#state = 'closed';
-    this.#detachSignaler();
-    this._fireEvent('close');
-    this.#abort('was closed');
+    this.#shutDown('was closed');
   }
 
   /**
@@ -1096,7 +1114,7 @@ export class WebRTCTransport {
    */
   _attachDataChannelListeners(dc, kind = 'control') {
     dc.addEventListener('open', () => {
-      if (kind === 'control') this.#opened();
+      if (kind === 'control' && this.#dataChannel === dc) this.#opened();
     });
 
     dc.addEventListener('message', (ev) => {
@@ -1111,11 +1129,8 @@ export class WebRTCTransport {
         if (this.#bulkChannel === dc) this.#bulkChannel = null;
         return;
       }
-      if (this.#state !== 'closed' && this.#state !== 'closing') {
-        this.#state = 'closed';
-        this._fireEvent('close');
-        this.#abort('was closed');
-      }
+      if (this.#dataChannel !== dc) return; // of a connection that connect() has replaced
+      if (this.#state !== 'closed' && this.#state !== 'closing') this.#shutDown('was closed');
     });
   }
 
