@@ -11,6 +11,12 @@ export function start() {
 export async function handle({ payload }) {
   if (payload === 'big') return 10n
   if (payload === 'cycle') { const reply = {}; reply.reply = reply; return reply }
+  if (payload === 'function') return () => {}
+  if (payload?.bytes) {
+    const { type, bytes } = payload
+    if (type === 'nested') return { rows: [1, { data: new Uint8Array(bytes).fill(200) }] }
+    return new globalThis[type](type === 'Float32Array' ? bytes / 4 : bytes)
+  }
   if (payload === 'long line') {
     const write = (text) => new Promise((resolve) => process.stdout.write(text, resolve))
     for (let i = 0; i < 40; i++) await write('x'.repeat(1 << 18))

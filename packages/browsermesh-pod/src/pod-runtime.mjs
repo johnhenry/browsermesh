@@ -286,7 +286,8 @@ export function createRuntimeLaneDriver({
           input: value.run.input ?? null,
           limits: { memMib },
           onLog: (line) => {
-            if (typeof line === 'string') emit(createHostEvent(POD_HOST_EVENT_KIND.LOG, { name: value.name, lane, stream: 'stdout', chunk: line }))
+            // Not the last lines of a pod whose name has a new one by now: its owner may be another.
+            if (typeof line === 'string' && pods.get(value.name) === record) emit(createHostEvent(POD_HOST_EVENT_KIND.LOG, { name: value.name, lane, stream: 'stdout', chunk: line }))
           },
           onExit: (info) => {
             if (!started) { earlyExit = info; return }

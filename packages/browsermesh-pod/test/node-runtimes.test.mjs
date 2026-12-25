@@ -58,11 +58,25 @@ for (const [label, makeRuntime] of Object.entries(RUNTIMES)) {
       await assert.rejects(made.driver.send('run-odd', { payload: 1 }), /not a text/)
     })
 
-    it('a reply that is not JSON is an error at once', async () => {
+    it('a reply that is not JSON: the channel of a process refuses it, a worker hands it over', async () => {
       await made.driver.spawn({ ...SPEC, name: 'run-reply', run: { kind: 'module', ref: 'oddErrors' } })
-      for (const payload of ['big', 'cycle']) {
-        await assert.rejects(made.driver.send('run-reply', { payload }), (err) => err.code === POD_HOST_ERROR.EINVAL && /failed the request/.test(err.message))
+      for (const payload of ['big', 'cycle', 'function']) {
+        const sent = made.driver.send('run-reply', { payload })
+        if (made.driver.runtime.kind === 'worker_threads' && payload !== 'function') assert.equal((await sent).delivered, true)
+        else if (payload !== 'function') await assert.rejects(sent, (err) => err.code === POD_HOST_ERROR.EINVAL && /failed the request/.test(err.message))
+        else await sent.catch((err) => assert.match(err.message, /failed the request/))
       }
+    })
+
+    it('a binary reply does not end the pod', { timeout: 60_000 }, async () => {
+      await made.driver.spawn({ ...SPEC, name: 'run-binary', run: { kind: 'module', ref: 'oddErrors' } })
+      const isWorker = made.driver.runtime.kind === 'worker_threads'
+      for (const type of ['Uint8Array', 'Float32Array', 'ArrayBuffer', 'nested']) {
+        const bytes = isWorker ? 20 * 1024 * 1024 : 1024
+        const { reply } = await made.driver.send('run-binary', { payload: { type, bytes } })
+        if (isWorker) assert.equal((reply.rows?.[1].data ?? reply).byteLength, bytes)
+      }
+      assert.equal((await made.driver.status('run-binary')).state, 'registered')
     })
 
     it('keeps the beginning of a very long line, and the lines after it', async () => {

@@ -89,6 +89,7 @@ import {
   PodHostDriverError,
 } from '@johnhenry/browsermesh-pod'
 import { DEFAULT_POD_HOST_RESOURCE } from './pod-host-service.mjs'
+import { jsonText } from './internal/json-text.mjs'
 
 /** Route-table sentinel for `GET /host` -- NOT one of the eight `POD_HOST_VERB`s (see module doc comment and `pod-host-service.mjs`'s own `POD_HOST_DESCRIBE` doc comment: describe is ungated, host metadata, not a verb). */
 export const POD_HOST_DESCRIBE_VERB = 'describe'
@@ -217,7 +218,7 @@ export function successStatusForVerb(verb) {
 
 /** @param {number} status @param {object} body @returns {Response} */
 function jsonResponse(status, body) {
-  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  return new Response(jsonText(body), { status, headers: { 'content-type': 'application/json' } })
 }
 
 /**

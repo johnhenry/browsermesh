@@ -9,7 +9,8 @@ import { createChunkReplicationService } from '../src/chunk-replication.mjs'
 import { createTorrentService } from '../src/mesh-torrent.mjs'
 import { createOrchestratorService } from '../src/mesh-orchestrator.mjs'
 import { createEscrowService } from '../src/peer-escrow.mjs'
-import { createPodHostClient } from '../src/pod-host-service.mjs'
+import { createPodHostClient, createPodHostService } from '../src/pod-host-service.mjs'
+import { createPodHostRouter, MESH_FROM_HEADER } from '../src/pod-host-routes.mjs'
 import { createSwarmService } from '../src/mesh-swarm.mjs'
 import { POD_HOST_RESPONSE } from '@johnhenry/browsermesh-pod'
 import { FileClient } from '../src/peer-files.mjs'
@@ -186,5 +187,68 @@ describe('an answer that cannot be read ends the request with an error', () => {
     const terminal = new TerminalClient({ sendRequest: (to, { requestId }) => { setTimeout(() => { try { terminal.handleResponse(to, { requestId, output: NO_TEXT }) } catch { /* as in PeerNode */ } }, 1) } })
     const result = await outcome(terminal.execute(PEER, 'ls'))
     assert.equal(result.value?.output, '')
+  })
+})
+
+describe('a hosted pod whose answer cannot be sent', () => {
+  const MIB = 1024 * 1024
+  const cycle = {}
+  cycle.cycle = cycle
+  const TOO_LARGE = /too large to send as JSON/
+
+  /** A host whose pod answers `reply`, and a client, on a link that writes JSON and takes messages up to 1 MiB, like a wsh link. */
+  function podThatAnswers(reply) {
+    const nodes = {}
+    for (const [podId, other] of [['host', 'guest'], ['guest', 'host']]) {
+      const listeners = new Set()
+      nodes[podId] = {
+        podId,
+        listeners,
+        registry: { checkAccess: () => ({ allowed: true }) },
+        onIncomingData(cb) { listeners.add(cb); return () => listeners.delete(cb) },
+        async sendTo(_to, message) {
+          const text = JSON.stringify(message)
+          if (text.length > MIB) throw new Error('message over the limit of the link')
+          setTimeout(() => { for (const cb of nodes[other].listeners) cb(podId, JSON.parse(text)) }, 0)
+        },
+      }
+    }
+    const driver = {
+      lane: 'node',
+      capabilities: () => ({ verbs: ['send', 'status'] }),
+      status: async (name) => ({ name, state: 'registered' }),
+      send: async () => ({ delivered: true, reply }),
+    }
+    const { api } = attachService(nodes.host, undefined, createPodHostService({ driver }))
+    return { client: createPodHostClient({ peerNode: nodes.guest }), router: createPodHostRouter({ api, registry: nodes.host.registry }) }
+  }
+
+  for (const [name, reply, pattern] of [
+    ['a BigInt', { n: 10n }, /BigInt/],
+    ['a cycle', cycle, /circular/],
+    ['more than the link takes', 'x'.repeat(2 * MIB), /over the limit of the link/],
+    ['20 MiB of bytes', new Uint8Array(20 * MIB), TOO_LARGE],
+    ['20 MiB of floats', new Float32Array(5 * MIB), TOO_LARGE],
+    ['bytes in a list', { rows: [1, { data: new Uint8Array(20 * MIB) }] }, TOO_LARGE],
+    ['many arrays of bytes', Array.from({ length: 80 }, () => new Uint8Array(MIB / 4)), TOO_LARGE],
+  ]) {
+    it(`${name}: the requester gets an error at once`, async () => {
+      const { client, router } = podThatAnswers(reply)
+      const { error } = await outcome(client.send('host', 'pod', 1))
+      assert.equal(error?.code, 'EINVAL')
+      assert.match(error.message, pattern)
+      if (name === 'more than the link takes') return
+      const request = new Request('http://pod-host.internal/pods/pod/send', { method: 'POST', headers: { [MESH_FROM_HEADER]: 'guest' }, body: '{"payload":1}' })
+      const response = await router.route(request)
+      assert.equal(response.status, 400)
+      assert.match((await response.json()).error.message, pattern)
+    })
+  }
+
+  it('an answer that fits arrives', async () => {
+    for (const [reply, expected] of [[{ a: ['text', 1, null] }, { a: ['text', 1, null] }], [new Uint8Array([7, 8]), { 0: 7, 1: 8 }], [new ArrayBuffer(8), {}]]) {
+      const { value } = await outcome(podThatAnswers(reply).client.send('host', 'pod', 1))
+      assert.deepEqual(value, { delivered: true, reply: expected })
+    }
   })
 })
