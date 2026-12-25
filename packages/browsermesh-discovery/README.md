@@ -289,11 +289,35 @@ The package root exports these modules:
 | share release (opt-in) | `createShareHolder`, `requestShareRelease`, `createReleaseRequest`, `createReleaseResponse`, `stealthReleaseChannel`, `stealthReleaseTag`, `RELEASE_REFUSALS` |
 | stealth threshold (opt-in) | `dealStealthShares`, `reconstructStealthSecret`, `verifyStealthShare`, `thresholdEpochKeys`, `stealthEpochKeyId`, `stealthShareSigningBytes` |
 
-**How long a peer is found.** A peer is found while it runs and for its `ttl` after the last sign of life, counted on the
-receiver's clock: `discoveredAt` on a record you receive is when your side last heard from the peer. A manager announces
-every `announceInterval` (15 seconds by default), which should stay well below the `ttl` (30 seconds by default).
-`ManualStrategy` finds a peer until you remove it, and `PexStrategy` a connected one: call `removePeer(id)` when its
-connection closes.
+### How long a peer is found
+
+A peer is found while it runs, and for its `ttl` after the last sign of life. This counts on the receiver's clock:
+`discoveredAt` on a record you receive is when your side last heard from the peer. The default `ttl` is 30 seconds, also
+for a value that is not a number of 0 or more. A received record lives 24 hours at most, whatever its `ttl` says.
+
+| Strategy | A peer is there |
+|----------|-----------------|
+| `BroadcastChannelStrategy`, `SharedWorkerRelayStrategy` | for its `ttl` after its last announcement |
+| `DhtDiscoveryStrategy` | for its `ttl` after its record was last stored on this node, so announce it again and again (a manager does) |
+| `RelayStrategy` | until the relay says it left, or sends a list without it; for its `ttl` after the connection to the relay is lost |
+| `PexStrategy` | until you call `removePeer(id)`, which you must do when its connection closes; a peer known through others, for three exchange intervals (30 seconds at least) after somebody was last connected to it |
+| `ManualStrategy` | until `removePeer(id)`; a manager still reports it as lost, and drops it from `getPeers()`, when its `ttl` has passed |
+
+`onPeerLost` fires when no strategy of the manager has the peer any more. A strategy of your own takes part in that if it
+implements `_current(podId)`, which returns the record it holds now, or `null`.
+
+What to expect:
+
+- **Background tabs.** A manager announces every `announceInterval` (15 seconds by default). Browsers slow the timers of a
+  hidden page down, to once a minute in some, so with a `ttl` below that such a page can disappear and come back. Give
+  the local record a `ttl` of a few minutes if this matters.
+- **Repeated announcements.** On a `BroadcastChannel`, an announcement that is not newer than one already heard from that
+  peer does not count. The receiver remembers this for 10 minutes. If somebody goes on repeating an old one, the peer is
+  found again for one `ttl` every 10 minutes. The same goes for a running peer on a release before 0.10.0, which always
+  sends the same time.
+- **Trust.** A PEX list is taken at its word: a connected peer can list any id, and keep it listed. In an unsigned DHT
+  anybody can store a record for anybody; with signed stores, a node refuses an old one. Discovery says who may be there,
+  not who it is: check the identity of a peer when you connect to it.
 
 **`MeshFetchRouter` is addressing, not isolation.** It answers `mesh://` and `*.mesh.local` requests inside the app's own
 service worker, so what a peer returns is delivered on the app's origin. A peer's HTML or script that the page then renders

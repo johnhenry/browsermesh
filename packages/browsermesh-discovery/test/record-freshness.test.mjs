@@ -5,7 +5,7 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { PodIdentity } from '@johnhenry/browsermesh-primitives'
 import {
-  BroadcastChannelStrategy, DhtDiscoveryStrategy, DiscoveryManager, DiscoveryRecord, ManualStrategy, PexStrategy,
+  BroadcastChannelStrategy, DHT_STORE, DhtDiscoveryStrategy, DiscoveryManager, DiscoveryRecord, ManualStrategy, PexStrategy,
   RelayStrategy, SharedWorkerRelayStrategy, signDhtStore,
 } from '../src/index.mjs'
 
@@ -146,6 +146,47 @@ describe('BroadcastChannelStrategy', () => {
   })
 })
 
+describe('BroadcastChannelStrategy, odd announcements', () => {
+  const ANNOUNCE = 0xc0
+  for (const sentAt of [Number.MAX_VALUE, Infinity, NaN, '9e99', null]) {
+    it(`discoveredAt ${JSON.stringify(sentAt)} ${typeof sentAt === 'number' ? sentAt : ''} does not hide a running peer`, async () => {
+      const wire = fakeBroadcast()
+      const a = await manager('a', new BroadcastChannelStrategy())
+      wire.replay({ type: ANNOUNCE, record: { podId: 'b', discoveredAt: sentAt } })
+      await manager('b', new BroadcastChannelStrategy())
+      for (let i = 0; i < 6; i++) {
+        await pass(20_000)
+        assert.deepEqual(await sees(a, 'b'), THERE)
+      }
+    })
+  }
+
+  it('a peer that starts again after the clock of the device was set back is found', async () => {
+    fakeBroadcast()
+    const a = await manager('a', new BroadcastChannelStrategy())
+    const b = await manager('b', new BroadcastChannelStrategy())
+    await b.stop()
+    mock.timers.setTime(Date.now() - HOUR)
+    await manager('b', new BroadcastChannelStrategy())
+    assert.ok(a.getPeer('b').discoveredAt <= Date.now(), 'the new announcement counted')
+  })
+
+  it('a ttl that is no duration is the default, and one of years is a day', async () => {
+    const wire = fakeBroadcast()
+    const a = await manager('a', new BroadcastChannelStrategy())
+    const odd = { nan: NaN, text: '30000', none: null, negative: -1, object: {} }
+    for (const [podId, ttl] of Object.entries({ ...odd, huge: 1e300, endless: Infinity })) {
+      wire.replay({ type: ANNOUNCE, record: { podId, ttl, discoveredAt: Date.now() } })
+    }
+    await pass(TTL - 5000)
+    assert.equal((await a.discover()).length, 7)
+    await pass(5000)
+    assert.deepEqual(ids(await a.discover()), ['endless', 'huge'])
+    mock.timers.setTime(Date.now() + 24 * HOUR)
+    assert.deepEqual(await a.discover(), [])
+  })
+})
+
 describe('SharedWorkerRelayStrategy', () => {
   it('a peer that announces through a manager stays, one that stopped is gone after its ttl', async () => {
     // A worker that keeps and passes on records as they come, as one given by createWorkerFn may.
@@ -199,6 +240,37 @@ describe('RelayStrategy', () => {
     assert.deepEqual(ids(await a.discover()), ['c'])
     await pass(TTL + 15_000)
     assert.deepEqual(a.lost, ['b'])
+  })
+
+  it('a `peers` message without a list, and ids that are no text, are ignored', async () => {
+    const a = await relay()
+    receive({ type: 'peers', peers: ['a', 'b'] })
+    receive({ type: 'peers' })
+    receive({ type: 'peers', peers: null })
+    assert.deepEqual(ids(await a.discover()), ['b'])
+    receive({ type: 'peers', peers: [7, null, 'b', 'c'] })
+    receive({ type: 'peer-joined', podId: {} })
+    assert.deepEqual(ids(await a.discover()), ['b', 'c'])
+  })
+
+  it('peers of a strategy that was removed are gone after their ttl, and it adds no new ones', async () => {
+    const strategy = new RelayStrategy({ relayUrl: 'ws://relay', podId: 'a' })
+    const a = await manager('a', strategy)
+    receive({ type: 'peers', peers: ['a', 'b'] })
+    assert.equal(a.removeStrategy('relay'), true)
+    assert.ok(a.getPeer('b'))
+    receive({ type: 'peer-joined', podId: 'c' })
+    assert.equal(a.getPeer('c'), null)
+    await pass(TTL + 15_000)
+    assert.equal(a.getPeer('b'), null)
+    assert.deepEqual(a.lost, ['b'])
+
+    a.addStrategy(strategy) // and again
+    const seen = []
+    a.onPeerDiscovered((r) => seen.push(r.podId))
+    receive({ type: 'peer-joined', podId: 'd' })
+    assert.deepEqual(seen, ['d'])
+    await strategy.stop()
   })
 
   it('without the relay a peer lives for its ttl, and a new list decides who is there', async () => {
@@ -306,6 +378,26 @@ describe('PexStrategy', () => {
     assert.deepEqual(a.lost, ['gone'])
   })
 
+  it('a connection that throws does not keep the list from the others', async () => {
+    const pex = new PexStrategy({ localId: 'a' })
+    await pex.start()
+    let broken = false
+    const got = []
+    pex.addPeer('b', () => { if (broken) throw new Error('closed') })
+    pex.addPeer('c', (m) => got.push(m))
+    broken = true
+    got.length = 0
+    await pass(30_000)
+    assert.ok(got.length >= 1)
+    await pex.stop()
+  })
+
+  it('ids that are no text are passed over', () => {
+    const pex = new PexStrategy({ localId: 'a' })
+    pex.handleMessage('b', { type: 'pex-exchange', peers: [5, null, {}, 'c'], ages: [0, 0, 0, 0] })
+    assert.deepEqual(pex.knownPeers(), ['c'])
+  })
+
   it('an earlier release gets the list it knows', () => {
     const sent = []
     const pex = new PexStrategy({ localId: 'a' })
@@ -399,12 +491,138 @@ describe('DhtDiscoveryStrategy', () => {
     assert.deepEqual(await a.m.discover({ podId: podIds[1] }), [])
   })
 
+  it('fields that an app added are kept, but nothing of the record itself is replaced', async () => {
+    class OwnRecord extends DiscoveryRecord {
+      constructor(o) { super(o); this.pubKey = o.pubKey }
+      toJSON() { return { ...super.toJSON(), pubKey: this.pubKey } }
+    }
+    const { a, b } = await pair()
+    await b.strategy.announce(new OwnRecord({ podId: 'own', pubKey: 'K' }))
+    for (const { m } of [a, b]) {
+      const [record] = await m.discover({ podId: 'own' })
+      assert.equal(record.pubKey, 'K')
+      assert.equal(JSON.parse(JSON.stringify(record)).pubKey, 'K')
+    }
+
+    const hostile = JSON.parse(`{"podId":"x","ttl":1000,"discoveredAt":1,"isExpired":"no","toJSON":1,"matchesFilter":0,
+      "constructor":2,"hasOwnProperty":3,"__proto__":{"podId":"y","admin":true}}`)
+    a.strategy.dhtNode.store('x', hostile)
+    const [record] = await a.m.discover({ podId: 'x' })
+    assert.ok(record instanceof DiscoveryRecord)
+    for (const name of ['isExpired', 'matchesFilter']) assert.equal(record[name], DiscoveryRecord.prototype[name])
+    assert.equal(typeof record.toJSON, 'function')
+    assert.equal(record.hasOwnProperty, Object.prototype.hasOwnProperty)
+    assert.equal(record.admin, undefined)
+    assert.equal(record.podId, 'x')
+    await pass(5000)
+    assert.deepEqual(await a.m.discover({ podId: 'x' }), [])
+  })
+
+  it('a value that only looks like a record is returned as it was stored', async () => {
+    const { a } = await pair()
+    for (const odd of [{ capabilities: null }, { podId: 5 }]) {
+      const value = { ...new DiscoveryRecord({ podId: 'z' }).toJSON(), ...odd }
+      a.strategy.dhtNode.store('z', value)
+      assert.deepEqual(await a.strategy.query({ podId: 'z' }), [value])
+    }
+  })
+
+  it('a ttl that is no duration is the default, and one of years is a day', async () => {
+    const { a } = await pair()
+    for (const [podId, ttl] of [['nan', NaN], ['text', '30000'], ['none', null], ['huge', 1e300]]) {
+      a.strategy.dhtNode.store(podId, { ...new DiscoveryRecord({ podId }).toJSON(), ttl })
+      assert.deepEqual(ids(await a.strategy.query({ podId })), [podId])
+      mock.timers.setTime(Date.now() + (podId === 'huge' ? 24 * HOUR : TTL))
+      assert.deepEqual(await a.strategy.query({ podId }), [], podId)
+    }
+  })
+
   it('a value that is no discovery record is returned as it was stored, and does not break the manager', async () => {
     const { a } = await pair()
     a.strategy.dhtNode.store('k', { podId: 'plain', label: 'x' })
     await pass(10 * TTL)
     assert.deepEqual(await a.m.discover({ key: 'k' }), [{ podId: 'plain', label: 'x' }])
     a.m._pruneExpired()
+  })
+})
+
+describe('a peer that more than one strategy knows', () => {
+  let socket
+  beforeEach(() => {
+    globalThis.WebSocket = class {
+      readyState = 1
+      constructor() { socket = this; setImmediate(() => this.onopen?.()) }
+      send() {}
+      close() { this.onclose?.() }
+    }
+  })
+  const receive = (msg) => socket.onmessage({ data: JSON.stringify(msg) })
+  const relay = () => new RelayStrategy({ relayUrl: 'ws://relay', podId: 'a' })
+  /** A manager with two strategies. */
+  async function both(...strategies) {
+    const m = await manager('a', strategies[0])
+    for (const s of strategies.slice(1)) {
+      m.addStrategy(s)
+      await s.start()
+    }
+    await settle()
+    return m
+  }
+
+  it('PEX and relay: it left the relay, but is connected', async () => {
+    const pex = new PexStrategy({ localId: 'a' })
+    const a = await both(pex, relay())
+    pex.addPeer('b', () => {})
+    receive({ type: 'peers', peers: ['a', 'b'] })
+    receive({ type: 'peer-left', podId: 'b' })
+    await pass(10 * TTL)
+    assert.ok(a.getPeer('b'))
+    assert.deepEqual(a.lost, [])
+    pex.removePeer('b')
+    await pass(90_000 + 15_000) // three exchange intervals
+    assert.equal(a.getPeer('b'), null)
+    assert.deepEqual(a.lost, ['b'], 'lost once, when nobody has it')
+  })
+
+  it('BroadcastChannel and relay: its page is closed, but the relay has it', async () => {
+    fakeBroadcast()
+    const a = await both(new BroadcastChannelStrategy(), relay())
+    receive({ type: 'peers', peers: ['a', 'b'] })
+    const b = await manager('b', new BroadcastChannelStrategy())
+    await b.stop()
+    await pass(10 * TTL)
+    assert.equal(a.getPeer('b')?.source, 'relay')
+    assert.deepEqual(a.lost, [])
+    receive({ type: 'peer-left', podId: 'b' })
+    await pass(TTL + 15_000)
+    assert.deepEqual(a.lost, ['b'])
+  })
+
+  it('DHT: asked for once, and it goes on announcing', async () => {
+    const strategy = new DhtDiscoveryStrategy({ localId: 'a' })
+    const a = await manager('a', strategy)
+    const announce = () => strategy.dhtNode.handleMessage('b', { type: DHT_STORE, key: 'b', value: localRecord('b').toJSON() })
+    announce()
+    assert.equal((await a.discover({ podId: 'b' })).length, 1)
+    for (let i = 0; i < 20; i++) {
+      await pass(15_000)
+      announce()
+    }
+    assert.ok(a.getPeer('b'))
+    assert.deepEqual(a.lost, [])
+    await pass(TTL + 15_000)
+    assert.equal(a.getPeer('b'), null)
+    assert.deepEqual(a.lost, ['b'])
+  })
+
+  it('a strategy of an app that does not extend DiscoveryStrategy has no say in it', async () => {
+    const own = { type: 'own', onDiscovered() {}, async start() {}, async stop() {}, async announce() {}, async query() { return [] } }
+    const manual = new ManualStrategy()
+    const a = await both(own, manual)
+    manual.addPeer(localRecord('b'))
+    await pass(TTL + 15_000)
+    assert.deepEqual(a.lost, ['b'])
+    assert.equal(a.removeStrategy('own'), true)
   })
 })
 
