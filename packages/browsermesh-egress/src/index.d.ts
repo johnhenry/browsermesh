@@ -256,6 +256,8 @@ export interface MeshEgressOptions {
    * learns every destination.
    */
   wisp?: boolean | { rules?: StreamRulesBlock; rulesFor?: (podId: string) => true | StreamRulesBlock | undefined; classifyAddress?: (address: string) => string }
+  /** The shared Wisp core of wsh 0.69.0 or later; `nodeDialer()` returns it. The blocks of `wisp` are then read by it. */
+  wispCore?: WispCore
   /** Methods the fetch form serves (default `['GET', 'HEAD']`; CONNECT and TRACE are never served). */
   fetchMethods?: Array<'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS'>
   /** Add `x-browsermesh-consumer: <pod id>` to each fetch request (default false: the destination never learns who asked). */
@@ -329,6 +331,9 @@ export interface MeshEgress {
   /** Wisp's controls, or null when Wisp is not configured. `kill()` ends every session (`killed`) and refuses new ones `not-offered`; there is no resume. */
   readonly wisp: null | { kill(): void; readonly killed: boolean; readonly rules: StreamRules; counters(): WispCounters }
 }
+
+/** The module `@johnhenry/wsh/wisp`, handed over by the `./node` entry. Opaque here: this entry does not depend on wsh. */
+export interface WispCore { readonly [name: string]: unknown }
 
 export interface WispCounters {
   killed: boolean

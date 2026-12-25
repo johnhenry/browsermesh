@@ -1,12 +1,15 @@
 /**
  * @johnhenry/browsermesh-egress/node: the provider's `dial`, `dialUdp`, `resolve` and `exchange` on wsh's address guard (`@johnhenry/wsh/address-guard`).
  */
-import type { DialRequest, DialedSocket, DialedUdpSocket, ExchangeRequest, ExchangeResponse, ResolveRequest } from './index.js'
+import type { DialRequest, DialedSocket, DialedUdpSocket, ExchangeRequest, ExchangeResponse, ResolveRequest, WispCore } from './index.js'
 
 export { createMeshEgress, DEFAULT_BLOCKED_PORTS, DEFAULT_BLOCKED_UDP_PORTS, WIDE_ACKNOWLEDGEMENT } from './index.js'
 
 /** wsh's address classifier (IPv4-mapped, NAT64, 6to4 and Teredo forms judged by the address they carry); pass it as `wisp.classifyAddress`. */
 export function classifyAddress(address: string): string
+
+/** wsh's Wisp core for `createMeshEgress({ wispCore })`; `nodeDialer()` returns it too. `undefined` when the installed wsh is older than 0.69.0. */
+export const wispCore: WispCore | undefined
 
 export interface NodeDialerOptions {
   /** CIDR blocks or addresses of private space a destination the operator granted may resolve to. Nothing else makes private space reachable, and a peer's grant never does. */
@@ -30,6 +33,8 @@ export function nodeDialer(options?: NodeDialerOptions): {
   resolve(request: ResolveRequest): Promise<Array<{ address: string; family: 4 | 6; class: string }>>
   /** The fetch form's HTTP client, over the checked `dial`. THIS is the one place the package terminates TLS. */
   exchange: (request: ExchangeRequest) => Promise<ExchangeResponse>
+  /** wsh's Wisp core (`undefined` when the installed wsh is older than 0.69.0). */
+  wispCore: WispCore | undefined
 }
 
 /** The fetch form's HTTP client by itself (`nodeDialer` builds one). */

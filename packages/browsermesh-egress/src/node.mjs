@@ -22,7 +22,15 @@ const { dialChecked, dialUdpChecked, resolveChecked, isPublicAddress, checkAddre
 /** wsh's address classifier, for `createMeshEgress({ wisp: { classifyAddress } })`: the guard judges each Wisp stream's dialled address again with it. */
 export { classifyAddress }
 
+// The shared Wisp core. An older wsh has none, or one egress cannot use: then there is nothing to hand over.
+let wisp
+try { wisp = await import('@johnhenry/wsh/wisp') } catch { wisp = undefined }
+
+import { isWispCore } from './wisp-core.mjs'
 import { createExchange } from './node-exchange.mjs'
+
+/** The shared Wisp core for `createMeshEgress({ wispCore })`, as `nodeDialer()` returns it; `undefined` when the installed wsh is older than 0.69.0. */
+export const wispCore = isWispCore(wisp) ? wisp : undefined
 
 export { createMeshEgress, DEFAULT_BLOCKED_PORTS, DEFAULT_BLOCKED_UDP_PORTS, WIDE_ACKNOWLEDGEMENT } from './provider.mjs'
 export { createExchange, nodeExchange } from './node-exchange.mjs'
@@ -48,7 +56,7 @@ function ownPublicAddresses() {
  *   mixes them is not one the operator can vouch for)
  * @param {(name: string, options: { family: number }) => Promise<Array<string|{ address: string }>>} [opts.lookup] - the resolver (default: the system's); tests replace it
  * @param {string|Buffer|Array<string|Buffer>} [opts.ca] - certificate authorities trusted for the fetch form's `https:` instead of Node's own list
- * @returns {{ dial: Function, dialUdp: Function, resolve: Function, exchange: Function }} the options `createMeshEgress` takes (`exchange` is the fetch form's HTTP client over `dial`; `dialUdp` is the UDP form's)
+ * @returns {{ dial: Function, dialUdp: Function, resolve: Function, exchange: Function, wispCore: object|undefined }} the options `createMeshEgress` takes (`wispCore` is wsh's Wisp core, `exchange` is the fetch form's HTTP client over `dial`; `dialUdp` is the UDP form's)
  */
 export function nodeDialer({ allowPrivate = [], deny = [], denyOwnAddresses = true, refuseMixed = true, lookup, ca } = {}) {
   for (const [name, list] of Object.entries({ allowPrivate, deny })) {
@@ -77,5 +85,6 @@ export function nodeDialer({ allowPrivate = [], deny = [], denyOwnAddresses = tr
       return resolveChecked(name, { ...policy(wide), family: 4, timeoutMs, signal })
     },
     exchange: createExchange({ ca }),
+    wispCore,
   }
 }
