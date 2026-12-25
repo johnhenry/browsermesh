@@ -725,18 +725,24 @@ export class WebRTCTransport {
   /**
    * Settle with `handshake`, or reject as soon as the connection fails or is
    * closed. A failed connection never opens its data channel, so without this
-   * the caller would wait for good.
+   * the caller would wait for good. When the handshake itself fails (the
+   * signaler throws, the answer cannot be used or does not come), the
+   * connection is let go, so that connect() can be called again.
    * @param {Promise<void>} handshake
    * @returns {Promise<void>}
    */
   #unlessClosed(handshake) {
+    const pc = this.#pc;
     return new Promise((resolve, reject) => {
       this.#abortHandshake.add(reject);
-      const done = (settle) => (value) => {
+      handshake.then(() => {
         this.#abortHandshake.delete(reject);
-        settle(value);
-      };
-      handshake.then(done(resolve), done(reject));
+        resolve();
+      }, (err) => {
+        this.#abortHandshake.delete(reject);
+        reject(err);
+        if (this.#isCurrent(pc)) this.#shutDown('failed');
+      });
     });
   }
 
@@ -880,24 +886,14 @@ export class WebRTCTransport {
       this.#track(offAnswer);
     });
 
-    try {
-      await this.#signaler.sendOffer(this.#remotePodId, offer);
-    } catch (err) {
-      if (typeof offAnswer === 'function') offAnswer();
-      throw err;
-    }
+    await this.#signaler.sendOffer(this.#remotePodId, offer);
     if (!this.#isCurrent(pc)) return;
 
     const answer = await Promise.race([answered, new Promise((_resolve, reject) => {
       this.#answerTimer = setTimeout(() => reject(new Error('WebRTC answer timeout')), 30000);
     })]);
     clearTimeout(this.#answerTimer);
-    try {
-      await this.#setRemoteDescription(pc, answer);
-    } catch (err) {
-      if (this.#pc === pc && this.#state === 'connecting') this.#state = 'disconnected';
-      throw err;
-    }
+    await this.#setRemoteDescription(pc, answer);
     if (channel.readyState !== 'open') {
       await new Promise((resolve) => { channel.addEventListener('open', resolve); });
     }
@@ -908,41 +904,45 @@ export class WebRTCTransport {
    * Handle an incoming offer (answerer role).
    * @param {object} offer - SDP offer
    * @returns {Promise<void>} Resolves when the data channel is open. Rejects
-   *   when the connection fails or is closed first.
+   *   when the connection fails or is closed first, and at once when this
+   *   transport is already connecting or connected: a transport is one
+   *   connection, and the refused call leaves it alone. Two pods that offer to
+   *   each other at the same time (glare) are settled one level up, by
+   *   HandshakeCoordinator in `@johnhenry/browsermesh-core`.
    */
   async handleOffer(offer) {
+    if (this.#state === 'connected' || this.#state === 'connecting') {
+      throw new Error(`Cannot take an offer: this transport is already ${this.#state}`);
+    }
+    this.#state = 'connecting';
     return this.#unlessClosed(this.#answer(offer));
   }
 
   async #answer(offer) {
-    if (!this.#pc) {
-      this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
+    this.#heldCandidates = [];
+    this.#remoteDescribed = false;
+    this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
-      // Mirror connect()'s wiring, which this answerer path was missing
-      // entirely: without it, this side's own gathered ICE candidates were
-      // never sent to the remote peer, and ICE candidates received from the
-      // remote peer were never fed into this RTCPeerConnection -- SDP offer/
-      // answer still completed (that's a separate exchange), but ICE
-      // connectivity checks then had no candidates to try on either side,
-      // so the connection stalled forever in its initial ICE state. Only
-      // wired when a fresh RTCPeerConnection is actually created here, so a
-      // reused #pc (offer arriving twice on the same transport) is not
-      // double-registered.
-      this.#pc.addEventListener('icecandidate', (ev) => {
-        if (ev.candidate) {
-          this.#signaler.sendIceCandidate(this.#remotePodId, ev.candidate);
-          this._fireEvent('ice-candidate', ev.candidate);
-        }
-      });
+    // Mirror connect()'s wiring, which this answerer path was missing
+    // entirely: without it, this side's own gathered ICE candidates were
+    // never sent to the remote peer, and ICE candidates received from the
+    // remote peer were never fed into this RTCPeerConnection -- SDP offer/
+    // answer still completed (that's a separate exchange), but ICE
+    // connectivity checks then had no candidates to try on either side,
+    // so the connection stalled forever in its initial ICE state.
+    this.#pc.addEventListener('icecandidate', (ev) => {
+      if (ev.candidate) {
+        this.#signaler.sendIceCandidate(this.#remotePodId, ev.candidate);
+        this._fireEvent('ice-candidate', ev.candidate);
+      }
+    });
 
-      this.#pc.addEventListener('connectionstatechange', () => this.#onConnectionState());
+    this.#pc.addEventListener('connectionstatechange', () => this.#onConnectionState());
 
-      this.#track(this.#signaler.onIceCandidate((data, fromPodId) => {
-        if (!this.#isFromRemote(fromPodId)) return;
-        this.#addRemoteCandidate(data.candidate);
-      }));
-    }
-    this.#state = 'connecting';
+    this.#track(this.#signaler.onIceCandidate((data, fromPodId) => {
+      if (!this.#isFromRemote(fromPodId)) return;
+      this.#addRemoteCandidate(data.candidate);
+    }));
 
     // The data channel will arrive via the ondatachannel event, and callers
     // (e.g. HandshakeCoordinator.acceptConnection) await this method
