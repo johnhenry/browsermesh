@@ -450,6 +450,19 @@ describe('CrossOriginBridge response handling', () => {
 
     await assert.rejects(promise, /boom/)
   })
+
+  it('rejects a pending request on an error that is not a text', async () => {
+    const b = new CrossOriginBridge({ localPodId: 'pod-1' })
+    b.registerPeer('p1', { origin: 'https://a.com', trust: TRUST_LEVELS.TRUSTED })
+    const target = makePostMessageTarget()
+    const promise = b.send('p1', 'fail', {}, target)
+    const requestId = target.sent[0].msg.requestId
+    try {
+      b.handleMessage(makeEvent({ type: XO_RESPONSE, requestId, error: JSON.parse('{"toString":null}') }, 'https://a.com'))
+    } catch { /* an error in a listener does not reach the caller */ }
+    const late = new Promise((resolve, reject) => { setTimeout(reject, 300, new Error('still waiting')) })
+    await assert.rejects(Promise.race([promise, late]), /remote error/)
+  })
 })
 
 // ---------------------------------------------------------------------------

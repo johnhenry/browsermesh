@@ -112,7 +112,7 @@ Every runtime export of `@johnhenry/browsermesh-apps`, 14 entry points, 498 name
 | `DEFAULT_ESCROW_REQUEST_TIMEOUT_MS` | constant | `10000` | How long `requestCreate()`/`requestRelease()`/`requestRefund()`/`requestDispute()` wait for a response. | `src/peer-escrow.mjs` |
 | `DEFAULT_FETCH_TIMEOUT_MS` | constant | `3000` | How long `fetchFrom()` waits for one specific peer's `chunk-fetch-response` before treating that peer as unreachable and (in `fetchChunk()`) trying the next candidate. | `src/chunk-replication.mjs` |
 | `DEFAULT_HALF_OPEN_TIMEOUT_MS` | constant | `60_000` | How long an inbound connection may stay half-open. | `src/webrtc-negotiator.mjs` |
-| `DEFAULT_HAVE_QUERY_TIMEOUT_MS` | constant | `1500` | How long `queryHave()` waits for the FIRST "have" response (it resolves immediately once one arrives) before giving up on a chunk with no known holder. | `src/chunk-replication.mjs` |
+| `DEFAULT_HAVE_QUERY_TIMEOUT_MS` | constant | `1500` | How long `queryHave()` takes "have" responses. | `src/chunk-replication.mjs` |
 | `DEFAULT_HEARTBEAT_ENVELOPE_TYPE` | constant | `'swarm-heartbeat'` | _No doc comment._ | `src/mesh-swarm.mjs` |
 | `DEFAULT_HEARTBEAT_MS` | constant | `5000` | Matches `LeaderElection`'s own default `heartbeatMs` -- see module doc comment. | `src/mesh-swarm.mjs` |
 | `DEFAULT_LIMITS` | constant | `{…}` | Sensible default resource limits applied when no explicit quota exists. | `src/quotas.mjs` |

@@ -11,6 +11,16 @@ export function toBase64(bytes) {
   return btoa(text)
 }
 
+/**
+ * As `fromBase64()`, but `null` for anything that is not base64. `Buffer` skips what it cannot read, so bytes would be missing.
+ * @param {*} value
+ * @returns {Uint8Array|null}
+ */
+export function fromBase64Strict(value) {
+  if (typeof value !== 'string' || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return null
+  return fromBase64(value)
+}
+
 /** @param {string} str @returns {Uint8Array} */
 export function fromBase64(str) {
   if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(str, 'base64'))

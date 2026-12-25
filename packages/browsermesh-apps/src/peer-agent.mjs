@@ -14,6 +14,8 @@
  *   cd packages/browsermesh-apps && node --import ./test/_setup-globals.mjs --test test/peer-agent.test.mjs
  */
 
+import { remoteErrorText } from './internal/remote-error.mjs'
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -456,7 +458,7 @@ export class AgentClient {
 
     // Check for errors
     if (payload.error) {
-      const err = new Error(payload.error)
+      const err = new Error(remoteErrorText(payload.error))
       err.code = 'AGENT_REMOTE_ERROR'
       pending.reject(err)
       return

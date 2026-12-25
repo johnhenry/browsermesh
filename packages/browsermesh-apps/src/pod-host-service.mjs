@@ -93,6 +93,7 @@ import {
 import { PLACEMENT_AUDIT } from './orchestrator.mjs'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
+import { assertJsonSize } from './internal/json-text.mjs'
 
 /** Envelope type of a host-metadata request. Not one of the eight verbs -- see the module doc comment. */
 export const POD_HOST_DESCRIBE = 'pod-host:describe'
@@ -517,6 +518,7 @@ export function createPodHostService({
       async function respond(pubKey, requestId, body) {
         try {
           const response = createHostResponse(requestId, body)
+          assertJsonSize(response.result) // before the link writes it: running out of memory would end the host
           await ctx.sendTo(pubKey, POD_HOST_RESPONSE, {
             requestId: response.requestId,
             ok: response.ok,
@@ -525,7 +527,10 @@ export function createPodHostService({
             ts: response.ts,
           })
         } catch (err) {
-          log('pod-host:respond-failed', { to: pubKey, requestId, error: err?.message || String(err) })
+          const message = PodHostDriverError.from(err).message
+          log('pod-host:respond-failed', { to: pubKey, requestId, error: message })
+          // The requester would wait until its timeout.
+          if (body.ok) await respond(pubKey, requestId, { ok: false, error: { code: POD_HOST_ERROR.EINVAL, message: `the answer could not be sent: ${message}` } })
         }
       }
 

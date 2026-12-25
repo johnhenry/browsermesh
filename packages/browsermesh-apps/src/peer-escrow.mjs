@@ -18,6 +18,7 @@
  */
 
 import { randomHex, randomRequestId, randomUUID } from './internal/secure-id.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -994,7 +995,7 @@ export function createEscrowService(opts = {}) {
           pendingRequests.delete(msg.requestId)
           clearTimeout(pending.timer)
           if (msg.ok) pending.resolve(msg.result)
-          else pending.reject(new Error(msg.error || 'escrow request failed'))
+          else pending.reject(new Error(remoteErrorText(msg.error, 'escrow request failed')))
         }
       })
 
