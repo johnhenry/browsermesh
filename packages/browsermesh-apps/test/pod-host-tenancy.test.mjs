@@ -120,6 +120,82 @@ describe('hosted pod tenancy within one resource', () => {
     assert.deepEqual(carolEvents, [], 'carol is told nothing about a pod she does not own')
   })
 
+  describe('events of a pod go only to those who may use it', () => {
+    /** Bob's pod says something, and carol gets `carolEvents`. */
+    const bobRuns = async () => {
+      carolEvents.length = 0
+      await bobClient.exec(host.podId, 'mine', ['echo', 'secret-of-bob'])
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+
+    it('not to a requester that asked for the name before there was a pod', async () => {
+      await assert.rejects(() => carolClient.send(host.podId, 'mine', {}))
+      await assert.rejects(() => carolClient.status(host.podId, 'mine'))
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      assert.deepEqual(carolEvents, [])
+      await bobRuns()
+      assert.deepEqual(carolEvents, [])
+    })
+
+    it('not to a requester whose spawn was refused because the name is taken', async () => {
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      await assert.rejects(() => carolClient.spawn(host.podId, SPEC('mine')))
+      await bobRuns()
+      assert.deepEqual(carolEvents, [])
+      assert.equal((await bobClient.status(host.podId, 'mine')).spec.env.TOKEN, 'secret', 'bob still owns it')
+    })
+
+    it('not to the owner of an earlier pod of that name, which may not use the new one while it starts either', async () => {
+      await carolClient.spawn(host.podId, SPEC('mine'))
+      await carolClient.drain(host.podId, 'mine')
+      await new Promise((resolve) => setImmediate(resolve))
+      carolEvents.length = 0
+      const { spawn } = driver
+      let sending
+      driver.spawn = async (...args) => {
+        const result = await spawn.apply(driver, args)
+        sending = carolClient.send(host.podId, 'mine', { hi: 1 }).then(() => 'sent', (err) => err.code)
+        await sending
+        return result
+      }
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      assert.equal(await sending, POD_HOST_ERROR.EACCES)
+      await bobRuns()
+      assert.deepEqual(carolEvents, [])
+    })
+
+    it('not after the grants are gone, neither those on the host nor the one on the pod', async () => {
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      host.registry.grantCapabilities(carol.podId, [`${RESOURCE}/mine:send`])
+      await carolClient.send(host.podId, 'mine', {})
+      await bobRuns()
+      assert.ok(carolEvents.length > 0, 'with a grant on the pod she is told')
+
+      host.registry.revokeCapabilities(carol.podId, [`${RESOURCE}/mine:send`])
+      await bobRuns()
+      assert.deepEqual(carolEvents, [])
+
+      const bobEvents = []
+      bobClient.onEvent((_host, event) => bobEvents.push(event))
+      await driver.exec('mine', ['true'])
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.ok(bobEvents.length > 0)
+      host.registry.revokeCapabilities(bob.podId, ALL_SCOPES)
+      bobEvents.length = 0
+      await driver.exec('mine', ['true'])
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(bobEvents, [])
+    })
+
+    it('all of them to the spawner, from the start', async () => {
+      const bobEvents = []
+      bobClient.onEvent((_host, event) => bobEvents.push(event.data.to ?? event.kind))
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(bobEvents.slice(0, 2), ['booting', 'registered'])
+    })
+  })
+
   it('a refusal is audited as denied and says whose pod it is not', async () => {
     await bobClient.spawn(host.podId, SPEC('mine'))
     await assert.rejects(() => carolClient.drain(host.podId, 'mine'), (err) => denied(err) && /not the owner/.test(err.message))

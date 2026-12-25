@@ -1943,6 +1943,11 @@ granted something on the pod). A refusal answers `EACCES`, emits
 `pod-host:denied` and writes a `placement_denied` record. Separate resources
 remain the way to keep tenants' scopes apart.
 
+Who gets a pod's events is asked again for every event: a requester that no
+longer holds a verb on the host, or neither owns the pod nor holds a verb on it,
+is sent none. The earlier owner of a name that is used again has no part in the
+new pod, from the moment the spawn begins.
+
 `describe()` is **not** gated, and travels on its own `pod-host:describe`
 envelope rather than as a ninth verb: it returns only what the host would
 publish in its announce metadata anyway, and a peer has to be able to find
