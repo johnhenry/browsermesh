@@ -53,7 +53,8 @@
  *       (a) by a peer that just gained its OWN first capability on this
  *           resource (`onGrantChange` fired with `pubKey === localPodId`),
  *           addressed to every currently-known admin, so they can push the
- *           key back; and
+ *           key back (`api.requestKey()` sends it again, for a peer that is
+ *           still waiting: the first one, or its answer, may be lost); and
  *       (b) implicitly answered by the RECEIVING side re-checking the
  *           GrantLog's current effective state on every inbound `announce`
  *           (see `#maybeDeliverTo`) -- covers the reverse ordering, where a
@@ -528,6 +529,8 @@ export function createKeyDistributionService({
       const api = {
         resource,
         handleGrantChange,
+        /** Ask every current admin for the key again. For a peer that is still waiting for it. @returns {Promise<void>} */
+        requestKey: announceToAdmins,
         /** @returns {Promise<string>} This peer's own X25519 public key (base64), generating it first if needed. Exposed for tests/introspection. */
         async localEncryptionPublicKey() {
           await ensureKeyPair()

@@ -101,10 +101,18 @@ Locally you may point Playwright at a browser you already have with
   lists only `127.0.0.1`) refuses another loopback address, the metadata address and a private one **even with a grant**,
   and refuses a redirect to the metadata address; the mail ports and a wildcard grant stay refused; a revocation takes
   effect on the next request, and a page that cancels a big body stops the destination.
+- The handshake between a page and a peer in the test process (`node-peer.mjs`, `node-peer.spec.mjs`), which the two
+  specs above use: a data channel that does not open is recorded (the states, candidates and DTLS state of both ends) as
+  `handshake-1.json`. In Firefox a silent stall like #528 is then tried once more, and CI keeps the record also when that
+  passes. A stall in another browser, a second one, and a signalling step that throws at either end fail the test.
 - The full node in a page (`realm-node.spec.mjs`, #479): `createMeshNode` from the apps package root, which no other
   spec loads, boots under the strict policy with the `realm` option (the realm package imported lazily, the signed
   descriptor made in the test process and handed in as text) and `node.realm` holds the descriptor; without the option
   the realm package is never fetched. Joining a realm from a page is not covered yet (the later slices of #479).
+- `SharedWorkerRelayStrategy` with its default worker (`shared-worker.spec.mjs`): two pages of one origin end up on the
+  same `SharedWorker` and find each other; a page of another origin does not, nor does a page of that origin embedded in
+  another site. Only these pages get `worker-src data:`; on a page without it `start()` rejects. Firefox runs with
+  partitioned storage (`network.cookie.cookieBehavior` 5, what it ships), which Playwright turns off.
 - Examples 01, 02 and 05 unmodified in a page (their own transports stay
   simulated).
 - The packages load and run under the strict policy above.

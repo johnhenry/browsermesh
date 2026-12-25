@@ -130,8 +130,10 @@ jobs:
           BM_BROWSERS: ${{ matrix.browser }}
         run: npm run test:browser
 
+      # Also when a stalled handshake passed on its second try (#528): its record is
+      # the only trace of the stall. node-peer.spec.mjs stalls one on purpose.
       - name: Upload traces and report
-        if: failure()
+        if: ${{ failure() || hashFiles('tests/browser/test-results/*/handshake-*.json', '!tests/browser/test-results/node-peer*/**') != '' }}
         uses: actions/upload-artifact@v7
         with:
           name: playwright-${{ matrix.browser }}

@@ -1,5 +1,6 @@
 import http from 'node:http'
 import { test, expect, until, exposeHostCandidates } from './fixtures.mjs'
+import { connectNodePeer } from './node-peer.mjs'
 
 // A PAGE is the provider and the ingress runs in Node (@johnhenry/browsermesh-ingress): a real HTTP client talks to
 // the Node listener, the ingress forwards over protocol `http` on a real WebRTC data channel (the Node side is
@@ -14,41 +15,15 @@ const INGRESS = 'pod-ingress'
 const OPEN = 'protocol:http:open'
 
 /** The Node end: a real WebRTC peer for the page, an ingress on it, and a listener on loopback. */
-async function startIngress(port) {
-  const ndc = await import('node-datachannel/polyfill')
-  Object.assign(globalThis, { RTCPeerConnection: ndc.RTCPeerConnection, RTCIceCandidate: ndc.RTCIceCandidate, RTCSessionDescription: ndc.RTCSessionDescription })
-  const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
+async function startIngress(port, page) {
   const apps = await import('@johnhenry/browsermesh-apps')
   const { createMeshIngress } = await import('@johnhenry/browsermesh-ingress')
   const { listenNode } = await import('@johnhenry/browsermesh-ingress/node')
 
-  const listeners = new Set()
-  const conn = new WebRTCPeerConnection({ localPodId: INGRESS, remotePodId: PAGE, iceServers: [] })
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/signaling`)
-  const signal = (envelope) => ws.send(JSON.stringify({ type: 'signal', target: PAGE, envelope }))
-  conn.onIceCandidate((candidate) => signal({ kind: 'ice', candidate }))
-  conn.onMessage((data) => { for (const l of listeners) l(data) })
-  let chain = Promise.resolve()
-  ws.addEventListener('message', (event) => {
-    const msg = JSON.parse(event.data)
-    if (msg.type !== 'signal') return
-    chain = chain.then(async () => {
-      const { kind, description, candidate } = msg.envelope
-      if (kind === 'answer') await conn.handleAnswer(description)
-      else if (kind === 'ice') await conn.addIceCandidate(candidate)
-    })
-  })
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', () => ws.send(JSON.stringify({ type: 'register', podId: INGRESS })))
-    ws.addEventListener('error', () => reject(new Error('signalling socket failed')))
-    ws.addEventListener('message', (event) => { if (JSON.parse(event.data).type === 'registered') resolve() })
-  })
+  const { conn, ws, listeners } = await connectNodePeer({ port, page, local: INGRESS, remote: PAGE })
   return {
     ws, conn,
     async connect() {
-      signal({ kind: 'offer', description: await conn.createOffer() })
-      for (let i = 0; i < 2000 && !conn.isOpen; i++) await new Promise((r) => setTimeout(r, 15))
-      if (!conn.isOpen) throw new Error('the data channel did not open')
       const node = {
         podId: INGRESS,
         onIncomingData(cb) { const l = (data) => cb(PAGE, data); listeners.add(l); return () => listeners.delete(l) },
@@ -105,7 +80,7 @@ async function setup(open, servers) {
   await exposeHostCandidates(page)
   await page.evaluate((i) => window.bm.rtcRegister({ local: i.local, remote: i.remote }), { local: PAGE, remote: INGRESS })
   await page.evaluate(() => window.bm.ingressServe())
-  const peer = await startIngress(servers.a.port)
+  const peer = await startIngress(servers.a.port, page)
   const ingress = await peer.connect()
   return { page, ingress, peer, port: ingress.listener.port }
 }

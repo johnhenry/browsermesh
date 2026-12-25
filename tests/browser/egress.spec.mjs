@@ -2,6 +2,7 @@ import dgram from 'node:dgram'
 import http from 'node:http'
 import net from 'node:net'
 import { test, expect, exposeHostCandidates } from './fixtures.mjs'
+import { connectNodePeer } from './node-peer.mjs'
 
 // A PAGE is the consumer and the egress provider runs in Node (@johnhenry/browsermesh-egress): the page asks the provider for a
 // TCP connection, a UDP flow and a fetch over protocol `egress` on a real WebRTC data channel (the Node side is node-datachannel,
@@ -58,40 +59,14 @@ async function startDestinations() {
 }
 
 /** The Node end: a real WebRTC peer for the page, an egress provider on it (the real address guard, loopback allowed by the operator). */
-async function startProvider(port) {
-  const ndc = await import('node-datachannel/polyfill')
-  Object.assign(globalThis, { RTCPeerConnection: ndc.RTCPeerConnection, RTCIceCandidate: ndc.RTCIceCandidate, RTCSessionDescription: ndc.RTCSessionDescription })
-  const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
+async function startProvider(port, page) {
   const apps = await import('@johnhenry/browsermesh-apps')
   const { createMeshEgress } = await import('@johnhenry/browsermesh-egress')
   const { nodeDialer } = await import('@johnhenry/browsermesh-egress/node')
 
-  const listeners = new Set()
-  const conn = new WebRTCPeerConnection({ localPodId: PROVIDER, remotePodId: PAGE, iceServers: [] })
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/signaling`)
-  const signal = (envelope) => ws.send(JSON.stringify({ type: 'signal', target: PAGE, envelope }))
-  conn.onIceCandidate((candidate) => signal({ kind: 'ice', candidate }))
-  conn.onMessage((data) => { for (const l of listeners) l(data) })
-  let chain = Promise.resolve()
-  ws.addEventListener('message', (event) => {
-    const msg = JSON.parse(event.data)
-    if (msg.type !== 'signal') return
-    chain = chain.then(async () => {
-      const { kind, description, candidate } = msg.envelope
-      if (kind === 'answer') await conn.handleAnswer(description)
-      else if (kind === 'ice') await conn.addIceCandidate(candidate)
-    })
-  })
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', () => ws.send(JSON.stringify({ type: 'register', podId: PROVIDER })))
-    ws.addEventListener('error', () => reject(new Error('signalling socket failed')))
-    ws.addEventListener('message', (event) => { if (JSON.parse(event.data).type === 'registered') resolve() })
-  })
+  const { conn, ws, listeners } = await connectNodePeer({ port, page, local: PROVIDER, remote: PAGE })
   return {
     async connect() {
-      signal({ kind: 'offer', description: await conn.createOffer() })
-      for (let i = 0; i < 2000 && !conn.isOpen; i++) await new Promise((r) => setTimeout(r, 15))
-      if (!conn.isOpen) throw new Error('the data channel did not open')
       const node = {
         podId: PROVIDER,
         onIncomingData(cb) { const l = (data) => cb(PAGE, data); listeners.add(l); return () => listeners.delete(l) },
@@ -130,7 +105,7 @@ async function setup(open, servers) {
   await exposeHostCandidates(page)
   await page.evaluate((i) => window.bm.rtcRegister({ local: i.local, remote: i.remote }), { local: PAGE, remote: PROVIDER })
   const destinations = await startDestinations()
-  const peer = await startProvider(servers.a.port)
+  const peer = await startProvider(servers.a.port, page)
   const provider = await peer.connect()
   return { page, provider, destinations }
 }

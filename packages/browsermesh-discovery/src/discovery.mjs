@@ -1021,23 +1021,114 @@ export class PexStrategy extends DiscoveryStrategy {
 // SharedWorkerRelayStrategy
 // ---------------------------------------------------------------------------
 
+/**
+ * Pages share one SharedWorker only if both its name and its URL are the same.
+ * A `blob:` URL is new for every page, so the script is a `data:` URL, which is
+ * the same text everywhere. Pages whose releases have a different WORKER_SCRIPT
+ * get a worker each and do not meet through this strategy.
+ *
+ * Also the localStorage key of the token that is added to the name, see
+ * `defaultWorkerName()`.
+ */
+const WORKER_NAME = 'browsermesh-mesh-relay';
+
+/** How long `start()` waits for the default worker to answer. */
+const WORKER_READY_TIMEOUT_MS = 10_000;
+
+/**
+ * The name of the default worker: WORKER_NAME and a random token that the pages
+ * of one origin share through localStorage.
+ *
+ * The token keeps storage partitions apart. A browser that partitions storage
+ * gives a page and the same page embedded in another site a storage each, and
+ * normally a SharedWorker each, but Firefox shares a worker with a `data:` URL
+ * between them. localStorage is partitioned, so they read different tokens.
+ *
+ * Two pages that start at once may both store a token; the last one stays.
+ * The strategy asks for the name again on every use, so they end up together.
+ *
+ * @returns {string}
+ * @throws {Error} if localStorage cannot be used: without a token the pages that
+ *   share the worker would not be limited to one partition.
+ */
+function defaultWorkerName() {
+  let token = null;
+  let cause;
+  try {
+    token = localStorage.getItem(WORKER_NAME);
+    if (!token) {
+      const random = crypto.getRandomValues(new Uint8Array(16));
+      localStorage.setItem(WORKER_NAME, Array.from(random, (b) => b.toString(16).padStart(2, '0')).join(''));
+      token = localStorage.getItem(WORKER_NAME);
+    }
+  } catch (err) {
+    cause = err;
+  }
+  if (!token) {
+    throw new Error(
+      'SharedWorkerRelayStrategy: the default worker needs localStorage, which this page cannot use. ' +
+      'Pass createWorkerFn to supply your own worker.',
+      { cause },
+    );
+  }
+  return `${WORKER_NAME}:${token}`;
+}
+
+/** Resolves when the default worker answers on its port, rejects if it does not start. */
+function workerReady(worker) {
+  return new Promise((resolve, reject) => {
+    const fail = (why) => {
+      clearTimeout(timer);
+      worker.port.close();
+      reject(new Error(
+        `SharedWorkerRelayStrategy: the default worker did not start (${why}). A page with a ` +
+        'Content-Security-Policy has to allow `worker-src data:`, or pass createWorkerFn.',
+      ));
+    };
+    const timer = setTimeout(() => fail(`no answer in ${WORKER_READY_TIMEOUT_MS} ms`), WORKER_READY_TIMEOUT_MS);
+    worker.onerror = (event) => {
+      event?.preventDefault?.();
+      fail(event?.message || 'the browser refused it');
+    };
+    worker.port.onmessage = ({ data }) => {
+      if (data?.type !== 'ready') return;
+      clearTimeout(timer);
+      worker.onerror = null;
+      resolve();
+    };
+    worker.port.start();
+  });
+}
+
 const WORKER_SCRIPT = `
   const registry = new Map();
   const ports = new Map();
+
+  // A page that is closed says nothing, so an entry lasts for its ttl after the
+  // last time it was registered. An open page registers again and again.
+  const prune = () => {
+    for (const [id, profile] of registry) {
+      if (Date.now() < profile.discoveredAt + profile.ttl) continue;
+      registry.delete(id);
+      ports.delete(id);
+    }
+  };
 
   self.onconnect = (e) => {
     const port = e.ports[0];
     let connPodId = null;
 
     port.onmessage = ({ data }) => {
+      prune();
       if (data.type === 'register') {
         connPodId = data.podId;
-        registry.set(data.podId, data.profile);
+        const profile = { ...data.profile, discoveredAt: Date.now() };
+        registry.set(data.podId, profile);
         ports.set(data.podId, port);
         // Broadcast to all other ports
         for (const [id, p] of ports) {
           if (id !== data.podId) {
-            p.postMessage({ type: 'announce', record: data.profile });
+            p.postMessage({ type: 'announce', record: profile });
           }
         }
       } else if (data.type === 'query') {
@@ -1059,6 +1150,7 @@ const WORKER_SCRIPT = `
       }
     };
     port.start();
+    port.postMessage({ type: 'ready' });
   };
 `;
 
@@ -1081,6 +1173,16 @@ export function supportsSharedWorker() {
  * The SharedWorker maintains a peer registry and forwards messages
  * between connected ports.
  *
+ * The default worker is a `data:` URL: a page with a Content-Security-Policy
+ * needs `worker-src data:`, or a `createWorkerFn` that starts one from a URL
+ * the policy allows (the same URL and name in every page). It also needs
+ * localStorage, for a token that keeps the pages of one storage partition to
+ * themselves. `start()` rejects if either is missing. A worker of your own is
+ * used as it is: listen for its `error` event yourself.
+ *
+ * Any page of the same origin can register any pod id here, and is found under
+ * it: a record is a hint where a pod may be, not proof of who it is.
+ *
  * **Not available in Android WebView**, which ships no SharedWorker at all.
  * Check `supportsSharedWorker()` before starting this strategy, or supply
  * `createWorkerFn` to provide your own. `start()` throws a named error rather
@@ -1096,12 +1198,24 @@ export class SharedWorkerRelayStrategy extends DiscoveryStrategy {
   /** @type {object|null} */
   #port = null;
 
+  /** @type {string|null} Name of the default worker in use. */
+  #name = null;
+
+  /** @type {Promise<void>|null} A change to another default worker, in flight. */
+  #joining = null;
+
+  /** @type {boolean} */
+  #stopped = true;
+
+  /** @type {DiscoveryRecord|null} The record announced last, for the next worker. */
+  #record = null;
+
   /** @type {Map<string, DiscoveryRecord>} */
   #peers = new Map();
 
   /**
    * @param {object} [opts]
-   * @param {Function} [opts.createWorkerFn] - Injectable factory for testing
+   * @param {Function} [opts.createWorkerFn] - Returns the SharedWorker to use instead of the default one
    */
   constructor({ createWorkerFn } = {}) {
     super({ type: 'shared-worker' })
@@ -1124,26 +1238,77 @@ export class SharedWorkerRelayStrategy extends DiscoveryStrategy {
       )
     }
 
-    const factory = this.#createWorkerFn ?? (() => {
-      const blob = new Blob([WORKER_SCRIPT], { type: 'application/javascript' })
-      const url = URL.createObjectURL(blob)
-      // The name is a rendezvous point: pages that pass the same name share one
-      // SharedWorker, so two releases with different names would never meet.
-      // It keeps its earlier value on purpose; supply `createWorkerFn` to use your own.
-      const worker = new SharedWorker(url, 'clawser-mesh-relay')
-      URL.revokeObjectURL(url)
-      return worker
-    })
+    this.#stopped = false
+    if (this.#createWorkerFn) {
+      this.#use(this.#createWorkerFn())
+    } else {
+      await this.#join()
+      if (this.#stopped || this.active) return
+      globalThis.addEventListener?.('storage', this.#onStorage)
+    }
+    this._active = true
+  }
 
-    this.#worker = factory()
-    this.#port = this.#worker.port
+  /** Another page stored a token, or cleared the storage. */
+  #onStorage = (event) => {
+    if (event.key === null || event.key === WORKER_NAME) this.#join().catch(() => {})
+  }
+
+  /**
+   * Connect to the default worker, or to another one if the token in
+   * localStorage is not the one it was named after any more.
+   * @returns {Promise<void>}
+   */
+  #join() {
+    this.#joining ??= (async () => {
+      const name = defaultWorkerName()
+      if (name === this.#name) return
+      const worker = new SharedWorker(`data:text/javascript,${encodeURIComponent(WORKER_SCRIPT)}`, name)
+      await workerReady(worker)
+      if (this.#stopped) {
+        worker.port.close()
+        return
+      }
+      this.#leave()
+      this.#use(worker)
+      this.#name = name
+      if (this.#record) this.#register(this.#record)
+    })().finally(() => { this.#joining = null })
+    return this.#joining
+  }
+
+  /** @param {object} worker */
+  #use(worker) {
+    this.#worker = worker
+    this.#port = worker.port
     this.#port.onmessage = (event) => {
       this.#handleMessage(event.data)
     }
     if (typeof this.#port.start === 'function') {
       this.#port.start()
     }
-    this._active = true
+  }
+
+  /** Unregister from the worker in use, if any, and let go of it. */
+  #leave() {
+    if (this.#port) {
+      this.#port.postMessage({ type: 'unregister' })
+      if (typeof this.#port.close === 'function') {
+        this.#port.close()
+      }
+    }
+    this.#port = null
+    this.#worker = null
+    this.#name = null
+  }
+
+  /** @param {DiscoveryRecord} record */
+  #register(record) {
+    this.#port.postMessage({
+      type: 'register',
+      podId: record.podId,
+      profile: record.toJSON(),
+    })
   }
 
   /**
@@ -1151,15 +1316,10 @@ export class SharedWorkerRelayStrategy extends DiscoveryStrategy {
    * @returns {Promise<void>}
    */
   async stop() {
-    if (!this.active) return
-    if (this.#port) {
-      this.#port.postMessage({ type: 'unregister' })
-      if (typeof this.#port.close === 'function') {
-        this.#port.close()
-      }
-      this.#port = null
-    }
-    this.#worker = null
+    this.#stopped = true
+    globalThis.removeEventListener?.('storage', this.#onStorage)
+    this.#leave()
+    this.#record = null
     this._active = false
   }
 
@@ -1169,13 +1329,11 @@ export class SharedWorkerRelayStrategy extends DiscoveryStrategy {
    * @returns {Promise<void>}
    */
   async announce(record) {
-    if (this.#port) {
-      this.#port.postMessage({
-        type: 'register',
-        podId: record.podId,
-        profile: record.toJSON(),
-      })
-    }
+    if (!this.active) return
+    if (!this.#createWorkerFn) await this.#join()
+    if (!this.#port) return
+    this.#record = record
+    this.#register(record)
   }
 
   _current(podId) {
@@ -1191,6 +1349,7 @@ export class SharedWorkerRelayStrategy extends DiscoveryStrategy {
    * @returns {Promise<DiscoveryRecord[]>}
    */
   async query(filter) {
+    if (this.active && !this.#createWorkerFn) await this.#join()
     if (this.#port) {
       this.#port.postMessage({ type: 'query', filter })
     }
