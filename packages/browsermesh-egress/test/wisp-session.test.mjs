@@ -7,6 +7,7 @@ import dgram from 'node:dgram'
 import * as core from '@johnhenry/wsh/wisp'
 import { classifyAddress } from '@johnhenry/wsh/address-guard'
 import { framedStreamTransport } from '../src/wisp-transport.mjs'
+import { EGRESS_LIMIT_DEFAULTS } from '../src/limits.mjs'
 import { createCoreWispGuard, createWispRules, serveCoreWispSession } from '../src/wisp-core.mjs'
 import { WISP_STREAM, WISP_TYPE, createLengthPrefixedReader, encodeClose, encodeConnect, encodeContinue, encodeData, encodeInfo, encodeLengthPrefixed, parseFrame } from './helpers/wisp-codec.mjs'
 
@@ -207,7 +208,7 @@ describe('floods', () => {
   })
 
   it('a client that follows CONTINUE is never closed for it: fast destination, frames on the way, then a pause', async (t) => {
-    for (const bufferFrames of [1, 2, 3, 32, 128]) {
+    for (const bufferFrames of [1, 2, 3, 32, 64, 128]) {
       for (const latency of [0, 1, 5, 40]) {
         const s = serve({ session: { bufferFrames } })
         t.after(() => s.leave())
@@ -249,6 +250,27 @@ describe('floods', () => {
     for (const x of socks) x.take()
     await settle(200)
     assert.equal(socks.reduce((n, x) => n + x.written.length, 0), 80, 'every frame got there')
+  })
+
+  it('with the default limits, 17 destinations that never take data stop a session with 16 KB frames, and 16 do not', async () => {
+    const { wispBufferFrames, maxWispQueuedBytes } = EGRESS_LIMIT_DEFAULTS
+    const s = serve({ takes: false, rules: { caps: { perHost: 32 } }, session: { bufferFrames: wispBufferFrames, maxQueuedBytes: maxWispQueuedBytes } })
+    const reads = await s.open(100)
+    reads.take()
+    const frame = new Uint8Array(16_000)
+    let stopped = 0
+    for (let id = 1; id <= 20 && !stopped; id++) {
+      await s.open(id)
+      // each client sends what it was granted, and hears no CONTINUE
+      s.send(...Array.from({ length: wispBufferFrames }, () => encodeData(id, frame)))
+      await settle(20)
+      const before = reads.written.length
+      s.send(encodeData(100, new Uint8Array(1)))
+      await settle(20)
+      if (reads.written.length === before) stopped = id
+    }
+    assert.equal(stopped, 17)
+    assert.equal(await reasonOf(s), still)
   })
 
   it('bytes count when they are written to the destination, not when they arrive', async () => {

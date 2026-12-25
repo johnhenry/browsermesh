@@ -346,7 +346,7 @@ function wholeDatagrams(socket, max, { onFail }) {
  * connection of `createCoreWispGuard`. `onEnd` gets the first cause
  * there was: what `end` was given, the guard's reason, the carrier's, or `bad-frame` when the client broke the protocol.
  */
-export function serveCoreWispSession(core, { transport, connection, version = 2, udp = false, bufferFrames = 128, maxQueuedBytes = 8 << 20, handshakeTimeoutMs = 10_000, onEnd }) {
+export function serveCoreWispSession(core, { transport, connection, version = 2, udp = false, bufferFrames = 64, maxQueuedBytes = 16 << 20, handshakeTimeoutMs = 10_000, onEnd }) {
   let cause = null
   const because = (reason) => { cause ??= reason }
   /**
