@@ -1488,6 +1488,19 @@ describe('CloudStorage: get() on a replica while the object is still being sent 
     assert.ok(Date.now() - diedAt < 12_000, `${Date.now() - diedAt} ms after the last message was sent`)
   })
 
+  it('the store is closed while get() waits for a chunk: it ends with an error (#589)', async (t) => {
+    let asked
+    const waits = new Promise((resolve) => { asked = resolve })
+    const { alice, bob } = await sending(t, () => ({
+      drop: (_to, m) => { if (m.kind === 'chunk-have-query') asked(); return m.kind === 'chunk-push' || m.kind === 'chunk-have-query' },
+    }))
+    await alice.put('big', pattern(1000))
+    const ended = assert.rejects(bob.get('big', { manifestWaitMs: 10_000 }), /was closed/)
+    await waits
+    await bob.close()
+    await ended
+  })
+
   it('two peers have it, one on a slow link: get() does not wait for the slow one', async (t) => {
     let asked = null
     const { alice, bob, carol, peers } = await sending(t, ({ alice: a, bob: b }) => ({

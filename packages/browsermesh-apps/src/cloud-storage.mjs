@@ -909,10 +909,11 @@ export class CloudStorage {
     // asking the backend to decrypt+assemble it -- the backend itself has
     // no notion of "go fetch it from the mesh", only "read what I already
     // have" (see cloud-storage-backend.mjs's #fetchAndDecrypt()).
+    const seen = {} // who delivered, and who did not
     for (const { cid } of reg.value?.chunks || []) {
       const has = await this.#backend.hasChunkRaw(cid)
       if (!has) {
-        await this.#chunkReplicationApi.fetchChunk(cid) // throws a plain Error if unreachable -- propagated as-is, not wrapped
+        await this.#chunkReplicationApi.fetchChunk(cid, seen) // throws a plain Error if unreachable -- propagated as-is, not wrapped
       }
     }
 

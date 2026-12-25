@@ -375,6 +375,9 @@ export function createChunkReplicationService({
       /** cid -> the `fetchChunk()` calls that wait for it, for when it comes by a push. @type {Map<string, Set<(bytes: Uint8Array) => void>>} */
       const awaited = new Map()
 
+      /** The `fetchChunk()` calls under way: ends each when the store is closed. @type {Set<() => void>} */
+      const searches = new Set()
+
       /** @type {Set<{peers: Set<string>, ms: number, signs: Map<string, number>, end: () => void, timer: ReturnType<typeof setTimeout>}>} */
       const limits = new Set()
 
@@ -719,42 +722,29 @@ export function createChunkReplicationService({
        * that is asked just stays silent (see the module doc comment's "Known,
        * deliberate limitation" section).
        *
-       * `next()` gives a peer that says it has the chunk, as soon as there is
-       * one, and at each call another one: what a peer says need not be true.
-       * One with known access comes first. `undefined`: nobody else said so
-       * within `haveQueryTimeoutMs`, or before `over`. Answers count until
-       * `close()`.
+       * `waiting` are the peers that say they have it and are not `tried` yet;
+       * answers count until `close()`. `done()`: no more answers are expected,
+       * as everybody has been tried or `haveQueryTimeoutMs` is over.
        * @param {string} cid
-       * @param {Promise<void>} over
-       * @returns {{next: () => Promise<string|undefined>, close: () => void}}
+       * @param {() => void} changed - Called when one of these may have changed.
+       * @returns {{asked: Set<string>, waiting: Set<string>, tried: Set<string>, done: () => boolean, close: () => void}}
        */
-      function askWhoHas(cid, over) {
+      function askWhoHas(cid, changed) {
         const asked = new Set(connectedPeers())
         const queryId = nextRequestId()
         const tried = new Set()
-        const untried = new Set()
+        const waiting = new Set()
         let ended = false
-        let wakeUp = () => {}
-        const end = () => { ended = true; time.stop(); wakeUp() }
-        const time = limit(asked, haveQueryTimeoutMs, end)
-        over.then(end)
-        pendingHaveQueries.set(queryId, { asked, has(pubKey) { if (!tried.has(pubKey)) untried.add(pubKey); wakeUp() } })
+        const time = limit(asked, haveQueryTimeoutMs, () => { ended = true; time.stop(); changed() })
+        pendingHaveQueries.set(queryId, { asked, has(pubKey) { if (!tried.has(pubKey)) waiting.add(pubKey); changed() } })
         for (const pubKey of asked) {
           ctx.sendTo(pubKey, envelopeType, { bucketId, kind: 'chunk-have-query', queryId, cid }).catch(() => {})
         }
         return {
-          async next() {
-            while (true) {
-              const peer = [...untried].find(hasAccess) ?? [...untried][0]
-              if (peer) {
-                untried.delete(peer)
-                tried.add(peer)
-                return peer
-              }
-              if (ended || tried.size === asked.size) return undefined
-              await new Promise((resolve) => { wakeUp = resolve })
-            }
-          },
+          asked,
+          waiting,
+          tried,
+          done: () => ended || tried.size === asked.size,
           close() { time.stop(); pendingHaveQueries.delete(queryId) },
         }
       }
@@ -798,54 +788,113 @@ export function createChunkReplicationService({
        * if nobody currently connected has it, or every responder fails to
        * actually deliver it. A chunk that arrives by a push meanwhile
        * counts as well.
+       *
+       * What a peer says need not be true, and a holder can be slow. So the
+       * next holder is asked when one fails, after `fetchTimeoutMs` (sooner if
+       * so many wait that the total would not do for all), or at once if it is
+       * a better one: with known access, or one that has delivered before, and
+       * not one that has kept this read waiting. Requests under way stay open,
+       * and the first that delivers counts.
        * @param {string} cid
+       * @param {{late?: Set<string>, delivered?: Set<string>, first?: string|null}} [seen] - What one read of several
+       *   chunks has seen of the peers: give the same object, `{}` at first, to each call.
        * @returns {Promise<Uint8Array>}
        */
-      async function fetchChunk(cid) {
-        let pushedBytes = null
+      async function fetchChunk(cid, seen = {}) {
+        if (detached) throw closedError()
+        const late = seen.late ??= new Set()
+        const delivered = seen.delivered ??= new Set()
+        const isGood = (pubKey) => !late.has(pubKey) && (delivered.has(pubKey) || hasAccess(pubKey))
+
+        /** What ended the search: `{ bytes }`, `{ error }`, or nothing when the time was up. */
+        let result = null
         let isOver = false
         let end
-        const over = new Promise((resolve) => { end = () => { isOver = true; resolve() } })
-        const arrived = (bytes) => { pushedBytes = bytes; end() }
+        let wakeUp = () => {}
+        const over = new Promise((resolve) => { end = (how) => { if (!isOver) { isOver = true; result = how; resolve(); wakeUp() } } })
+        const arrived = (bytes) => end({ bytes })
+        const stop = () => end({ error: closedError() })
         if (!awaited.has(cid)) awaited.set(cid, new Set())
         const calls = awaited.get(cid)
         calls.add(arrived)
+        searches.add(stop)
         const total = Math.max(fetchTotalMs, haveQueryTimeoutMs, fetchTimeoutMs)
-        const time = limit([], total, end)
+        const endAt = Date.now() + total
+        const time = limit([], total, () => end(null))
         let holders = null
         try {
           const already = await cloudStorageBackend.getChunkRaw(cid)
           if (already) return already
+          if (isOver && result) return outcome(result)
 
-          holders = askWhoHas(cid, over)
+          holders = askWhoHas(cid, () => wakeUp())
+          /** Who is being asked, and until when it had the time for itself. @type {Map<string, number>} */
+          const open = new Map()
           let lastErr = null
-          while (!isOver) {
-            const pubKey = await holders.next()
-            if (isOver || !pubKey) break
+          let nextAt = 0
+          const ask = async (pubKey) => {
+            holders.waiting.delete(pubKey)
+            holders.tried.add(pubKey)
+            const askedAt = Date.now()
+            nextAt = askedAt + Math.min(fetchTimeoutMs, (endAt - askedAt) / (holders.waiting.size + 1))
+            open.set(pubKey, nextAt)
             try {
               const bytes = await fetchFrom(pubKey, cid, over)
-              if (!bytes) break
+              if (!bytes || isOver) return
               await cloudStorageBackend.putChunkRaw(cid, bytes)
+              if (isOver) return
+              delivered.add(pubKey)
+              seen.first = Date.now() - askedAt < haveQueryTimeoutMs ? pubKey : null
               ctx.emit('chunk-replication:read-repair', { bucketId, cid, from: pubKey })
-              return bytes
+              end({ bytes })
             } catch (err) {
+              late.add(pubKey)
               lastErr = err
+              if (Date.now() < open.get(pubKey)) nextAt = 0 // else the next one has had its turn already
               log('chunk-replication:fetch-attempt-failed', { bucketId, cid, from: pubKey, error: err?.message || String(err) })
+            } finally {
+              open.delete(pubKey)
+              wakeUp()
             }
           }
-          if (pushedBytes) return pushedBytes
+
+          // Who has just delivered a chunk of the same read is asked without waiting for its word.
+          if (holders.asked.has(seen.first) && isGood(seen.first)) ask(seen.first)
+          while (!isOver) {
+            const next = [...holders.waiting].find(isGood) ?? [...holders.waiting][0]
+            const wait = nextAt - Date.now()
+            if (next && (open.size === 0 || wait <= 0 || (isGood(next) && ![...open.keys()].some(isGood)))) {
+              for (const [pubKey, until] of open) if (until <= Date.now()) late.add(pubKey)
+              ask(next)
+              continue
+            }
+            if (open.size === 0 && holders.done()) break
+            let timer
+            await new Promise((resolve) => { wakeUp = resolve; if (next) timer = setTimeout(resolve, wait) })
+            clearTimeout(timer)
+          }
+          if (result) return outcome(result)
           ctx.emit('chunk-replication:fetch-exhausted', { bucketId, cid })
           if (lastErr) throw lastErr
           throw new Error(isOver
             ? `chunk-replication: fetch of ${cid} timed out after ${total}ms`
             : `chunk-replication: no connected peer has chunk ${cid} for bucket ${bucketId}`)
         } finally {
+          end(null)
           time.stop()
           holders?.close()
+          searches.delete(stop)
           calls.delete(arrived)
           if (calls.size === 0 && awaited.get(cid) === calls) awaited.delete(cid)
         }
       }
+
+      function outcome({ bytes, error }) {
+        if (error) throw error
+        return bytes
+      }
+
+      const closedError = () => new Error(`chunk-replication: the store for bucket ${bucketId} was closed`)
 
       /**
        * Walk the current manifest, fetching (via `fetchChunk()`) any
@@ -869,11 +918,13 @@ export function createChunkReplicationService({
 
         let fetched = 0
         let failed = 0
+        const seen = {}
         for (const cid of cids) {
+          if (detached) break
           const has = await cloudStorageBackend.hasChunkRaw(cid)
           if (has) continue
           try {
-            await fetchChunk(cid)
+            await fetchChunk(cid, seen)
             fetched += 1
           } catch (err) {
             failed += 1
@@ -900,6 +951,7 @@ export function createChunkReplicationService({
 
           detached = true
           for (const lane of lanes.values()) wake(lane)
+          for (const stop of [...searches]) stop()
           for (const { timer } of limits) clearTimeout(timer)
           limits.clear()
           pendingHaveQueries.clear()
