@@ -512,14 +512,16 @@ describe('wsh link: backpressure', () => {
     for (let i = 0; i < N; i++) {
       pending.push(A.send(ids[1].podId, chunk).then(() => { accepted++; }, (e) => { assert.equal(e.code, 'WSH_BACKPRESSURE'); refused++; }));
     }
-    await settle(() => accepted + refused, { quietFor: 120 });
-    assert.ok(refused > 0, 'the sender was refused');
+    // On a busy machine the first frame can be on its way for longer than any quiet time: wait for it.
+    await waitFor(() => seen.length > 0 && refused > 0, { label: 'the reader holds a frame and the sender was refused', timeout: 30_000 });
+    await settle(() => accepted + refused + seen.length, { quietFor: 120 });
     assert.ok(accepted * chunk.length < 8 * 1024 * 1024, `accepted ${accepted * chunk.length} bytes with the reader stalled`);
     assert.equal(seen.length, 1, 'the reader took one frame and is holding it');
 
     release();
-    await settle(() => seen.length, { quietFor: 150, timeout: 8000 });
     await Promise.allSettled(pending);
+    await waitFor(() => seen.length >= accepted, { label: () => `${seen.length} of ${accepted} accepted frames delivered`, timeout: 30_000 });
+    await settle(() => seen.length, { quietFor: 80 }); // and no more than that
     assert.equal(seen.length, accepted, 'everything accepted is delivered, in order, and nothing refused is');
   });
 
