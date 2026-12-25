@@ -1392,8 +1392,8 @@ export class HandshakeCoordinator {
    *
    * One offer of a peer is answered at a time, on one transport. The same offer again joins the answer that is under way. A
    * different one means that the peer gave up on the first (our answer was lost): it takes the place of the first, but not before
-   * that has had 250 ms (a second when its ICE is connected by then, 3 s when the signalling server vouched for the sender of the
-   * first one and not of the new one), and of several that wait only the newest counts. Everybody who waits gets the connection
+   * that has had 400 ms (one to 3 s when its ICE is connected by then, depending on how long ICE took; 3 s when the signalling
+   * server vouched for the sender of the first one and not of the new one), and of several that wait only the newest counts. Everybody who waits gets the connection
    * that comes up. An offer without a usable SDP is refused and changes nothing, and one that was replaced before is not answered
    * again. An answer that leads to no connection in 35 s is given up; the side that offered has given up by then, after 30 s, and
    * can be asked for a new offer.
