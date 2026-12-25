@@ -120,6 +120,9 @@ function redactSpec(spec) {
 /** Default ACL resource every verb is checked against. */
 export const DEFAULT_POD_HOST_RESOURCE = 'pod-host'
 
+/** The longest a spawn waits for the driver to say whether there is a pod of that name. */
+const CLAIM_TIMEOUT_MS = 5_000
+
 /** Default `createPodHostClient()` request timeout, in ms. */
 export const DEFAULT_POD_HOST_TIMEOUT_MS = 10_000
 
@@ -276,24 +279,48 @@ export function createPodHostService({
       const starting = new Set()
 
       /**
+       * Whether the driver has a pod `name`, one that is gone too. `null` if
+       * it has no `status`. Rejects if it cannot say: that is no "no".
+       * @param {string} name
+       * @returns {Promise<object|undefined|null>}
+       */
+      async function findPod(name) {
+        if (typeof driver.status !== 'function') return null
+        try {
+          return (await driver.status(name)) ?? undefined
+        } catch (err) {
+          if (err?.code === POD_HOST_ERROR.ENOENT) return undefined
+          throw err
+        }
+      }
+
+      /**
        * Take the name for `pubKey` if a spawn of it can succeed. Not if there
        * is a pod: the driver will refuse, and the pod stays its owner's.
+       * One spawn of a name at a time: a second one is refused here, as the
+       * driver could start it first, and it would then run as the other's.
        * @param {string} name
        * @param {string} pubKey
        * @returns {Promise<boolean>}
        */
       async function claimName(name, pubKey) {
-        if (starting.has(name)) return false
+        if (starting.has(name)) throw new PodHostDriverError(POD_HOST_ERROR.EEXIST, `pod '${name}' already exists`, { name })
         starting.add(name)
-        let taken
+        let timer
         try {
-          taken = (await driver.status(name))?.state !== POD_LIFECYCLE.GONE
+          const pod = await Promise.race([findPod(name), new Promise((_resolve, reject) => {
+            timer = setTimeout(() => reject(new PodHostDriverError(POD_HOST_ERROR.ETIMEDOUT, `the driver did not say whether there is a pod '${name}'`, { name })), CLAIM_TIMEOUT_MS)
+          })])
+          const taken = pod === null ? owners.has(name) : pod !== undefined && pod.state !== POD_LIFECYCLE.GONE
+          if (taken) {
+            starting.delete(name)
+            return false
+          }
         } catch (err) {
-          taken = owners.has(name) && err?.code !== POD_HOST_ERROR.ENOENT
-        }
-        if (taken) {
           starting.delete(name)
-          return false
+          throw err
+        } finally {
+          clearTimeout(timer)
         }
         owners.set(name, pubKey)
         interested.delete(name)
@@ -341,13 +368,7 @@ export function createPodHostService({
        */
       async function podStanding(pubKey, verb, name) {
         if (owners.get(name) === pubKey) return 'owner'
-        if (!owners.has(name)) {
-          try {
-            await driver.status(name)
-          } catch {
-            return 'unknown'
-          }
-        }
+        if (!owners.has(name) && await findPod(name) === undefined) return 'unknown'
         if (ctx.registry.checkAccess(pubKey, `${resource}/${name}`, verb).allowed) return 'granted'
         return verb === POD_HOST_VERB.STATUS ? 'status-only' : 'denied'
       }
@@ -574,8 +595,14 @@ export function createPodHostService({
         const podName = validated.value.name
         let interestedNow = false
         let claimed = false
+        const unanswered = (err) => {
+          const driverError = PodHostDriverError.from(err)
+          log('pod-host:verb-failed', { from: pubKey, verb, code: driverError.code, error: driverError.message })
+          ctx.emit('pod-host:completed', { from: pubKey, verb, requestId, ok: false, code: driverError.code })
+          throw driverError
+        }
         if (podName && verb !== POD_HOST_VERB.SPAWN) {
-          const standing = await podStanding(pubKey, verb, podName)
+          const standing = await podStanding(pubKey, verb, podName).catch(unanswered)
           if (standing === 'denied') {
             log('pod-host:denied', { from: pubKey, verb, reason: 'not-owner' })
             ctx.emit('pod-host:denied', { from: pubKey, verb, requestId, reason: 'not-owner' })
@@ -586,7 +613,7 @@ export function createPodHostService({
           // Nor does asking for a pod that does not exist: somebody else may use the name later.
           interestedNow = standing === 'owner' || standing === 'granted'
         } else if (verb === POD_HOST_VERB.SPAWN) {
-          interestedNow = claimed = await claimName(podName, pubKey)
+          interestedNow = claimed = await claimName(podName, pubKey).catch(unanswered)
         }
 
         ctx.emit('pod-host:request', { from: pubKey, verb, requestId })

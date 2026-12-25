@@ -196,6 +196,55 @@ describe('hosted pod tenancy within one resource', () => {
     })
   })
 
+  it('of two spawns of one name at the same time one is refused, and has no part in the pod of the other', async () => {
+    const { spawn, status } = driver
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    driver.status = async (name) => { await sleep(5); return status.call(driver, name) }
+    driver.spawn = async (...args) => { const result = await spawn.apply(driver, args); await sleep(30); return result }
+    const use = (client) => client.exec(host.podId, 'mine', ['true']).then(() => 'ran', (err) => err.code)
+    const outcome = (promise) => promise.then(() => 'spawned', (err) => err.code)
+    const carolSpawns = outcome(carolClient.spawn(host.podId, SPEC('mine')))
+    await sleep(1)
+    const bobSpawns = outcome(bobClient.spawn(host.podId, SPEC('mine')))
+    await sleep(15)
+    const seen = await bobClient.status(host.podId, 'mine')
+    assert.notEqual(seen.spec.env.TOKEN, 'secret')
+    assert.equal(await use(bobClient), POD_HOST_ERROR.EACCES)
+    assert.equal(await use(carolClient), 'ran')
+    assert.deepEqual([await carolSpawns, await bobSpawns], ['spawned', POD_HOST_ERROR.EEXIST])
+    assert.equal((await carolClient.status(host.podId, 'mine')).spec.env.TOKEN, 'secret')
+  })
+
+  it('a driver that cannot say whether there is a pod opens nothing', async () => {
+    await driver.spawn(SPEC('surviving'))
+    const { status } = driver
+    const failOnce = () => {
+      driver.status = async () => {
+        driver.status = status
+        throw Object.assign(new Error('io'), { code: 'EIO' })
+      }
+    }
+    failOnce()
+    await assert.rejects(() => carolClient.exec(host.podId, 'surviving', ['true']))
+    await assert.rejects(() => carolClient.exec(host.podId, 'surviving', ['true']), denied)
+    failOnce()
+    await assert.rejects(() => carolClient.spawn(host.podId, SPEC('surviving')))
+    await assert.rejects(() => carolClient.exec(host.podId, 'surviving', ['true']), denied)
+  })
+
+  it('a driver that does not answer holds the name for a few seconds only', { timeout: 15_000 }, async (t) => {
+    const { status } = driver
+    driver.status = () => new Promise(() => {})
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const first = carolClient.spawn(host.podId, SPEC('mine')).then(() => 'spawned', (err) => err.code)
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve))
+    t.mock.timers.tick(5_000)
+    assert.equal(await first, POD_HOST_ERROR.ETIMEDOUT)
+    t.mock.timers.reset()
+    driver.status = status
+    await bobClient.spawn(host.podId, SPEC('mine'))
+  })
+
   it('a refusal is audited as denied and says whose pod it is not', async () => {
     await bobClient.spawn(host.podId, SPEC('mine'))
     await assert.rejects(() => carolClient.drain(host.podId, 'mine'), (err) => denied(err) && /not the owner/.test(err.message))

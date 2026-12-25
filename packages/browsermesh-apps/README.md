@@ -1946,7 +1946,13 @@ remain the way to keep tenants' scopes apart.
 Who gets a pod's events is asked again for every event: a requester that no
 longer holds a verb on the host, or neither owns the pod nor holds a verb on it,
 is sent none. The earlier owner of a name that is used again has no part in the
-new pod, from the moment the spawn begins.
+new pod, from the moment the spawn begins. Of two spawns of one name at the same
+time the second is refused with `EEXIST`. If the driver's `status()` fails with
+anything but `ENOENT`, the request fails with it.
+
+The last requester that spawned a name keeps it after the pod is gone. A pod
+that the host then starts itself, directly on the driver, under that name is
+that requester's too: use a name of your own for such a pod.
 
 `describe()` is **not** gated, and travels on its own `pod-host:describe`
 envelope rather than as a ninth verb: it returns only what the host would
