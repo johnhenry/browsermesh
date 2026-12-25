@@ -156,6 +156,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
         const p = pair({ delay })
         await p.lo.coord.connectToPeer(HI)
         await talk(p)
+        let lost = false
         for (let i = 0; i < 3; i++) {
           const far = p[closer === 'lo' ? 'hi' : 'lo'].sessions.at(-1)
           await p[closer].sessions.at(-1).close()
@@ -164,13 +165,14 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
             // The packet that tells of the close got lost: the other side cannot know (#562). Rare, and not what this test is about.
             t.diagnostic('a close did not arrive')
             dial.catch(() => {})
+            lost = true
             break
           }
           await dial
           await waitFor(() => p.lo.sessions.length === i + 2 && p.hi.sessions.length === i + 2, 'the new session on both sides')
           await talk(p)
         }
-        assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1])
+        if (!lost) assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1]) // else the side that closed may have none, and waits for an offer
       }
     })
   }
@@ -200,7 +202,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     assert.deepEqual(seen, { hi: { local: true }, lo: { local: false } })
   })
 
-  it('an answer to an earlier offer comes before the right one: the dial fails after 2 s, and the next one connects (#566)', async () => {
+  it('an answer to an earlier offer comes before the right one: the dial offers again after 2 s and connects (#566, #574)', async () => {
     let old = null
     const p = pair({ route: (kind, n, deliver) => {
       if (kind !== 'answer') return deliver()
@@ -213,10 +215,10 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     await p.lo.pcs[0].close() // the side that offered gives up
     await assert.rejects(gaveUp)
     const t0 = Date.now()
-    await assert.rejects(p.lo.coord.connectToPeer(HI), /two different answers/)
     await p.lo.coord.connectToPeer(HI)
     assert.ok(Date.now() - t0 < 5000, `connected ${Date.now() - t0} ms after the second dial`)
     await talk(p)
+    assert.deepEqual([p.lo.pcs.length, p.lo.open(), p.hi.open()], [3, 1, 1])
   })
 
   it('the first answer is lost: the first dial times out, the next one connects, from either side (#559)', { timeout: 60_000 }, async () => {

@@ -752,8 +752,8 @@ export class WebRTCTransport {
     });
   }
 
-  /** Reject every handshake that is still under way. */
-  #abort(reason) {
+  /** Reject every handshake that is still under way. `code` is for a caller that can do something about it. */
+  #abort(reason, code) {
     const aborts = [...this.#abortHandshake];
     this.#abortHandshake.clear();
     clearTimeout(this.#answerTimer);
@@ -761,6 +761,7 @@ export class WebRTCTransport {
     this.#secondAnswerTimer = null;
     if (!aborts.length) return;
     const err = new Error(`WebRTC connection to ${this.#remotePodId} ${reason} before the data channel opened`);
+    if (code) err.code = code;
     for (const reject of aborts) reject(err);
   }
 
@@ -788,10 +789,10 @@ export class WebRTCTransport {
    * close(). `close` is fired last: its handler may call connect() again, and
    * nothing after it may touch the new connection.
    */
-  #shutDown(reason, local = false) {
+  #shutDown(reason, local = false, code) {
     this.#state = 'closed';
     this.#detachSignaler();
-    this.#abort(reason);
+    this.#abort(reason, code);
     try { this.#pc?.close(); } catch (e) { silentCatch('websocket', 'close-peer-connection', e) }
     this._fireEvent('close', { local });
   }
@@ -900,7 +901,9 @@ export class WebRTCTransport {
         if (typeof data.answer?.sdp !== 'string' || data.answer.sdp === first.answer?.sdp) return;
         // Two different answers: if the first one, which is in use, was for an earlier offer, this connection cannot come up. If it
         // was the right one (two tabs of the peer answer, or somebody else does), it opens about now.
-        this.#secondAnswerTimer = setTimeout(() => this.#shutDown('got two different answers and was given up'), SECOND_ANSWER_MS);
+        this.#secondAnswerTimer = setTimeout(() => {
+          this.#shutDown('got two different answers and was given up', false, 'WEBRTC_TWO_ANSWERS');
+        }, SECOND_ANSWER_MS);
       });
       this.#track(offAnswer);
     });
