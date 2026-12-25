@@ -454,7 +454,7 @@ describe('framing and backpressure', () => {
 
   it('a destination that stops reading stops CONTINUE, and a client that sends far past its grant has the stream closed 0x49', async () => {
     const socket = fakeSocket({ completeWrites: false })
-    const r = await wispRig(cleanups, { grants: [WISP_OPEN, TCP443], egress: { dial: async () => ({ socket, address: PUBLIC, class: 'public' }) } })
+    const r = await wispRig(cleanups, { grants: [WISP_OPEN, TCP443], egress: { limits: { wispBufferFrames: 32 }, dial: async () => ({ socket, address: PUBLIC, class: 'public' }) } })
     const c = await session(r)
     const s = c.connect('pkg.test', 443)
     await until(() => r.provider.connections.length === 1, 'the stream to open')

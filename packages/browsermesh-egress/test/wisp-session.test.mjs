@@ -7,6 +7,7 @@ import dgram from 'node:dgram'
 import * as core from '@johnhenry/wsh/wisp'
 import { classifyAddress } from '@johnhenry/wsh/address-guard'
 import { framedStreamTransport } from '../src/wisp-transport.mjs'
+import { EGRESS_LIMIT_DEFAULTS } from '../src/limits.mjs'
 import { createCoreWispGuard, createWispRules, serveCoreWispSession } from '../src/wisp-core.mjs'
 import { WISP_STREAM, WISP_TYPE, createLengthPrefixedReader, encodeClose, encodeConnect, encodeContinue, encodeData, encodeInfo, encodeLengthPrefixed, parseFrame } from './helpers/wisp-codec.mjs'
 
@@ -190,7 +191,7 @@ describe('floods', () => {
   })
 
   it('the bound is the same on a stream that has carried a thousand frames when its destination stops', async () => {
-    const s = serve()
+    const s = serve({ session: { bufferFrames: 32 } })
     const socket = await s.open()
     for (let i = 0; i < 1000; i++) { s.send(encodeData(1, new Uint8Array(1))); await settle(1) }
     assert.equal(socket.written.length, 1000)
@@ -206,6 +207,39 @@ describe('floods', () => {
     assert.equal(socket.destroyed, true)
   })
 
+  it('a client that follows CONTINUE is never closed for it: fast destination, frames on the way, then a pause', async (t) => {
+    for (const bufferFrames of [1, 2, 3, 32, 64, 128]) {
+      for (const latency of [0, 1, 5, 40]) {
+        const s = serve({ session: { bufferFrames } })
+        t.after(() => s.leave())
+        const socket = await s.open()
+        const at = `${bufferFrames} frames, latency ${latency}`
+        // Each round is one unit of time. The client's count is what the last CONTINUE it has heard said, less what it sent since.
+        const onTheWay = [] // [round it arrives in, frame]
+        let count = Math.max(bufferFrames, 2); let heard = 0; let sent = 0
+        const news = [] // [round it arrives in, figure]
+        for (let round = 0; round < 400; round++) {
+          if (round === 200) socket.takes = false
+          if (round === 300) socket.take()
+          const all = s.of(1, WISP_TYPE.CONTINUE)
+          for (; heard < all.length; heard++) news.push([round + latency, all[heard].remaining])
+          const sendAll = () => { for (; count > 0; count--) { onTheWay.push([round + latency, encodeData(1, new Uint8Array(1))]); sent++ } }
+          sendAll()
+          while (news.length && news[0][0] <= round) { count = news.shift()[1]; sendAll() }
+          assert.ok(sent - socket.written.length <= Math.max(2, 2 * bufferFrames), `${at}, round ${round}: ${sent - socket.written.length} frames sent and not written`)
+          while (onTheWay.length && onTheWay[0][0] <= round) s.send(onTheWay.shift()[1])
+          await settle(2)
+          assert.equal(s.closeOf(1), undefined, `${at}, round ${round}`)
+        }
+        await settle(20)
+        assert.equal(socket.written.length, sent - onTheWay.length, `${at}: every frame got there`)
+        assert.ok(sent >= (300 / (2 * latency + 2)) * Math.max(1, bufferFrames / 2) * 0.8, `${at}: only ${sent} frames were sent`)
+        s.leave()
+        await s.over
+      }
+    }
+  })
+
   it('maxQueuedBytes over all streams stops the session reading its client, until half has gone', async () => {
     const s = serve({ takes: false, session: { maxQueuedBytes: 100_000 } })
     const socks = [await s.open(1), await s.open(2), await s.open(3), await s.open(4)]
@@ -216,6 +250,27 @@ describe('floods', () => {
     for (const x of socks) x.take()
     await settle(200)
     assert.equal(socks.reduce((n, x) => n + x.written.length, 0), 80, 'every frame got there')
+  })
+
+  it('with the default limits, 17 destinations that never take data stop a session with 16 KB frames, and 16 do not', async () => {
+    const { wispBufferFrames, maxWispQueuedBytes } = EGRESS_LIMIT_DEFAULTS
+    const s = serve({ takes: false, rules: { caps: { perHost: 32 } }, session: { bufferFrames: wispBufferFrames, maxQueuedBytes: maxWispQueuedBytes } })
+    const reads = await s.open(100)
+    reads.take()
+    const frame = new Uint8Array(16_000)
+    let stopped = 0
+    for (let id = 1; id <= 20 && !stopped; id++) {
+      await s.open(id)
+      // each client sends what it was granted, and hears no CONTINUE
+      s.send(...Array.from({ length: wispBufferFrames }, () => encodeData(id, frame)))
+      await settle(20)
+      const before = reads.written.length
+      s.send(encodeData(100, new Uint8Array(1)))
+      await settle(20)
+      if (reads.written.length === before) stopped = id
+    }
+    assert.equal(stopped, 17)
+    assert.equal(await reasonOf(s), still)
   })
 
   it('bytes count when they are written to the destination, not when they arrive', async () => {
