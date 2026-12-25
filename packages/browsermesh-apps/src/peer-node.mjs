@@ -222,6 +222,7 @@ export class PeerNode {
       this.#registry.disconnectAll()
 
       // Clear all sessions
+      for (const session of this.#sessions.values()) session.state = 'closed'
       this.#sessions.clear()
 
       // Log shutdown to audit chain
@@ -313,6 +314,7 @@ export class PeerNode {
     // Remove any sessions associated with this peer
     for (const [sessionId, session] of this.#sessions) {
       if (session.pubKey === pubKey) {
+        session.state = 'removed' // the transport stays open; its close is still announced
         this.#sessions.delete(sessionId)
       }
     }
@@ -437,6 +439,16 @@ export class PeerNode {
    * `webrtc-negotiator.mjs`'s `onIncomingConnection` hook), not directly by
    * application code.
    *
+   * **Who the peer is.** This method takes `pubKey` as given and proves
+   * nothing. To get a peer that has proven its key, use `createMeshNode()`:
+   * its WebRTC negotiator lets both sides sign for the connection, and closes
+   * it if the proof is missing or wrong (unless `webrtcAllowUnboundPeers` is
+   * set). A bare `WebRTCTransport` from
+   * `HandshakeCoordinator` has no such proof. `pubKey` is then only the id
+   * that the signalling server gives for the peer, and every message is
+   * delivered under it. Pass one in only if you trust that server to check
+   * ids, or check the peer yourself first.
+   *
    * @param {string} pubKey - Remote peer's fingerprint / public key hash
    * @param {object} transportInstance - An already-open MeshTransport-shaped
    *   object: must implement `send(data)`, should implement `onMessage(cb)`,
@@ -532,7 +544,10 @@ export class PeerNode {
       else if (bare) transportInstance.on(event, cb)
     }
 
+    // The listeners stay on the transport when the session ends, so each looks at the session first: the transport may still
+    // deliver something, or be adopted again as a new session with listeners of its own.
     listen('onMessage', 'message', (data) => {
+      if (session.state !== 'active') return
       for (const cb of this.#dataListeners) {
         try { cb(pubKey, data, { sessionId, transport: transportType, connectionId }) }
         catch (err) { this.#onLog('peer-node:data-listener-error', { error: err?.message || String(err) }) }
@@ -552,17 +567,19 @@ export class PeerNode {
     // mesh-keepalive.mjs (issue #110) listens for these as a stronger,
     // immediate complement to its own ping/pong liveness probing.
     listen('onClose', 'close', () => {
+      if (session.state === 'closed') return
       // A session lives as long as its transport: once a transport that is finished (`state` is `'closed'`: a WebRTC
       // connection that closed does not come back) says it closed, the session is no longer active (`hasActiveSession`
       // and `sendTo` stop counting it). A transport that reports a drop and then redials itself (a wsh link) is not
       // finished, and neither is one that does not say: its session stays, as before.
-      if (session.state === 'active' && transportInstance.state === 'closed') {
+      if (transportInstance.state === 'closed') {
         session.state = 'closed'
         this.#sessions.delete(sessionId)
       }
       this.#emit('peer:transport-close', { pubKey, sessionId, transport: transportType })
     })
     listen('onError', 'error', (err) => {
+      if (session.state !== 'active') return
       this.#emit('peer:transport-error', { pubKey, sessionId, transport: transportType, error: err?.message || String(err) })
     })
 
