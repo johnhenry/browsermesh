@@ -931,7 +931,8 @@ founder for it.
   store is open and the link holds, and the event `cloud-storage:replicated` (`{ bucket, key, to }`) tells when a replica has the object:
   `store.on('cloud-storage:replicated', …)`. If the link breaks before that, the data is not sent again by itself; `put()` the object again.
 - **`get()` while the object is still being sent** to this peer works too: it takes each chunk as it arrives. It fails when a chunk is
-  missing and the other peers send nothing for 3 s (1.5 s if they have sent nothing since it asked), or much else but not this chunk.
+  missing and the peers with access to the bucket send nothing for 3 s (1.5 s if they have sent nothing since it asked), or much else
+  but not this chunk. After 30 s it gives a chunk up in any case.
 - **Keep the pod identity.** `createMeshNode()` makes a new one at each call unless you pass one, and after a reload `becomeAdmin()` then
   fails with "is not a current admin". Store it, and pass it to the node:
 

@@ -1456,6 +1456,14 @@ describe('CloudStorage: get() on a replica while the object is still being sent 
     })
   }
 
+  it('eight get() at once at 0.5 MB/s: all get their object', async (t) => {
+    const { alice, bob } = await sending(t, () => ({ bytesPerMs: 500 }))
+    const objects = Array.from({ length: 8 }, (_, i) => pattern(500_000).fill(i, 0, 1000))
+    await Promise.all(objects.map((data, i) => alice.put(`o${i}`, data)))
+    const got = await Promise.all(objects.map((_, i) => bob.get(`o${i}`, { manifestWaitMs: 10_000 })))
+    for (const [i, data] of objects.entries()) same(got[i], data)
+  })
+
   it('small messages that overtake the data: it gets the object too', async (t) => {
     const { alice, bob } = await sending(t, () => ({ bytesPerMs: 500, overtakeBytes: 60_000 }))
     const data = pattern(3_000_000)
