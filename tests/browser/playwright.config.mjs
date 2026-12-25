@@ -24,6 +24,8 @@ const projects = {
         firefoxUserPrefs: {
           'media.peerconnection.ice.obfuscate_host_addresses': false,
           'media.peerconnection.ice.loopback': true,
+          // What Firefox ships: storage partitioned by the top-level site. Playwright turns it off.
+          'network.cookie.cookieBehavior': 5,
         },
       },
     },

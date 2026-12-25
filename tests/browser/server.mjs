@@ -96,12 +96,14 @@ export async function buildImportMap() {
  * must be exact loopback origins of this test double. Every other page keeps
  * `frame-ancestors 'none'` and no `frame-src` (so `default-src 'none'` blocks frames).
  * Likewise `?worker-src=data` allows workers from `data:` URLs; no other page can start one.
+ * `?isolated=no` leaves out the two cross-origin isolation headers: with them Playwright does not see a frame of
+ * another site in Firefox.
  */
-const LOOPBACK_ORIGIN = /^http:\/\/127\.0\.0\.1:\d+$/
+const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/
 export function framing(search = '') {
   const params = new URLSearchParams(search)
   const origins = (name) => (params.get(name) ?? '').split(',').filter((o) => LOOPBACK_ORIGIN.test(o))
-  return { ancestors: origins('frame-ancestors'), src: origins('frame-src'), dataWorkers: params.get('worker-src') === 'data' }
+  return { ancestors: origins('frame-ancestors'), src: origins('frame-src'), dataWorkers: params.get('worker-src') === 'data', isolated: params.get('isolated') !== 'no' }
 }
 
 export const CSP = (nonce, { ancestors = [], src = [], dataWorkers = false } = {}) => [
@@ -120,8 +122,10 @@ export const CSP = (nonce, { ancestors = [], src = [], dataWorkers = false } = {
 function securityHeaders(nonce, frames = {}) {
   return {
     'Content-Security-Policy': CSP(nonce, frames),
-    'Cross-Origin-Opener-Policy': 'same-origin',
-    'Cross-Origin-Embedder-Policy': 'require-corp',
+    ...(frames.isolated === false ? {} : {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+    }),
     // A page that may be framed by another origin has to say it can be loaded there.
     'Cross-Origin-Resource-Policy': frames.ancestors?.length ? 'cross-origin' : 'same-origin',
     'X-Content-Type-Options': 'nosniff',

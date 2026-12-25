@@ -106,7 +106,9 @@ Locally you may point Playwright at a browser you already have with
   descriptor made in the test process and handed in as text) and `node.realm` holds the descriptor; without the option
   the realm package is never fetched. Joining a realm from a page is not covered yet (the later slices of #479).
 - `SharedWorkerRelayStrategy` with its default worker (`shared-worker.spec.mjs`): two pages of one origin end up on the
-  same `SharedWorker` and find each other; a page of another origin does not. These pages alone get `worker-src data:`.
+  same `SharedWorker` and find each other; a page of another origin does not, nor does a page of that origin embedded in
+  another site. Only these pages get `worker-src data:`; on a page without it `start()` rejects. Firefox runs with
+  partitioned storage (`network.cookie.cookieBehavior` 5, what it ships), which Playwright turns off.
 - Examples 01, 02 and 05 unmodified in a page (their own transports stay
   simulated).
 - The packages load and run under the strict policy above.
