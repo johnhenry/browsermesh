@@ -1095,6 +1095,9 @@ const CONNECTING_ANSWER_MS = 1000
 /** The same for an offer whose sender the signalling server vouched for, when the newer one has no such word (the peer may have changed servers). */
 const VERIFIED_ANSWER_MS = 3000
 
+/** `code` of the error with which a WebRTCTransport gives up because the answer it uses was probably not for its offer. */
+const TWO_ANSWERS = 'WEBRTC_TWO_ANSWERS'
+
 /** How long an offer (or a request for one) that came while connected is remembered, for a connection that turns out to be closing. */
 const REMEMBER_MS = 5000
 
@@ -1344,13 +1347,13 @@ export class HandshakeCoordinator {
     const endpointOpts = opts.endpoints || { webrtc: this.#iceOpts(opts) }
 
     const entry = { transport: null, connected: false }
-    entry.promise = (async () => {
+    const offerOnce = async (ms) => {
       const transport = await within(this.#transportFactory.negotiate(
         this.#localPodId,
         remotePodId,
         this.#signalingClient,
         endpointOpts,
-      ), timeout)
+      ), ms)
       entry.transport = transport
       this.#forgetWhenClosed(remotePodId, entry, transport)
 
@@ -1363,8 +1366,30 @@ export class HandshakeCoordinator {
       if (typeof transport.connect === 'function') {
         await transport.connect()
       }
-
-      return this.#connected(remotePodId, entry, transport, `Connected to ${remotePodId} via ${transport.type}`)
+      return transport
+    }
+    entry.promise = (async () => {
+      let attempt = offerOnce(timeout)
+      while (true) {
+        try {
+          const transport = await attempt
+          return this.#connected(remotePodId, entry, transport, `Connected to ${remotePodId} via ${transport.type}`)
+        } catch (err) {
+          // The answer in use belonged to another offer, for example one that this pod sent before its page was reloaded. An offer
+          // takes only one answer, so make a new one, in the time that is left.
+          const left = deadline - Date.now()
+          if (err?.code !== TWO_ANSWERS || left <= 0 || this.#signalingClient.connected === false) throw err
+          // The close of that transport has just taken this entry out. If somebody has dialled since, that dial goes on instead.
+          if (this.#peerConnections.has(remotePodId)) throw err
+          this.#onLog(2, `Offering to ${remotePodId} again: the answer was not for our offer`)
+          Object.assign(entry, { transport: null, answered: false })
+          this.#peerConnections.set(remotePodId, entry)
+          attempt = within(offerOnce(left), left).catch((e) => {
+            if (entry.transport) closeQuietly(entry.transport)
+            throw e
+          })
+        }
+      }
     })()
 
     this.#settlePeerConnection(remotePodId, entry)

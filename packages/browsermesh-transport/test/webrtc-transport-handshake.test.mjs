@@ -306,6 +306,7 @@ describe('WebRTCTransport: a handshake step that fails (#552)', () => {
       assert.equal(await outcome(connecting), 'pending')
       mock.timers.tick(1)
       assert.match((await outcome(connecting)).message, /two different answers and was given up/)
+      assert.equal((await outcome(connecting)).code, 'WEBRTC_TWO_ANSWERS')
       assert.equal(made.pcs.alice.closed, true)
       // Opens in time: it stays.
       ;({ connecting } = await dial([other, 'bob']))

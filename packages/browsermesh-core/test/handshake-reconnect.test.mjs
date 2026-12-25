@@ -15,7 +15,7 @@ const flush = async () => { for (let i = 0; i < 50; i++) await null }
 afterEach(() => mock.timers.reset())
 
 /** Two pods, and signalling that delivers at once. `drop(kind, n)` loses the n-th message of a kind. */
-function world({ drop = () => false, twice = false } = {}) {
+function world({ drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS' } = {}) {
   const pods = {}
   const counts = {}
   const sent = []
@@ -46,7 +46,16 @@ function world({ drop = () => false, twice = false } = {}) {
         const offer = { type: 'offer', sdp: sdpOf(++sdp) }
         const onAnswer = ({ answer }) => {
           if (this.state !== 'connecting') return
-          if (answer.to !== offer.sdp) return // an answer to another offer connects nothing
+          // The first answer is used. One to another offer connects nothing, and 2 s after the next one the transport gives up.
+          if (!this.used) this.used = answer
+          if (this.used.to !== offer.sdp) {
+            if (this.used === answer) return
+            setTimeout(() => {
+              this.abort(Object.assign(new Error('got two different answers'), { code }))
+              this.over(false)
+            }, 2000)
+            return
+          }
           clearTimeout(timer)
           answer.accept?.()
           opened()
@@ -501,5 +510,72 @@ describe('HandshakeCoordinator: which offer replaces another (#566)', () => {
     await flush()
     await later()
     assert.equal(answers(w).at(-1), sdpOf('good'))
+  })
+})
+
+describe('HandshakeCoordinator: the first answer belongs to another offer (#574)', () => {
+  const wrong = (w) => w.deliver(HI, LO, 'answer', { answer: { type: 'answer', to: 'the offer of the page before the reload' } })
+  const held = async (opts = {}, dialOpts) => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const w = world({ ...opts, drop: (kind, n) => kind === 'answer' && n === 1 })
+    const dial = w.lo.coord.connectToPeer(HI, dialOpts)
+    dial.catch(() => {})
+    await flush()
+    const first = w.sent.find((m) => m.kind === 'answer').data
+    wrong(w)
+    await flush()
+    w.deliver(HI, LO, 'answer', first) // the right one, too late
+    await flush()
+    return { w, dial }
+  }
+
+  it('the same dial offers again and connects, and there is one connection', async () => {
+    const { w, dial } = await held()
+    mock.timers.tick(1999)
+    await flush()
+    assert.equal(w.lo.made.length, 1)
+    const joined = w.lo.coord.connectToPeer(HI)
+    mock.timers.tick(1)
+    await flush()
+    assert.equal(w.lo.made.length, 2)
+    mock.timers.tick(1000) // the other side gives the first offer its time
+    await flush()
+    const { transport } = await dial
+    assert.equal(transport, w.lo.made[1])
+    assert.equal(transport.state, 'connected')
+    assert.equal(await joined, await dial)
+    assert.equal(await w.lo.coord.connectToPeer(HI), await dial)
+    assert.deepEqual([w.lo.connected.length, w.lo.live().length, w.hi.live().length], [1, 1, 1])
+    await transport.close()
+    await w.hi.live()[0]?.close()
+    assert.notEqual((await w.lo.coord.connectToPeer(HI)).transport, transport, 'a close is noticed as ever')
+  })
+
+  it('not when the time of the dial is over, signalling is closed, or the transport does not say why it gave up', async () => {
+    for (const [opts, dialOpts, before] of [
+      [{}, { timeout: 1500 }, () => {}],
+      [{}, {}, (w) => { w.lo.signalingClient.connected = false }],
+      [{ code: null }, {}, () => {}],
+    ]) {
+      const { w, dial } = await held(opts, dialOpts)
+      before(w)
+      mock.timers.tick(2000)
+      await flush()
+      await assert.rejects(dial, /two different answers/)
+      assert.equal(w.lo.made.length, 1)
+      mock.timers.reset()
+    }
+  })
+
+  it('the new offer has the time that is left: then the dial fails, and nothing stays open', async () => {
+    const { w, dial } = await held({}, { timeout: 5000 })
+    w.hi.refuse = () => true
+    await Promise.all(w.hi.made.map((t) => t.close()))
+    mock.timers.tick(2000)
+    await flush()
+    mock.timers.tick(3000)
+    await flush()
+    await assert.rejects(dial, /timeout/)
+    assert.deepEqual([w.lo.made.length, w.lo.live().length], [2, 0])
   })
 })

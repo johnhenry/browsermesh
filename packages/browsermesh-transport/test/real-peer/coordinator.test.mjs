@@ -190,7 +190,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     assert.deepEqual(seen, { hi: { local: true }, lo: { local: false } })
   })
 
-  it('an answer to an earlier offer comes before the right one: the dial fails after 2 s, and the next one connects (#566)', async () => {
+  it('an answer to an earlier offer comes before the right one: the dial offers again after 2 s and connects (#566, #574)', async () => {
     let old = null
     const p = pair({ route: (kind, n, deliver) => {
       if (kind !== 'answer') return deliver()
@@ -203,10 +203,10 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     await p.lo.pcs[0].close() // the side that offered gives up
     await assert.rejects(gaveUp)
     const t0 = Date.now()
-    await assert.rejects(p.lo.coord.connectToPeer(HI), /two different answers/)
     await p.lo.coord.connectToPeer(HI)
     assert.ok(Date.now() - t0 < 5000, `connected ${Date.now() - t0} ms after the second dial`)
     await talk(p)
+    assert.deepEqual([p.lo.pcs.length, p.lo.open(), p.hi.open()], [3, 1, 1])
   })
 
   it('the first answer is lost: the first dial times out, the next one connects, from either side (#559)', { timeout: 60_000 }, async () => {
