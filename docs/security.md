@@ -84,7 +84,7 @@ hand-written.
 | --- | --- | --- | --- | --- | --- |
 | `browsermesh-apps` | yes | `.` `./compat` `./mesh-rpc` `./mesh-channel` `./protocol-channel` `./protocol-stream` `./protocol-roots` `./channel-advertisement` `./mesh-fetch` `./mesh-service` `./lean-node` `./peer-registry` | yes | yes | yes |
 | `browsermesh-core` | yes | `.` `./compat` | yes | yes | yes |
-| `browsermesh-discovery` | yes | `.` | yes | no | no |
+| `browsermesh-discovery` | yes | `.` | yes | no | yes |
 | `browsermesh-egress` | yes | `.` `./browser` `./node` | yes | yes | yes |
 | `browsermesh-embed` | yes | `.` | yes | no | no |
 | `browsermesh-ingress` | yes | `.` `./node` | yes | yes | yes |

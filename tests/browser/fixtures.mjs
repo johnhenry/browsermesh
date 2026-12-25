@@ -91,15 +91,15 @@ export const POD_IDS = Object.freeze({ a: `podAlice${'A'.repeat(35)}`, b: `podBo
 /**
  * Two pages, each in its own browser context, connected by a real WebRTC data
  * channel through the local signalling server. Resolves when both ends report
- * the channel open.
+ * the channel open. `register` is added to the first page's `rtcRegister` options.
  */
-export async function connectRtc(open, origin, ids = { a: 'pod-alice', b: 'pod-bob' }) {
+export async function connectRtc(open, origin, ids = { a: 'pod-alice', b: 'pod-bob' }, register = {}) {
   // (wsh's caller identity is strict about what names a key: the specs that go through it pass `POD_IDS`, 43 canonical base64url characters.)
   const alice = await open(origin, { isolated: true })
   const bob = await open(origin, { isolated: true })
   await exposeHostCandidates(alice)
   await exposeHostCandidates(bob)
-  await alice.evaluate((i) => window.bm.rtcRegister({ local: i.a, remote: i.b }), ids)
+  await alice.evaluate((i) => window.bm.rtcRegister(i), { ...register, local: ids.a, remote: ids.b })
   await bob.evaluate((i) => window.bm.rtcRegister({ local: i.b, remote: i.a }), ids)
   await alice.evaluate(() => window.bm.rtcOffer())
   await until(alice, () => window.bm.rtcOpen())
