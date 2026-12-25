@@ -278,6 +278,31 @@ const bm = {
     st.signal({ kind: 'offer', description: offer, renegotiation: true })
   },
   rtcOpen() { return !!bm.rtc?.conn?.isOpen },
+  /** From here on, keep every RTCPeerConnection this page makes, for `rtcReport`. */
+  rtcMade: null,
+  rtcWatch() {
+    if (bm.rtcMade) return
+    bm.rtcMade = []
+    const Native = globalThis.RTCPeerConnection
+    globalThis.RTCPeerConnection = class RTCPeerConnection extends Native {
+      constructor(...args) { super(...args); bm.rtcMade.push(this) }
+    }
+  },
+  /** How far each connection got: its states, and from `getStats` the DTLS state and the candidates and pairs. */
+  async rtcReport() {
+    const connections = await Promise.all((bm.rtcMade ?? []).map(async (pc) => {
+      const stats = [...(await pc.getStats().catch(() => new Map())).values()]
+      const candidate = (c) => `${c.protocol} ${c.address}:${c.port} ${c.candidateType}`
+      return {
+        connection: pc.connectionState, ice: pc.iceConnectionState, gathering: pc.iceGatheringState, signaling: pc.signalingState,
+        dtls: stats.filter((s) => s.type === 'transport').map((s) => s.dtlsState),
+        local: stats.filter((s) => s.type === 'local-candidate').map(candidate),
+        remote: stats.filter((s) => s.type === 'remote-candidate').map(candidate),
+        pairs: stats.filter((s) => s.type === 'candidate-pair').map((s) => ({ state: s.state, nominated: s.nominated, sent: s.bytesSent, received: s.bytesReceived })),
+      }
+    }))
+    return { events: bm.rtc?.events, refusals: bm.rtc?.refusals, connections }
+  },
   rtcStatus() {
     const c = bm.rtc.conn
     return {
