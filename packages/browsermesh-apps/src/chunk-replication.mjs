@@ -634,11 +634,12 @@ export function createChunkReplicationService({
         /** @type {Map<string, string>} replica -> why it does not have the object */
         const reasons = new Map(targets.map((target) => [target, `not confirmed within ${replicationTimeoutMs}ms, and still being sent`]))
         const replicateTo = async (target) => {
-          const [listed] = await Promise.all([
-            entryStored ? entryStored(target, key, timestamp) : { ok: true },
-            pushTo(target, cids, requestId),
-          ])
-          if (!listed.ok) throw new Error(listed.reason)
+          const listed = async () => {
+            const res = entryStored ? await entryStored(target, key, timestamp) : { ok: true }
+            if (!res.ok) throw new Error(res.reason)
+          }
+          // If the entry is not stored the answer is known, and the data is still sent.
+          await Promise.all([listed(), pushTo(target, cids, requestId)])
           complete.push(target)
           ctx.emit('chunk-replication:object-replicated', { bucketId, key, cids, to: target })
         }

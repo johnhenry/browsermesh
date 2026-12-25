@@ -517,7 +517,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
        * @returns {Promise<boolean>} `false` if a page was not answered by a peer that does answer.
        */
       async function sendList(pubKey, target) {
-        const stopped = () => closed || targets.get(pubKey) !== target
+        const stopped = () => closed || targets.get(pubKey) !== target || !mayHaveList(pubKey, target)
         const snapshot = await cloudStorageBackend.getManifestSnapshot()
         const entries = Object.entries(snapshot.entries)
           .filter(([key, reg]) => reg.nodeId === peerNode.podId && target.confirmed.get(key) !== reg.timestamp)
@@ -597,12 +597,14 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
 
       /**
        * Send `key` (as written at `timestamp`) to `pubKey` if it does not
-       * have it, and wait until it has stored it. Does not reject. See
-       * `mayHaveList()` for the peers that are sent nothing.
+       * have it, and wait until it has stored it. Does not reject. A peer
+       * that is not watched is sent nothing: it gets the list from the peer
+       * that granted it access.
        * @returns {Promise<{ok: true}|{ok: false, reason: string}>}
        */
-      function stored(pubKey, key, timestamp) {
-        const target = targetFor(pubKey)
+      async function stored(pubKey, key, timestamp) {
+        const target = targets.get(pubKey)
+        if (!target?.watched) return { ok: false, reason: 'a replica gets entries of the object list only from the peer that designated it' }
         const result = new Promise((resolve) => {
           const want = { key, timestamp, settle: (answer) => { target.wanted.delete(want); resolve(answer) } }
           target.wanted.add(want)
@@ -637,24 +639,21 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       }
 
       function retry(pubKey, target) {
+        if (target.timer) return // a change came while this waits: the wait does not grow with every change
         later(pubKey, target, target.retryMs)
         target.retryMs = Math.min(target.retryMs * 2, MAX_RETRY_MS)
       }
 
       /**
-       * A peer that is not watched gets the list for `stored()` only, and only
-       * with read access of its own: one whose access was revoked, except
-       * `replica`, may still have the bucket's key.
+       * Checked before every page. A peer that is not watched gets the list
+       * only from `syncWith()`, and only with read access.
        */
       function mayHaveList(pubKey, target) {
         return target.watched || ctx.registry.checkAccess(pubKey, resource, 'read').allowed
       }
 
       function broadcast(pubKey, target) {
-        if (!mayHaveList(pubKey, target)) {
-          for (const want of target.wanted) want.settle({ ok: false, reason: 'the peer has no read access, so it is not sent the object list' })
-          return
-        }
+        if (!mayHaveList(pubKey, target)) return
         const wait = target.notBefore - Date.now()
         if (wait > 0) return later(pubKey, target, wait)
         send(pubKey, target).catch((err) => {
@@ -688,7 +687,8 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         /**
          * Send this bucket's current manifest state to one peer. Safe to call
          * repeatedly -- CRDT merge on the receiving end is idempotent.
-         * Rejects if it cannot be sent.
+         * Rejects if it cannot be sent. A peer that is not watched needs
+         * read access; without it: `code: 'MANIFEST_SYNC_NO_ACCESS'`.
          * @param {string} pubKey
          * @param {object} [opts]
          * @param {boolean} [opts.missingOnly] - Leave out what `pubKey` has confirmed.
@@ -696,6 +696,10 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
          */
         async syncWith(pubKey, { missingOnly = false } = {}) {
           const target = targetFor(pubKey)
+          if (!mayHaveList(pubKey, target)) {
+            targets.delete(pubKey)
+            throw Object.assign(new Error('manifest-sync: the peer has no read access, so it is not sent the object list'), { code: 'MANIFEST_SYNC_NO_ACCESS' })
+          }
           if (!missingOnly) target.confirmed.clear()
           await send(pubKey, target)
         },

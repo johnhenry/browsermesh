@@ -1515,27 +1515,23 @@ describe('CloudStorage: "replicated" means that the replica has the data and fin
     assert.equal(await b.list().then((l) => l.length >= 0), true)
   })
 
-  it('a replica whose read access was revoked is not sent new objects, by no writer', async (t) => {
-    const { alice, bob, a, b, bus } = await withReplica(t)
+  it('a writer that did not designate the replica: local-only, at once, with a reason, and the replica is sent no entry', async (t) => {
+    const lists = []
+    const { alice, bob, a, bus } = await withReplica(t, {
+      bytesPerMs: 1000,
+      onSend: ({ to, data: msg }) => { if (msg.payload?.crdt) lists.push([to, Object.keys(msg.payload.crdt.entries)]) },
+    })
     const carol = await createPeer('carol')
     for (const peer of [alice, bob]) { markConnected(carol, peer); markConnected(peer, carol) }
     const c = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(carol), dbName: freshDbName('found-c') })
     t.after(() => c.close())
     await a.grant(carol.podId, ['read', 'write', 'list'])
-    await a.grant(bob.podId, ['read']) // bob gets the log
-    // A writer that did not make the grants itself: its objects reach the replica as well.
-    assert.deepEqual((await c.put('by-carol', 'x')).replicatedTo, [bob.podId])
-    assert.equal(dec.decode(await b.get('by-carol')), 'x')
-
-    await a.revoke(bob.podId, ['read', 'write', 'list'])
-    await a.grant(carol.podId, ['read']) // carol gets the log
-    await waitFor(() => !carol.registry.checkAccess(bob.podId, `s3:${BUCKET}`, 'read').allowed, 4000, 'carol to know of the revocation')
-    for (const [name, store] of [['alice', a], ['carol', c]]) {
-      const res = await store.put(`later-${name}`, 'secret')
-      assert.equal(res.durability, 'local-only', name)
-      assert.match(res.reason, /no read access/)
-      await assert.rejects(b.get(`later-${name}`, { manifestWaitMs: 300 }), CloudStorageNotFoundError)
-    }
+    const from = Date.now()
+    const res = await c.put('by-carol', data(3_000_000)) // needs 4 seconds
+    assert.ok(Date.now() - from < 1500, 'does not wait for the data')
+    assert.equal(res.durability, 'local-only')
+    assert.match(res.reason, /only from the peer that designated it/)
+    assert.ok(!lists.some(([to, keys]) => to === bob.podId && keys.includes('by-carol')))
   })
 
   it('puts share the limit of chunks on the way, all arrive over a slow link, and the event tells when', async (t) => {

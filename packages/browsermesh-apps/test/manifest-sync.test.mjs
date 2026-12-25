@@ -486,6 +486,7 @@ describe('manifest-sync: a list larger than one message', () => {
     const alice = await createPeer('alice')
     const bob = await createPeer('bob')
     if (granted) bob.registry.grantCapabilities(alice.podId, [`${RESOURCE}:write`])
+    alice.registry.grantCapabilities(bob.podId, [`${RESOURCE}:read`])
     const { nodeA, nodeB } = wireNodes(alice, bob)
     const sent = []
     const link = { up: true, breakAfter: Infinity, sent }
@@ -557,6 +558,28 @@ describe('manifest-sync: a list larger than one message', () => {
     link.breakAfter = Infinity
     await waitFor(async () => Object.values((await backendB.getManifestSnapshot()).entries).filter((e) => e.timestamp === 1).length >= 3001, 5000, 'the rest, without another write')
     assert.equal((await keysOf(backendB)).length, 3001)
+  })
+
+  it('checks access before every page', async (t) => {
+    const { a, alice, bob, link } = await setup(t, (id) => many(id, 5000))
+    const { checkAccess } = alice.registry
+    alice.registry.checkAccess = (...args) => (link.sent.length < 2 ? checkAccess.apply(alice.registry, args) : { allowed: false })
+    await a.api.syncWith(bob.podId)
+    assert.equal(link.sent.length, 2)
+    await assert.rejects(a.api.syncWith(bob.podId), { code: 'MANIFEST_SYNC_NO_ACCESS' })
+    assert.equal(link.sent.length, 2)
+  })
+
+  it('changes while the link is down do not make the wait longer', async (t) => {
+    const { a, alice, bob, backendA, backendB, link } = await setup(t, (id) => many(id, 1))
+    a.api.watch(bob.podId)
+    link.up = false
+    for (let i = 0; i < 8; i++) {
+      await backendA.mergeManifestEntries({ entries: { [`new-${i}`]: entry(alice.podId) } })
+      await a.api.syncWith(bob.podId, { missingOnly: true }).catch(() => {})
+    }
+    link.up = true
+    await waitFor(async () => (await keysOf(backendB)).length === 9, 2500, 'the list, after the first wait of a second')
   })
 
   it('pages of two versions of the list, in any order, end in the newer one', async (t) => {

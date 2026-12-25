@@ -939,8 +939,10 @@ founder for it.
   must not be lost.
 - **`durability: 'replicated'`** means that a replica has confirmed the data and has the object in its list, so it can find it. This works
   for objects of every allowed size since the release after 0.31.0, on both peers: a replica with 0.31.0 or earlier does not confirm the
-  list, so the answer is `'local-only'`, also if it got everything. A replica also needs `read` access for objects that
-  another peer than the one that designated it stores. `reason` says why an answer is `'local-only'`.
+  list, so the answer is `'local-only'`, also if it got everything. A replica gets entries of the list only from the peer that
+  designated it: a `put()` on any other peer sends it the data, and answers `'local-only'`. `reason` says why.
+- **After a lost link** the list is sent again after 1 s, then after 2 s, 4 s and so on, at most 30 s apart. So a peer can lack the last
+  changes for up to 30 s after the link is back, or until the next `put()` or `delete()`.
 - **`put()` waits 2 s for a replica.** On a slow link it can answer `'local-only'` before all is sent. The rest is still sent while the
   store is open and the link holds, and the event `cloud-storage:replicated` (`{ bucket, key, to }`) tells when a replica has the object:
   `store.on('cloud-storage:replicated', …)`. If the link breaks before that, the data is not sent again by itself; `put()` the object again.
