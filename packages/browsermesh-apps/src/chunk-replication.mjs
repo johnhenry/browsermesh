@@ -55,9 +55,10 @@
  *     Any other peer gets an `error` answer at once if the send fails.
  *   - `replicatePut()` has at most `PUSH_WINDOW` chunks on the way to a peer,
  *     so that a large object does not overflow the send buffer of a link (4 MiB
- *     on a wsh link, 16 MiB in Chromium). A target whose send fails, or that
- *     acknowledges nothing for `replicationTimeoutMs`, is given up. If `put()`
- *     has answered before all is sent, the rest is still sent.
+ *     on a wsh link, 16 MiB in Chromium). All puts share that limit and take
+ *     turns. If `put()` has answered before all is sent, the rest is still
+ *     sent. A target whose send fails, or that acknowledges nothing for
+ *     `STALL_MS`, is given up for that object.
  *   - Con: base64 inflates the wire size by ~33%.
  *   - This is fine as a v1: none of the OTHER phases' contracts (the
  *     durability flag's shape, the manifest CRDT, the GrantLog) depend on
@@ -147,8 +148,9 @@
  * (`replicationTimeoutMs`, default 2000ms -- see the constant's own doc
  * comment for the reasoning) bounds how long `put()`'s response is ever
  * delayed. `durability` is `'replicated'` if `replicatedTo` (peers that
- * fully acknowledged EVERY chunk of this write) is non-empty, `'local-only'`
- * otherwise -- including the case where there are zero currently-connected
+ * fully acknowledged EVERY chunk of this write AND confirmed the object's
+ * entry in their list, see `entryStored`) is non-empty, `'local-only'`
+ * otherwise, with a `reason` -- including the case where there are zero currently-connected
  * `replica`-scoped peers at all, which returns immediately without waiting
  * out the timeout (nothing to wait for).
  *
@@ -182,12 +184,14 @@
  * ---------------------------------------------------------------------------
  * Observability events (`ctx.emit()`, Phase 1 of the mesh-KV-and-
  * observability plan -- see `mesh-service.mjs`'s module doc comment for the
- * full convention this follows). Four curated events, not a mechanical
+ * full convention this follows). Five curated events, not a mechanical
  * conversion of this file's `onLog` calls:
  *
  *   - `chunk-replication:chunk-replicated` `{bucketId, cids, replicatedTo}`
  *     -- one `replicatePut()` call finished with `durability: 'replicated'`
- *     (at least one designated replica fully acknowledged every pushed cid).
+ *     (at least one designated replica has the whole object, in time).
+ *   - `chunk-replication:object-replicated` `{bucketId, key, cids, to}` -- one
+ *     replica has the whole object, also after `put()` has answered.
  *   - `chunk-replication:read-repair` `{bucketId, cid, from}` -- a missing
  *     chunk was successfully fetched from a peer via lazy pull
  *     (`fetchChunk()`), the mechanism `syncMissingChunks()`/a `get()` miss
@@ -266,8 +270,14 @@ const MAX_WHOLE_CHUNK_BYTES = STORED_CHUNK_BYTES + SEAL_BYTES
 /** Most parts one chunk is accepted in. A chunk of an earlier release needs 2. */
 const MAX_PARTS = 16
 
-/** Chunks on the way to one replica, sent and not yet acknowledged. */
+/** Chunks on the way to one replica, sent and not yet acknowledged, of all puts together. */
 const PUSH_WINDOW = 8
+
+/** A replica that acknowledges nothing for this long is given up. `put()` does not wait for it. */
+const STALL_MS = 30_000
+
+/** A chunk is lost when this many that were sent after it, or with it, are acknowledged and it is not. */
+const LOST_AFTER = 4 * PUSH_WINDOW
 
 /** @param {string} bucketId @returns {string} The scope-grammar resource string GrantLog/PeerRegistry expect (`s3:<bucketId>`). */
 function resourceFor(bucketId) {
@@ -294,6 +304,11 @@ function resourceFor(bucketId) {
  *   `setReplicationHook()`/`getManifestSnapshot()` (Phase G's own additions
  *   plus Phase F's manifest-snapshot surface).
  * @param {string} [opts.envelopeType='chunk-replication']
+ * @param {(peer: string, key: string, timestamp: number) => Promise<{ok: boolean, reason?: string}>} [opts.entryStored]
+ *   Waits until `peer` has the object in its list (`stored()` of
+ *   `createManifestSyncService()`'s API). A replica counts only then: without
+ *   the entry it holds chunks that it cannot find. Without this option, the
+ *   chunks alone count.
  * @param {number} [opts.replicationTimeoutMs=2000] - See `DEFAULT_REPLICATION_TIMEOUT_MS`'s doc comment.
  * @param {number} [opts.haveQueryTimeoutMs=1500] - See `DEFAULT_HAVE_QUERY_TIMEOUT_MS`'s doc comment.
  * @param {number} [opts.fetchTimeoutMs=3000] - See `DEFAULT_FETCH_TIMEOUT_MS`'s doc comment.
@@ -307,6 +322,7 @@ export function createChunkReplicationService({
   replicationTimeoutMs = DEFAULT_REPLICATION_TIMEOUT_MS,
   haveQueryTimeoutMs = DEFAULT_HAVE_QUERY_TIMEOUT_MS,
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  entryStored,
   onLog,
 } = {}) {
   if (!bucketId || typeof bucketId !== 'string') {
@@ -331,10 +347,11 @@ export function createChunkReplicationService({
       const nextRequestId = randomRequestId
 
       /**
-       * @type {Map<string, Map<string, {unacked: Set<string>, wake: () => void}>>}
-       * requestId -> replica -> the chunks on the way to it, see `pushTo()`.
+       * @type {Map<string, {inFlight: Map<string, number>, sending: Promise<void>, users: number, acks: number, lastSign: number, wake: Set<() => void>}>}
+       * replica -> the chunks on the way to it (with the number of `acks` when
+       * each was sent), see `pushTo()`.
        */
-      const pendingReplications = new Map()
+      const lanes = new Map()
       let detached = false
 
       /**
@@ -413,8 +430,11 @@ export function createChunkReplicationService({
 
       /** @param {string} fromPubKey @param {object} msg */
       function handleReplicateAck(fromPubKey, msg) {
-        const push = pendingReplications.get(msg.requestId)?.get(fromPubKey)
-        if (push?.unacked.delete(msg.cid)) push.wake()
+        const lane = lanes.get(fromPubKey)
+        if (!lane?.inFlight.delete(`${msg.requestId}/${msg.cid}`)) return
+        lane.lastSign = Date.now()
+        lane.acks += 1
+        wake(lane)
       }
 
       // -----------------------------------------------------------------
@@ -524,71 +544,119 @@ export function createChunkReplicationService({
       // Eager push -- the replication hook CloudStorageBackend.put() awaits.
       // -----------------------------------------------------------------
 
-      /**
-       * Send `cids` to one replica, `PUSH_WINDOW` at a time.
-       * @param {string} target
-       * @param {string[]} cids
-       * @param {string} requestId
-       * @param {Map<string, {unacked: Set<string>, wake: () => void}>} pushes
-       * @returns {Promise<void>} Once it has acknowledged every one.
-       * @throws {Error} At the first one that cannot be sent, or when it acknowledges nothing for `replicationTimeoutMs`.
-       */
-      async function pushTo(target, cids, requestId, pushes) {
-        const push = { unacked: new Set(), wake() {} }
-        pushes.set(target, push)
-        const roomFor = async (max) => {
-          while (push.unacked.size > max) {
-            const before = push.unacked.size
-            let timer
-            await new Promise((resolve) => { push.wake = resolve; timer = setTimeout(resolve, replicationTimeoutMs) })
-            clearTimeout(timer)
-            if (detached) throw new Error('the store was closed')
-            if (push.unacked.size === before) throw new Error(`no acknowledgement within ${replicationTimeoutMs}ms`)
-          }
+      /** The lane to a replica: one for all puts, so that they share `PUSH_WINDOW`. */
+      function laneFor(target) {
+        let lane = lanes.get(target)
+        if (!lane) {
+          lane = { inFlight: new Map(), sending: Promise.resolve(), users: 0, acks: 0, lastSign: 0, wake: new Set() }
+          lanes.set(target, lane)
         }
-        for (const cid of cids) {
-          await roomFor(PUSH_WINDOW - 1)
-          const bytes = await cloudStorageBackend.getChunkRaw(cid)
-          if (detached) throw new Error('the store was closed')
-          if (!bytes) throw new Error(`chunk ${cid} is not held here`)
-          push.unacked.add(cid)
-          await ctx.sendTo(target, envelopeType, { bucketId, kind: 'chunk-push', requestId, cid, data: toBase64(bytes) }, { channel: 'bulk' })
-        }
-        await roomFor(0)
+        return lane
+      }
+
+      function wake(lane) {
+        for (const resolve of lane.wake) resolve()
+        lane.wake.clear()
       }
 
       /**
-       * @param {{key: string, entry: {chunks: Array<{cid: string, iv: string}>}}} info
-       * @returns {Promise<{durability: 'local-only'|'replicated', replicatedTo: string[]}>}
+       * Wait until `ready()`. Throws if the replica acknowledges nothing at
+       * all for `STALL_MS`, or many later chunks but not one of `mine`.
        */
-      async function replicatePut({ entry }) {
+      async function until(lane, mine, ready) {
+        while (!ready()) {
+          if (mine.some((id) => lane.acks - lane.inFlight.get(id) >= LOST_AFTER)) throw new Error('a chunk was not acknowledged')
+          const left = lane.lastSign + STALL_MS - Date.now()
+          if (left <= 0) throw new Error(`no acknowledgement within ${STALL_MS}ms`)
+          let timer
+          await new Promise((resolve) => { lane.wake.add(resolve); timer = setTimeout(resolve, left) })
+          clearTimeout(timer)
+          if (detached) throw new Error('the store was closed')
+        }
+      }
+
+      /**
+       * Send `cids` to one replica. Puts take turns, and at most `PUSH_WINDOW`
+       * chunks are on the way to a replica, whichever put they belong to.
+       * @param {string} target
+       * @param {string[]} cids
+       * @param {string} requestId
+       * @returns {Promise<void>} Once it has acknowledged every one.
+       * @throws {Error} At the first one that cannot be sent, or when the replica acknowledges nothing for `STALL_MS`.
+       */
+      async function pushTo(target, cids, requestId) {
+        const lane = laneFor(target)
+        lane.users += 1
+        const mine = cids.map((cid) => `${requestId}/${cid}`)
+        try {
+          const sending = lane.sending.then(async () => {
+            for (const [i, cid] of cids.entries()) {
+              await until(lane, mine, () => lane.inFlight.size < PUSH_WINDOW)
+              const bytes = await cloudStorageBackend.getChunkRaw(cid)
+              if (detached) throw new Error('the store was closed')
+              if (!bytes) throw new Error(`chunk ${cid} is not held here`)
+              // It may have waited for its turn for a while.
+              if (!ctx.registry.checkAccess(target, resource, 'replica').allowed) throw new Error('the peer is not a replica any more')
+              if (lane.inFlight.size === 0) lane.lastSign = Date.now()
+              lane.inFlight.set(mine[i], lane.acks)
+              await ctx.sendTo(target, envelopeType, { bucketId, kind: 'chunk-push', requestId, cid, data: toBase64(bytes) }, { channel: 'bulk' })
+            }
+          })
+          lane.sending = sending.catch(() => {})
+          await sending
+          await until(lane, mine, () => !mine.some((id) => lane.inFlight.has(id)))
+        } finally {
+          for (const id of mine) lane.inFlight.delete(id)
+          wake(lane)
+          lane.users -= 1
+          if (lane.users === 0) lanes.delete(target)
+        }
+      }
+
+      /**
+       * @param {{key: string, entry: {chunks: Array<{cid: string, iv: string}>}, timestamp: number}} info
+       * @returns {Promise<{durability: 'local-only'|'replicated', replicatedTo: string[], reason?: string}>}
+       */
+      async function replicatePut({ key, entry, timestamp }) {
         const targets = connectedPeersWithAccess('replica')
         const cids = [...new Set((entry?.chunks || []).map((c) => c?.cid).filter(Boolean))]
-        if (targets.length === 0 || cids.length === 0) {
-          return { durability: 'local-only', replicatedTo: [] }
+        if (targets.length === 0) {
+          return { durability: 'local-only', replicatedTo: [], reason: 'no replica is connected' }
         }
 
         const requestId = nextRequestId()
-        const pushes = new Map()
-        pendingReplications.set(requestId, pushes)
-        const fullyAcked = []
-        const all = Promise.all(targets.map((target) => pushTo(target, cids, requestId, pushes).then(
-          () => { fullyAcked.push(target) },
-          (err) => { log('chunk-replication:push-failed', { bucketId, to: target, error: err?.message || String(err) }) },
-        ))).then(() => { pendingReplications.delete(requestId) })
+        const complete = []
+        /** @type {Map<string, string>} replica -> why it does not have the object */
+        const reasons = new Map(targets.map((target) => [target, `not confirmed within ${replicationTimeoutMs}ms, and still being sent`]))
+        const replicateTo = async (target) => {
+          const listed = async () => {
+            const res = entryStored ? await entryStored(target, key, timestamp) : { ok: true }
+            if (!res.ok) throw new Error(res.reason)
+          }
+          // If the entry is not stored the answer is known, and the data is still sent.
+          await Promise.all([listed(), pushTo(target, cids, requestId)])
+          complete.push(target)
+          ctx.emit('chunk-replication:object-replicated', { bucketId, key, cids, to: target })
+        }
+        const all = Promise.all(targets.map((target) => replicateTo(target).catch((err) => {
+          const reason = err?.message || String(err)
+          reasons.set(target, reason)
+          log('chunk-replication:push-failed', { bucketId, to: target, key, error: reason })
+        })))
 
         let timer
         await Promise.race([all, new Promise((resolve) => { timer = setTimeout(resolve, replicationTimeoutMs) })])
         clearTimeout(timer)
 
-        const replicatedTo = [...fullyAcked] // what is acknowledged later does not count
+        const replicatedTo = [...complete] // what is complete later does not count
         if (replicatedTo.length > 0) {
           ctx.emit('chunk-replication:chunk-replicated', { bucketId, cids, replicatedTo })
+          return { durability: 'replicated', replicatedTo }
         }
-
         return {
-          durability: replicatedTo.length > 0 ? 'replicated' : 'local-only',
+          durability: 'local-only',
           replicatedTo,
+          reason: targets.map((target) => `${target}: ${reasons.get(target)}`).join('; '),
         }
       }
 
@@ -769,8 +837,7 @@ export function createChunkReplicationService({
           cloudStorageBackend.setReplicationHook(null)
 
           detached = true
-          for (const targets of pendingReplications.values()) for (const push of targets.values()) push.wake()
-          pendingReplications.clear()
+          for (const lane of lanes.values()) wake(lane)
           for (const query of [...pendingHaveQueries.values()]) query.end()
           for (const p of pendingFetches.values()) {
             clearTimeout(p.timer)

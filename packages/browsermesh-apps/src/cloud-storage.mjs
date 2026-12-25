@@ -245,6 +245,9 @@
  * ("this bucket had a write", not "chunk X was pushed to peer Y"):
  *
  *   - `cloud-storage:put-completed` `{bucket, key, size, durability}`
+ *   - `cloud-storage:replicated` `{bucket, key, to}` -- the replica `to` now has all of
+ *     an object that was put here, and finds it. Also when `put()` has answered
+ *     `'local-only'` before that.
  *   - `cloud-storage:get-completed` `{bucket, key}`
  *   - `cloud-storage:delete-completed` `{bucket, key}`
  *   - `cloud-storage:admin-bootstrapped` `{bucket}` -- `becomeAdmin()` finished.
@@ -593,10 +596,13 @@ export class CloudStorage {
     const chunkReplicationHandle = attachService(node, network, createChunkReplicationService({
       bucketId: bucket,
       cloudStorageBackend: this.#backend,
+      entryStored: manifestSyncHandle.api.stored,
       onLog: this.#onLog,
     }))
     this.#chunkReplicationApi = chunkReplicationHandle.api
-
+    chunkReplicationHandle.on('chunk-replication:object-replicated', ({ key, to }) => {
+      this.#events.emit('cloud-storage:replicated', { bucket, key, to })
+    })
 
     // A peer asks for the bucket key once its own copy of the grant log has
     // replayed the grant that admits it, and the key is sent in answer. So
@@ -770,7 +776,9 @@ export class CloudStorage {
    * this resolves (Phase G's durability contract) -- `durability`/
    * `replicatedTo` report whether it was ALSO pushed to connected,
    * admin-designated replica peers in time, never whether the local write
-   * itself succeeded.
+   * itself succeeded. A replica counts once it has the data and the object in
+   * its list. If that happens after `put()` has answered, the event
+   * `cloud-storage:replicated` says so.
    *
    * On a peer that did not create the bucket and has not been sent its key
    * yet, this waits for the key first and stores nothing if it does not come
@@ -782,7 +790,8 @@ export class CloudStorage {
    * @param {string} [opts.contentType]
    * @param {object} [opts.metadata]
    * @param {number} [opts.manifestWaitMs] - Overrides the constructor default for this call only.
-   * @returns {Promise<{stored: true, key: string, size: number, durability: 'local-only'|'replicated', replicatedTo: string[]}>}
+   * @returns {Promise<{stored: true, key: string, size: number, durability: 'local-only'|'replicated', replicatedTo: string[], reason?: string}>}
+   *   `reason`: why no replica is known to have it, as a text for people.
    * @throws {Error} `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` if the bucket key was not delivered in time.
    * @throws {Error} `code: 'CLOUD_STORAGE_TOO_LARGE'` if the object is too large (12 MiB, less its key, content type and metadata);
    *   nothing is stored.
@@ -838,6 +847,7 @@ export class CloudStorage {
       size: res.size,
       durability,
       replicatedTo: Array.isArray(res.replicatedTo) ? res.replicatedTo : [],
+      ...(durability === 'local-only' && res.reason ? { reason: res.reason } : {}),
     }
   }
 
@@ -1080,7 +1090,12 @@ export class CloudStorage {
     // without needing an acknowledgement protocol this phase doesn't have.
     for (const delayMs of [0, 20, 150]) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
-      await this.#manifestSyncApi.syncWith(pubKey)
+      try {
+        await this.#manifestSyncApi.syncWith(pubKey, { missingOnly: delayMs > 0 })
+      } catch (err) {
+        if (err?.code === 'MANIFEST_SYNC_NO_ACCESS') return // its access changed meanwhile
+        throw err
+      }
     }
     this.#events.emit('cloud-storage:grant-issued', { bucket: this.#bucket, pubKey, scopes: list })
   }
