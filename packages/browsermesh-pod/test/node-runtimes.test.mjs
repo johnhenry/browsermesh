@@ -58,6 +58,24 @@ for (const [label, makeRuntime] of Object.entries(RUNTIMES)) {
       await assert.rejects(made.driver.send('run-odd', { payload: 1 }), /not a text/)
     })
 
+    it('a reply that is not JSON is an error at once', async () => {
+      await made.driver.spawn({ ...SPEC, name: 'run-reply', run: { kind: 'module', ref: 'oddErrors' } })
+      for (const payload of ['big', 'cycle']) {
+        await assert.rejects(made.driver.send('run-reply', { payload }), (err) => err.code === POD_HOST_ERROR.EINVAL && /failed the request/.test(err.message))
+      }
+    })
+
+    it('keeps the beginning of a very long line, and the lines after it', async () => {
+      const lines = []
+      made.driver.onEvent((e) => { if (e.kind === POD_HOST_EVENT_KIND.LOG && e.data.name === 'run-long') lines.push(e.data.chunk) })
+      await made.driver.spawn({ ...SPEC, name: 'run-long', run: { kind: 'module', ref: 'oddErrors' } })
+      await made.driver.send('run-long', { payload: 'long line' })
+      for (let i = 0; i < 100 && lines.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.equal(lines.length, 2)
+      assert.ok(lines[0].length < 70_000, `${lines[0].length} characters`)
+      assert.equal(lines[1], 'next')
+    })
+
     it('loads the catalog module, answers send, and captures its log line', async () => {
       const events = []
       made.driver.onEvent((e) => events.push(e))

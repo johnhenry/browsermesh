@@ -43,6 +43,8 @@ listen(async (message) => {
   if (message?.type !== 'request') return
   try {
     const reply = await hosted.handle(message.payload, ctx)
+    // It goes to another peer as JSON: a BigInt or a cycle throws here, and the requester is told at once.
+    JSON.stringify(reply)
     post({ type: 'reply', id: message.id, ok: true, reply: reply ?? null })
   } catch (err) {
     post({ type: 'reply', id: message.id, ok: false, message: String(err?.message ?? err) })

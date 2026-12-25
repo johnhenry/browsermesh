@@ -28,7 +28,8 @@
  * permission model is a safety net against mistakes, not a sandbox against
  * hostile code: the pod shares the host's user and kernel, and anything the
  * model does not cover (for example already-open file descriptors, the
- * process's own `/proc`, kernel and V8 vulnerabilities) is open to it. It
+ * process's own `/proc`, signals to the user's other processes, so also
+ * `process.kill()` on the host, kernel and V8 vulnerabilities) is open to it. It
  * is `process`, not `language` or `hardware`, so untrusted requesters are
  * not placed on it.
  *
@@ -54,6 +55,9 @@ const DEFAULT_START_TIMEOUT_MS = 10_000
 /** How much of a child's stderr is kept to classify its exit. */
 const STDERR_TAIL_BYTES = 4096
 
+/** Characters of one log line. The rest of a longer one is left out. */
+const MAX_LOG_LINE = 64 * 1024
+
 /**
  * @param {string} modulePath
  * @returns {string}
@@ -66,24 +70,50 @@ function requireAbsolute(modulePath) {
 }
 
 /**
- * Split a stream into lines for `onLog`.
+ * Split a stream into lines for `onLog`. Of a line that is too long only the
+ * beginning is kept: a module can write without ever ending one.
  * @param {import('node:stream').Readable|null} stream
  * @param {(line: string) => void} onLine
  */
 function forEachLine(stream, onLine) {
   if (!stream) return
   let buffer = ''
+  let skipping = false // to the end of a line that was cut
   stream.setEncoding('utf8')
   stream.on('data', (chunk) => {
-    buffer += chunk
-    let at = buffer.indexOf('\n')
-    while (at !== -1) {
-      onLine(buffer.slice(0, at))
-      buffer = buffer.slice(at + 1)
-      at = buffer.indexOf('\n')
+    for (let start = 0; ;) {
+      const at = chunk.indexOf('\n', start)
+      if (!skipping) buffer += at === -1 ? chunk.slice(start) : chunk.slice(start, at)
+      if (buffer.length > MAX_LOG_LINE) {
+        onLine(cutLine(buffer))
+        buffer = ''
+        skipping = true
+      }
+      if (at === -1) return
+      if (!skipping) onLine(buffer)
+      buffer = ''
+      skipping = false
+      start = at + 1
     }
   })
   stream.on('end', () => { if (buffer) onLine(buffer) })
+}
+
+/** @param {string} line @returns {string} */
+function cutLine(line) {
+  return line.length > MAX_LOG_LINE ? `${line.slice(0, MAX_LOG_LINE)} [line cut]` : line
+}
+
+/**
+ * A listener for what the hosted module posts. The module writes these
+ * messages, so whatever is wrong with one must not end the host process.
+ * @param {(message: *) => void} handle
+ * @returns {(message: *) => void}
+ */
+function guarded(handle) {
+  return (message) => {
+    try { handle(message) } catch { /* the message is ignored */ }
+  }
 }
 
 /**
@@ -204,12 +234,12 @@ export function createWorkerThreadsRuntime({ startTimeoutMs = DEFAULT_START_TIME
           }
         }
 
-        worker.on('message', (message) => {
+        worker.on('message', guarded((message) => {
           if (message?.type === 'ready') finish(null)
           else if (message?.type === 'start-error') finish(podError(message.message))
-          else if (message?.type === 'log') opts.onLog(message.line)
+          else if (message?.type === 'log') { if (typeof message.line === 'string') opts.onLog(cutLine(message.line)) }
           else requester.onMessage(message)
-        })
+        }))
         worker.on('error', (err) => {
           failure = err?.code === 'ERR_WORKER_OUT_OF_MEMORY' ? 'oom' : 'crashed'
           if (!settled) finish(err)
@@ -296,12 +326,12 @@ export function createPermissionProcessRuntime({ startTimeoutMs = DEFAULT_START_
           }
         }
 
-        child.on('message', (message) => {
+        child.on('message', guarded((message) => {
           if (message?.type === 'ready') finish(null)
           else if (message?.type === 'start-error') finish(podError(message.message))
-          else if (message?.type === 'log') opts.onLog(message.line)
+          else if (message?.type === 'log') { if (typeof message.line === 'string') opts.onLog(cutLine(message.line)) }
           else requester.onMessage(message)
-        })
+        }))
         child.on('error', (err) => { if (!settled) finish(err) })
         child.on('exit', (code, signal) => {
           requester.failAll(new Error('pod exited'))
