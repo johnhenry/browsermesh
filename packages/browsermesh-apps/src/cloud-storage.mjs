@@ -166,6 +166,15 @@
  *    raw socket is refused too. Calls that wait keep their order: a later
  *    `put()`/`delete()` runs after a `put()` that is waiting, and a later
  *    `grant()`/`revoke()` after a waiting `grant()`.
+ *    While a call waits, it asks the admins for the key again every
+ *    `KEY_REQUEST_INTERVAL_MS`: the request sent when the grant arrived, or its
+ *    answer, may have been lost.
+ *    A stored key is never replaced by a delivered one, not even one that
+ *    seems unused: another tab may be writing with it, and objects whose
+ *    chunks are not held here cannot be tried. So a peer that an earlier
+ *    release let make a key of its own keeps it and refuses the bucket's key
+ *    (sent when it is granted or restarts; its calls do not wait for a key,
+ *    so they do not ask); it joins again with a new `dbName`.
  *    A peer that knows of no founder for the bucket still creates a key on
  *    its first `put()`: that is a bucket of its own, used locally (and the
  *    unauthorized peer below), and that peer is its founder from then on. So
@@ -261,6 +270,9 @@ const DEFAULT_MANIFEST_WAIT_MS = 3000
 
 /** How often `get()`'s bounded wait re-polls the local manifest snapshot. */
 const MANIFEST_POLL_INTERVAL_MS = 25
+
+/** How often a call that waits for the bucket key asks the admins for it again. */
+const KEY_REQUEST_INTERVAL_MS = 500
 
 /** Bare action-scopes `becomeAdmin()` self-grants beyond the `admin` scope `GrantLog.bootstrapAdmin()` itself grants -- see module doc comment, point 3. */
 const SELF_GRANT_ACTIONS = ['read', 'write', 'delete', 'list']
@@ -404,6 +416,9 @@ export class CloudStorage {
   /** @type {Promise<Uint8Array|null>|null} The key lookup in flight, shared by every call that waits. */
   #keyLookup = null
 
+  /** ms epoch before which a waiting call does not ask for the key again. */
+  #nextKeyRequest = 0
+
   /** Number of `put()` calls that are waiting for the key to be delivered. */
   #putsWaiting = 0
 
@@ -419,7 +434,7 @@ export class CloudStorage {
   /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, effective: Function, founder: Function, claimFounder: Function, ready: Function, toJSON: Function}} set synchronously during construction */
   #grantLogApi
 
-  /** @type {{resource: string, handleGrantChange: Function, localEncryptionPublicKey: Function}} */
+  /** @type {{resource: string, handleGrantChange: Function, requestKey: Function, localEncryptionPublicKey: Function}} */
   #keyDistApi
 
   /** @type {{bucketId: string, docId: string, watch: Function, unwatch: Function, syncWith: Function}} */
@@ -732,6 +747,13 @@ export class CloudStorage {
             : `CloudStorage.${op}: the key for bucket '${this.#bucket}' has not been delivered to this peer yet`)
           err.code = 'CLOUD_STORAGE_KEY_UNAVAILABLE'
           throw err
+        }
+        // The request sent when the grant arrived, or its answer, may be lost.
+        if (Date.now() >= this.#nextKeyRequest) {
+          this.#nextKeyRequest = Date.now() + KEY_REQUEST_INTERVAL_MS
+          this.#keyDistApi.requestKey().catch((err) => {
+            this.#onLog('cloud-storage:key-request-failed', { bucket: this.#bucket, error: err?.message || String(err) })
+          })
         }
         if (op === 'put' && !counted) {
           counted = true
