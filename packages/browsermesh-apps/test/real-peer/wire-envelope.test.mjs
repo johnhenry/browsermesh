@@ -16,6 +16,7 @@
 
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { connectTransports } from '../../../../tests/support/webrtc-handshake.mjs'
 
 if (!globalThis.crypto) globalThis.crypto = {}
 if (!crypto.randomUUID) crypto.randomUUID = () => `uuid-${Math.random().toString(36).slice(2)}`
@@ -136,22 +137,7 @@ describeIfReal('wire envelope against real WebRTC peers (#208, #198, #193)', () 
       config: { iceServers: [] },
     })
     // The answerer starts from the offer alice's signaler delivers.
-    handlers.bob.offer = (env) => { transportB.handleOffer(env.offer) }
-
-    const connected = Promise.all([
-      transportA.connect(),
-      new Promise((resolve) => transportB.on('open', resolve)),
-    ])
-    let timer
-    try {
-      await Promise.race([
-        connected,
-        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('WebRTC handshake timed out')), 20_000) }),
-      ])
-    } finally {
-      clearTimeout(timer)
-    }
-    await waitFor(() => transportB.connected, 10_000, "bob's data channel to open")
+    await connectTransports({ offerer: transportA, answerer: transportB, onOffer: (cb) => { handlers.bob.offer = cb } })
 
     // PeerNode wants onMessage(); the websocket.mjs transport exposes on('message').
     const asSession = (t) => ({

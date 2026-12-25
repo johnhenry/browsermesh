@@ -11,6 +11,7 @@
 
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { connectTransports } from '../../../../tests/support/webrtc-handshake.mjs'
 
 if (!globalThis.crypto) globalThis.crypto = {}
 if (!crypto.randomUUID) crypto.randomUUID = () => `uuid-${Math.random().toString(36).slice(2)}`
@@ -119,22 +120,7 @@ describeIfReal('pod host over real WebRTC peers (#185, #208)', () => {
     })
     transportA = new WebRTCTransportClass({ localPodId: 'alice', remotePodId: 'bob', signaler: signalerFor('alice', 'bob'), config: { iceServers: [] } })
     transportB = new WebRTCTransportClass({ localPodId: 'bob', remotePodId: 'alice', signaler: signalerFor('bob', 'alice'), config: { iceServers: [] } })
-    handlers.bob.offer = (env) => { transportB.handleOffer(env.offer) }
-
-    const connected = Promise.all([
-      transportA.connect(),
-      new Promise((resolve) => transportB.on('open', resolve)),
-    ])
-    let timer
-    try {
-      await Promise.race([
-        connected,
-        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('WebRTC handshake timed out')), 20_000) }),
-      ])
-    } finally {
-      clearTimeout(timer)
-    }
-    await waitFor(() => transportB.connected, 10_000, "bob's data channel to open")
+    await connectTransports({ offerer: transportA, answerer: transportB, onOffer: (cb) => { handlers.bob.offer = cb } })
 
     const asSession = (t) => ({
       send: (data, opts) => t.send(data, opts),

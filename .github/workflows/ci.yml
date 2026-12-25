@@ -53,10 +53,10 @@ jobs:
       # other too (two of them running together failed 2 runs in 3).
       #
       # A separate problem, the handshake flake, was an upstream DTLS race in
-      # libdatachannel (#26), fixed upstream and gone since node-datachannel
-      # 0.33.4, which the lockfile resolves (see AGENTS.md).
+      # libdatachannel (#26, #543), fixed upstream in node-datachannel 0.33.4
+      # and 0.33.6; the lockfile resolves a later one (see AGENTS.md).
       # The serialisation is about load, not about that bug, and stays until
-      # the stall is measured again with 0.33.4 (#495; the measurement is
+      # the stall is measured again (#495; the measurement is
       # the manually started "Real-peer load measurement" workflow).
       - name: Run real-peer WebRTC tests (serialized)
         # The step takes about four minutes. Past this it is stuck: it is stopped

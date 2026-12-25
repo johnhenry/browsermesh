@@ -97,7 +97,7 @@ patch changeset (`npm run changeset`) for each package whose README or metadata 
   `packages/browsermesh-transport/test/real-peer/` or
   `packages/browsermesh-apps`'s real-peer suite, run `test:real-peer`
   directly rather than relying on the default `npm test`.
-  Whether the stall is still there with `node-datachannel` 0.33.4 is being
+  Whether the stall is still there with the current `node-datachannel` is being
   measured (#495): the `Real-peer load measurement` workflow
   (`.github/workflows/real-peer-load.yml`) is started by hand from the
   Actions tab and runs `scripts/real-peer-load.mjs` on a hosted runner. The
@@ -109,9 +109,11 @@ patch changeset (`npm run changeset`) for each package whose README or metadata 
 - **GPU tests** (`test:real-gpu`, `browsermesh-apps`) drive a real headless
   Chrome+Xvfb instance sharing the machine's one GPU. These tests need
   exclusive use of a GPU-backed headless Chrome; do not run two at once.
-- **`node-datachannel` version pin**: the real-peer handshake flake was a
-  `libdatachannel` bug, fixed upstream and gone since `node-datachannel`
-  0.33.4. Do not pin it to a source build: the package ships prebuilt
+- **`node-datachannel` version pin**: the real-peer handshake flake was
+  several `libdatachannel` bugs. One was fixed in `node-datachannel` 0.33.4;
+  another, a DTLS handshake that starts before the remote fingerprint is
+  stored and fails with `certificate verify failed`, in 0.33.6 (#543). Keep
+  the floor at 0.33.7 or higher. Do not pin it to a source build: the package ships prebuilt
   per-platform addons, so a git pin installs cleanly and silently loads the
   old binary. Check what actually loads, not what the install printed.
 
