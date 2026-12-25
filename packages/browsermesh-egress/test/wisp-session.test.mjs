@@ -206,6 +206,39 @@ describe('floods', () => {
     assert.equal(socket.destroyed, true)
   })
 
+  it('a client that follows CONTINUE is never closed for it: fast destination, frames on the way, then a pause', async (t) => {
+    for (const bufferFrames of [1, 2, 3, 32]) {
+      for (const latency of [0, 1, 5, 40]) {
+        const s = serve({ session: { bufferFrames } })
+        t.after(() => s.leave())
+        const socket = await s.open()
+        const at = `${bufferFrames} frames, latency ${latency}`
+        // Each round is one unit of time. The client's count is what the last CONTINUE it has heard said, less what it sent since.
+        const onTheWay = [] // [round it arrives in, frame]
+        let count = Math.max(bufferFrames, 2); let heard = 0; let sent = 0
+        const news = [] // [round it arrives in, figure]
+        for (let round = 0; round < 400; round++) {
+          if (round === 200) socket.takes = false
+          if (round === 300) socket.take()
+          const all = s.of(1, WISP_TYPE.CONTINUE)
+          for (; heard < all.length; heard++) news.push([round + latency, all[heard].remaining])
+          const sendAll = () => { for (; count > 0; count--) { onTheWay.push([round + latency, encodeData(1, new Uint8Array(1))]); sent++ } }
+          sendAll()
+          while (news.length && news[0][0] <= round) { count = news.shift()[1]; sendAll() }
+          assert.ok(sent - socket.written.length <= Math.max(2, 2 * bufferFrames), `${at}, round ${round}: ${sent - socket.written.length} frames sent and not written`)
+          while (onTheWay.length && onTheWay[0][0] <= round) s.send(onTheWay.shift()[1])
+          await settle(2)
+          assert.equal(s.closeOf(1), undefined, `${at}, round ${round}`)
+        }
+        await settle(20)
+        assert.equal(socket.written.length, sent - onTheWay.length, `${at}: every frame got there`)
+        assert.ok(sent >= (300 / (2 * latency + 2)) * Math.max(1, bufferFrames / 2) * 0.8, `${at}: only ${sent} frames were sent`)
+        s.leave()
+        await s.over
+      }
+    }
+  })
+
   it('maxQueuedBytes over all streams stops the session reading its client, until half has gone', async () => {
     const s = serve({ takes: false, session: { maxQueuedBytes: 100_000 } })
     const socks = [await s.open(1), await s.open(2), await s.open(3), await s.open(4)]

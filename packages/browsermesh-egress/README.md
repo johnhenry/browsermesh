@@ -663,7 +663,7 @@ const WispSocket = wispWebSocketClass(link)       // for a Wisp client that only
 - **Caps, per peer, per provider, per session and per address**, an idle cut (a stream with nothing moving for `idleTimeout` is
   closed `0x47`, and a session with no stream for as long ends `idle`), and `maxWispSessionsPerConsumer` sessions per consumer.
 - **Backpressure** is Wisp's CONTINUE per stream (a stream may send `wispBufferFrames` frames before the next CONTINUE, and one
-  that holds twice that is closed `0x49`) plus the egress stream's own credit: a page that stops reading pauses the
+  that holds twice that is closed `0x49`; the figures sent add up to no more than that, so a client that follows them is not) plus the egress stream's own credit: a page that stops reading pauses the
   destinations, and a destination that stops reading stops the CONTINUEs.
 - **The kill switch**: `provider.wisp.kill()` ends every session (`killed`) and refuses new ones `not-offered`; the other forms
   keep serving. `stop()`, a revoked opt-in (`revoked`) and the indicator's stop end sessions too; a revoked TCP grant closes only

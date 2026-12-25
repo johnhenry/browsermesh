@@ -289,6 +289,8 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
   }
 }
 
+const CONTINUE = 0x03 // the frame's type
+
 /** How the core's session names the end of a stream, in the names this package's audit has always used. */
 const STREAM_ENDS = { 'client-closed': 'consumer-left', closed: 'consumer-left', 'remote-closed': 'closed', 'network-error': 'origin-error', 'max-queued-bytes': 'stream-abuse' }
 
@@ -302,17 +304,19 @@ const listen = (socket, onFail) => (name, cb) => socket.on(name, name === 'error
 /**
  * A TCP destination as the core's session is given it: one write in flight, the rest queued here, at most `limit` frames, as this
  * package has always bounded a stream whose destination does not read. `onWrite(n)` counts the bytes at each write; a no writes
- * nothing. There is no `end`: a stream the client closed is over now, with its place in the caps, so its socket is closed now too.
+ * nothing. `granting(written, done)` tells the session of a frame written, the `written`th. There is no `end`: a stream the client
+ * closed is over now, with its place in the caps, so its socket is closed now too.
  */
-function pacedSocket(socket, limit, { onOver, onWrite, onFail }) {
+function pacedSocket(socket, limit, { onOver, onWrite, onFail, granting }) {
   const queue = []
   let busy = false
+  let written = 0
   const next = () => {
     if (busy || queue.length === 0) return
     const [bytes, done] = queue.shift()
     if (!onWrite(bytes.byteLength)) return
     busy = true
-    try { socket.write(bytes, () => { busy = false; done(); next() }) } catch { onFail() }
+    try { socket.write(bytes, () => { busy = false; written += 1; granting(written, done); next() }) } catch { onFail() }
   }
   return {
     on: listen(socket, onFail),
@@ -345,6 +349,28 @@ function wholeDatagrams(socket, max, { onFail }) {
 export function serveCoreWispSession(core, { transport, connection, version = 2, udp = false, bufferFrames = 32, maxQueuedBytes = 8 << 20, handshakeTimeoutMs = 10_000, onEnd }) {
   let cause = null
   const because = (reason) => { cause ??= reason }
+  /**
+   * What a CONTINUE may say. A client sets its count to the figure when it hears it, while frames it sent before are on the way,
+   * so all the figures of a stream add up. The core says what fits now; that sum is kept to what the stream has written and
+   * `limit` more. A client that follows CONTINUE then never has more than `limit` frames waiting, however long the link is, and
+   * is not closed for it.
+   */
+  const frames = Math.min(Math.max(bufferFrames, 2), 65535)
+  const limit = 2 * bufferFrames
+  let now = null // { stream, written } while the core is told that a frame was written: it sends its CONTINUE from inside that call
+  const windowed = Object.create(transport, {
+    send: {
+      value(frame) {
+        if (!now || frame[0] !== CONTINUE) { transport.send(frame); return }
+        const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength)
+        const figure = Math.min(view.getUint32(5, true), now.written + limit - now.stream.granted)
+        if (figure <= 0) return
+        now.stream.granted += figure
+        view.setUint32(5, figure, true)
+        transport.send(frame)
+      },
+    },
+  })
   const face = {
     client: connection.core.client,
     frame: () => connection.touch(),
@@ -355,7 +381,9 @@ export function serveCoreWispSession(core, { transport, connection, version = 2,
       const onFail = () => lease.end('origin-error', WISP_CLOSE.NetworkError)
       const release = (reason) => lease.release(STREAM_ENDS[reason] ?? cause ?? reason)
       if (req.type === 'udp') return { ...lease, release, socket: wholeDatagrams(lease.socket, transport.maxMessageBytes - 5, { onFail }) }
-      const socket = pacedSocket(lease.socket, 2 * bufferFrames, {
+      const stream = { granted: frames }
+      const socket = pacedSocket(lease.socket, limit, {
+        granting: (written, done) => { now = { stream, written }; try { done() } finally { now = null } },
         onFail, onWrite: (n) => lease.account('up', n), onOver: () => lease.end('grant-exceeded', WISP_CLOSE.ConnThrottled),
       })
       // The core counts a frame when it arrives. It waits here until it is written, and only then has it moved.
@@ -364,14 +392,14 @@ export function serveCoreWispSession(core, { transport, connection, version = 2,
   }
   const server = core.createWispServer({
     guard: { udpAvailable: udp, connect: () => ({ ok: true, connection: face }) }, // admitted already: the opt-in, then the guard
-    bufferFrames: Math.min(Math.max(bufferFrames, 2), 65535), maxQueuedBytes: Math.max(maxQueuedBytes, 1024), handshakeTimeoutMs,
+    bufferFrames: frames, maxQueuedBytes: Math.max(maxQueuedBytes, 1024), handshakeTimeoutMs,
     requireUdpExtension: true,
     onEvent: (e) => { if (e.type === 'protocol-error') because('bad-frame') },
   })
   transport.onClose((info) => because(info?.reason ?? 'consumer-left'))
   let ended = false
   const over = (reason) => { ended = true; onEnd?.(cause ?? reason) }
-  server.serve(transport, { version }).then((r) => over(r.reason), () => { transport.close(); over('closed') })
+  server.serve(windowed, { version }).then((r) => over(r.reason), () => { transport.close(); over('closed') })
   transport.start()
   return {
     get ended() { return ended },
