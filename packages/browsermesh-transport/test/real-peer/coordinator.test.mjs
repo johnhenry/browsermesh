@@ -156,6 +156,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
         const p = pair({ delay })
         await p.lo.coord.connectToPeer(HI)
         await talk(p)
+        let lost = false
         for (let i = 0; i < 3; i++) {
           const far = p[closer === 'lo' ? 'hi' : 'lo'].sessions.at(-1)
           await p[closer].sessions.at(-1).close()
@@ -164,13 +165,14 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
             // The packet that tells of the close got lost: the other side cannot know (#562). Rare, and not what this test is about.
             t.diagnostic('a close did not arrive')
             dial.catch(() => {})
+            lost = true
             break
           }
           await dial
           await waitFor(() => p.lo.sessions.length === i + 2 && p.hi.sessions.length === i + 2, 'the new session on both sides')
           await talk(p)
         }
-        assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1])
+        if (!lost) assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1]) // else the side that closed may have none, and waits for an offer
       }
     })
   }
