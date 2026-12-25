@@ -499,7 +499,32 @@ describe('CrossOriginBridge: who can answer', () => {
 
   it('an origin that names no one origin is refused', () => {
     const b = new CrossOriginBridge({ localPodId: 'pod-1' })
-    for (const origin of ['*', 'null']) assert.throws(() => b.registerPeer('p', { origin }), /one exact origin/)
+    for (const origin of ['*', 'null', 'a.test', 'file:///x', 'data:,x']) assert.throws(() => b.registerPeer('p', { origin }), /one exact origin/)
+    assert.throws(() => b.registerPeer('p', { origin: 'null' }), /sandboxed frame/)
+    assert.equal(b.peerCount, 0)
+  })
+
+  it('the origin of a peer can be given as a URL', async () => {
+    for (const origin of ['https://b.test', 'https://b.test/', 'HTTPS://B.Test:443/app?x#y']) {
+      const target = makeWindow()
+      const b = new CrossOriginBridge({ localPodId: 'pod-1', defaultTimeout: 50 })
+      b.registerPeer('b', { origin })
+      assert.equal(b.getPeer('b').origin, 'https://b.test')
+      const answer = b.send('b', 'balance', {}, target)
+      assert.equal(target.sent[0].origin, 'https://b.test')
+      b.handleMessage(makeEvent({ type: XO_RESPONSE, requestId: target.sent[0].msg.requestId, fromPodId: 'b', result: 'real', error: null }, 'https://b.test', target))
+      assert.equal(await answer, 'real')
+    }
+    const b = new CrossOriginBridge({ localPodId: 'pod-1' })
+    b.registerPeer('extension', { origin: 'chrome-extension://abcdef' })
+    assert.equal(b.getPeer('extension').origin, 'chrome-extension://abcdef')
+  })
+
+  it('a target that is no window can answer from another source, at the same origin', async () => {
+    const { b, answer, requestId } = ask({ sent: [], postMessage(msg) { this.sent.push({ msg }) } })
+    b.handleMessage(makeEvent(forged(requestId), 'https://evil.test', makeWindow()))
+    b.handleMessage(makeEvent({ type: XO_RESPONSE, requestId, result: 'real', error: null }, 'https://b.test', makeWindow()))
+    assert.equal(await answer, 'real')
   })
 
   it('a handshake is acknowledged by the window that it was sent to', async (t) => {

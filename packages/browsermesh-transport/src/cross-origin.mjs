@@ -35,9 +35,10 @@ export const XO_HANDSHAKE_ACK = 'mesh-xo-handshake-ack'
 
 /**
  * Whether `event` can be the answer to what was posted to `target` at
- * `origin`. A window's `message` event always says its origin and its source;
- * only a target that is no window (a MessagePort, for example, which nobody
- * else can post to) gets events without them.
+ * `origin`. A window's `message` event always says its origin and its source.
+ * If the target is no window (a MessagePort, a ServiceWorker, an object with a
+ * `postMessage` of its own), the source need not be the target, and an event
+ * can have no origin: only an origin that is there is compared.
  * @param {MessageEvent} event
  * @param {object} target
  * @param {string} origin
@@ -45,8 +46,26 @@ export const XO_HANDSHAKE_ACK = 'mesh-xo-handshake-ack'
  */
 function isAnswerFrom(event, target, origin) {
   const isWindow = !!target && target.window === target // readable for a window of another origin too
-  if ((isWindow || event.origin) && event.origin !== origin) return false
-  return !(isWindow || event.source) || event.source === target
+  if (isWindow) return event.origin === origin && event.source === target
+  return !event.origin || event.origin === origin
+}
+
+/**
+ * The form in which a browser gives an origin in an event: `https://A.test/x`
+ * is `https://a.test`.
+ * @param {string} value
+ * @returns {string}
+ */
+function exactOrigin(value) {
+  if (value === '*' || value === 'null') {
+    throw new Error(`origin must be one exact origin, not '${value}': every sandboxed frame without allow-same-origin has the origin 'null'`)
+  }
+  let url
+  try { url = new URL(value) } catch { throw new Error(`origin must be one exact origin, not '${value}'`) }
+  if (url.origin !== 'null') return url.origin
+  // The URL parser does not know the origins of extensions and apps.
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]+$/i.test(value) && url.protocol !== 'file:') return value
+  throw new Error(`origin must be one exact origin, and '${value}' has none`)
 }
 
 /** @returns {string} Nobody but the peer that is asked can know it. */
@@ -186,20 +205,21 @@ export class CrossOriginBridge {
    *
    * @param {string} peerId
    * @param {object} opts
-   * @param {string} opts.origin          - Expected origin (e.g. 'https://example.com'). Not `'*'` or `'null'`,
-   *   which name no one origin: every sandboxed frame has the origin `'null'`.
+   * @param {string} opts.origin          - Expected origin (e.g. 'https://example.com'); of a URL, its origin counts.
+   *   Not `'*'` or `'null'`, which name no one origin: a sandboxed frame without `allow-same-origin` has the origin
+   *   `'null'`, like every other one, so it cannot be a peer.
    * @param {string} [opts.trust]         - Trust level from TRUST_LEVELS. Default: VERIFIED.
    * @param {string[]} [opts.allowedMethods] - Methods this peer may call (VERIFIED only).
    */
   registerPeer(peerId, { origin, trust = TRUST_LEVELS.VERIFIED, allowedMethods = [] } = {}) {
     if (!peerId) throw new Error('peerId is required')
     if (!origin) throw new Error('origin is required')
-    if (origin === '*' || origin === 'null') throw new Error(`origin must be one exact origin, not '${origin}'`)
+    const exact = exactOrigin(origin)
     if (trust && !Object.values(TRUST_LEVELS).includes(trust)) {
       throw new Error(`Unknown trust level: ${trust}`)
     }
     this.#peers.set(peerId, {
-      origin,
+      origin: exact,
       trust,
       allowedMethods: new Set(allowedMethods),
     })
