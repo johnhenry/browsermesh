@@ -1,0 +1,178 @@
+/**
+ * In-page checks of the browsermesh-apps modules that need an optional peer synchronously (#550): one real use of each,
+ * between two peers on a bus in the page. Keyed by source file: `packages/browsermesh-apps/test/browser-safe-entry.test.mjs`
+ * fails when a source file uses `optionalPeer()` and has no entry here.
+ */
+
+const text = (bytes) => new TextDecoder().decode(bytes)
+const bytes = (s) => new TextEncoder().encode(s)
+
+async function waitFor(fn, what, timeoutMs = 10_000) {
+  const end = performance.now() + timeoutMs
+  while (!(await fn())) {
+    if (performance.now() > end) throw new Error(`timed out waiting for ${what}`)
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
+
+/** Two peers with real identities and registries, on a bus that stands in for a connection. */
+async function peers() {
+  const { MeshIdentityManager, IdentityWallet, MeshPeerManager, TrustGraph, MeshACL } = await import('@johnhenry/browsermesh-core')
+  const { PeerRegistry } = await import('@johnhenry/browsermesh-apps')
+  const listeners = new Map()
+  const make = async (label) => {
+    const wallet = new IdentityWallet({ identityManager: new MeshIdentityManager({}) })
+    const { podId } = await wallet.createIdentity(label)
+    const registry = new PeerRegistry({ localPodId: podId, peerManager: new MeshPeerManager({}), trustGraph: new TrustGraph(), acl: new MeshACL({ owner: podId }) })
+    const mine = new Set()
+    listeners.set(podId, mine)
+    return {
+      podId, wallet, registry,
+      onIncomingData(cb) { mine.add(cb); return () => mine.delete(cb) },
+      async sendTo(to, data) { queueMicrotask(() => { for (const cb of listeners.get(to) ?? []) cb(podId, data) }) },
+    }
+  }
+  return [await make('alice'), await make('bob')]
+}
+
+export const uses = {
+  async 'cloud-storage-backend.mjs'() {
+    const { CloudStorage } = await import('@johnhenry/browsermesh-apps')
+    const [alice, bob] = await peers()
+    const id = crypto.randomUUID()
+    const a = new CloudStorage({ bucket: 'photos', node: alice, dbName: `${id}-a` })
+    const b = new CloudStorage({ bucket: 'photos', node: bob, dbName: `${id}-b`, manifestWaitMs: 5000 })
+    try {
+      await a.becomeAdmin()
+      bob.registry.addPeer(alice.podId)
+      bob.registry.connect(alice.podId)
+      await a.grant(bob.podId, ['read', 'list'])
+      await a.put('hello.txt', 'from alice')
+      return text(await b.get('hello.txt'))
+    } finally {
+      await a.close()
+      await b.close()
+    }
+  },
+
+  async 'mesh-relay-backend.mjs'() {
+    const { MeshRelayHost, createMeshRelayBackend } = await import('@johnhenry/browsermesh-apps')
+    const { VirtualNetwork } = await import('@johnhenry/browsermesh-netway')
+    const [alice, bob] = await peers()
+    const network = new VirtualNetwork()
+    const listener = await network.listen('mem://localhost:9000')
+    void (async () => {
+      const socket = await listener.accept()
+      await socket.write(bytes(`you said ${text(await socket.read())}`))
+    })()
+    const host = new MeshRelayHost({ node: alice, network, registry: alice.registry })
+    host.exposeService('echo', 'mem://localhost:9000')
+    alice.registry.addPeer(bob.podId)
+    alice.registry.grantCapabilities(bob.podId, ['mesh-relay:echo:connect'])
+    const backend = createMeshRelayBackend({ node: bob, relayPeerPubKey: alice.podId })
+    const mine = new VirtualNetwork()
+    mine.addBackend('via-alice', backend)
+    const socket = await mine.connect('via-alice://echo')
+    await socket.write(bytes('hi'))
+    const answer = text(await socket.read())
+    await socket.close()
+    await backend.close()
+    await host.detach()
+    return answer
+  },
+
+  async 'mesh-dht.mjs'() {
+    const { createMeshDht } = await import('@johnhenry/browsermesh-apps')
+    const { DiscoveryRecord } = await import('@johnhenry/browsermesh-discovery')
+    const receivers = new Set()
+    const transport = () => {
+      let handler = null
+      const receive = (msg) => handler?.(msg)
+      receivers.add(receive)
+      return { send(msg) { for (const r of receivers) if (r !== receive) r(msg) }, onMessage(cb) { handler = cb } }
+    }
+    const a = createMeshDht({ localPodId: 'alice', transport: transport(), bootstrapPeers: ['bob'] })
+    const b = createMeshDht({ localPodId: 'bob', transport: transport(), bootstrapPeers: ['alice'] })
+    await a.strategy.start()
+    await b.strategy.start()
+    try {
+      await a.strategy.announce(new DiscoveryRecord({ podId: 'alice', label: 'found by dht' }))
+      let found
+      await waitFor(async () => (found = (await b.strategy.query({ podId: 'alice' }))[0]), 'the record in the DHT')
+      return found.label
+    } finally {
+      await a.teardown()
+      await b.teardown()
+    }
+  },
+
+  async 'mesh-swarm.mjs'() {
+    const { attachService, createSwarmService } = await import('@johnhenry/browsermesh-apps')
+    const [alice, bob] = await peers()
+    const options = { swimOptions: { pingIntervalMs: 50, pingTimeoutMs: 40, suspectTimeoutMs: 5000 }, heartbeatMs: 50 }
+    const a = attachService(alice, undefined, createSwarmService(options))
+    const b = attachService(bob, undefined, createSwarmService(options))
+    try {
+      a.api.join(bob.podId)
+      b.api.join(alice.podId)
+      await waitFor(() => a.api.getLeader() && a.api.getLeader() === b.api.getLeader(), 'both to see one leader')
+      return a.api.getMemberState(bob.podId)
+    } finally {
+      a.teardown()
+      b.teardown()
+    }
+  },
+
+  async 'mesh-websocket.mjs'() {
+    const { attachService, BrowserMeshWebSocket, createMeshWebSocketService } = await import('@johnhenry/browsermesh-apps')
+    const [alice, bob] = await peers()
+    let ready
+    const accepted = new Promise((resolve) => { ready = resolve })
+    const service = attachService(bob, undefined, createMeshWebSocketService({
+      onConnection: () => true,
+      onIncomingConnection(session) {
+        session.onmessage = (e) => session.send(`echo ${e.data}`)
+        ready()
+      },
+    }))
+    const socket = new BrowserMeshWebSocket(`mesh://${bob.podId}/chat`, { peerNode: alice })
+    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = (e) => reject(new Error(e.message)) })
+    await accepted
+    const answer = new Promise((resolve) => { socket.onmessage = (e) => resolve(e.data) })
+    socket.send('hi')
+    const got = await answer
+    socket.close()
+    service.teardown()
+    return got
+  },
+
+  async 'serverless-fetch.mjs'() {
+    const { attachService, createMeshRpcService, createServerlessFetchRouter } = await import('@johnhenry/browsermesh-apps')
+    const [alice, bob] = await peers()
+    const site = attachService(bob, undefined, createMeshRpcService({ onRequest: async ({ path }) => ({ status: 200, headers: {}, body: `site ${path}` }) }))
+    const rpc = attachService(alice, undefined, createMeshRpcService({}))
+    try {
+      const router = createServerlessFetchRouter(rpc.api, { resolveSite: (name) => (name === 'blog' ? bob.podId : null) })
+      return await (await router.route(new Request('https://blog.mesh.local/index.html'))).text()
+    } finally {
+      site.teardown()
+      rpc.teardown()
+    }
+  },
+}
+
+/** What each of the synchronous calls throws in a page that did not import the peer. */
+export async function errorsWithoutPeers() {
+  const apps = await import('@johnhenry/browsermesh-apps')
+  const [alice] = await peers()
+  const calls = {
+    'cloud-storage-backend.mjs': () => new apps.CloudStorage({ bucket: 'b', node: alice }),
+    'mesh-relay-backend.mjs': () => apps.createMeshRelayBackend({ node: alice, relayPeerPubKey: 'x' }),
+    'mesh-dht.mjs': () => apps.createMeshDht({ localPodId: 'a', transport: { send() {}, onMessage() {} } }),
+    'mesh-swarm.mjs': () => apps.attachService(alice, undefined, apps.createSwarmService({})),
+    'serverless-fetch.mjs': () => apps.createServerlessFetchRouter({ request() {} }),
+  }
+  return Object.fromEntries(Object.entries(calls).map(([name, call]) => {
+    try { call(); return [name, 'did not throw'] } catch (e) { return [name, e.message] }
+  }))
+}

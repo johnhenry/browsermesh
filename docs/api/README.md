@@ -8,7 +8,7 @@ One page per package, listing every runtime export of every entry point with its
 
 | Package | Entry points | Names | Without a doc comment |
 | --- | ---: | ---: | ---: |
-| [`@johnhenry/browsermesh-apps`](apps.md) | 12 | 498 | 160 |
+| [`@johnhenry/browsermesh-apps`](apps.md) | 14 | 498 | 160 |
 | [`@johnhenry/browsermesh-core`](core.md) | 2 | 136 | 54 |
 | [`@johnhenry/browsermesh-discovery`](discovery.md) | 1 | 99 | 15 |
 | [`@johnhenry/browsermesh-egress`](egress.md) | 3 | 62 | 18 |

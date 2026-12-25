@@ -14,6 +14,8 @@
  *   cd packages/browsermesh-apps && node --import ./test/_setup-globals.mjs --test test/peer-encrypted-store.test.mjs
  */
 
+import { nodeBuiltin } from './internal/lazy-node-require.mjs'
+
 // ---------------------------------------------------------------------------
 // Crypto helpers — Node.js-first for testability
 // ---------------------------------------------------------------------------
@@ -30,7 +32,7 @@ async function getCrypto() {
   if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.getRandomValues) {
     _crypto = globalThis.crypto
   } else {
-    const mod = await import('node:crypto')
+    const mod = nodeBuiltin('node:crypto')
     _crypto = mod.default || mod
   }
   return _crypto
@@ -77,7 +79,7 @@ async function generateIV() {
 async function aesEncrypt(data, key, iv) {
   // Try Node.js crypto first (always available in test env)
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const cipher = nodeCrypto.createCipheriv('aes-256-gcm', key, iv)
     const encrypted = cipher.update(data)
     const final = cipher.final()
@@ -114,7 +116,7 @@ async function aesEncrypt(data, key, iv) {
 async function aesDecrypt(ciphertext, key, iv) {
   // Try Node.js crypto first
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const authTag = ciphertext.slice(ciphertext.length - 16)
     const data = ciphertext.slice(0, ciphertext.length - 16)
 
@@ -157,7 +159,7 @@ async function aesDecrypt(ciphertext, key, iv) {
  */
 export async function computeCid(data) {
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const hash = nodeCrypto.createHash('sha256').update(data).digest()
     return Buffer.from(hash).toString('hex')
   } catch {

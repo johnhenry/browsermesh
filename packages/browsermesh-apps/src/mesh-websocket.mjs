@@ -218,31 +218,11 @@
  *     reason}` -- an accepted session transitioned to `CLOSED`, from either
  *     side (this peer's own `close()` or a received `ws-close`).
  *
- * No browser-only imports at module level, and -- as of the fix for
- * issue #183 -- no Node-only imports at module level either.
- *
- * `@johnhenry/browsermesh-discovery` (an optional peerDependency) is
- * lazily resolved via `createLazyRequire(import.meta.url)`
- * (`./internal/lazy-node-require.mjs`), which gets Node's `require()`
- * from `process.getBuiltinModule('module')` rather than a static
- * `import ... from 'node:module'` -- see that file's doc comment for why
- * the static-vs-lazy distinction matters for browser safety. This is the
- * file that motivated trying `require()` at all: `parseMeshRequest()` is
- * used inside `BrowserMeshWebSocket`'s *constructor*, which can never be
- * `async` -- `import()` was a dead end here (an async factory replacing
- * direct `new BrowserMeshWebSocket(...)` construction would have been a
- * real, unwanted breaking change to this class's whole reason for
- * existing: matching real `new WebSocket(url)` construction ergonomics as
- * closely as possible, per this file's own "API SHAPE DECISION" precedent
- * in `mesh-fetch.mjs`). `require()` resolves synchronously, so it works
- * directly inside the constructor with zero API changes: the module is
- * only actually loaded the first time a `BrowserMeshWebSocket` is
- * constructed (or `createMeshWebSocketService()`'s `api.connect()` is
- * called), not at this module's own load time -- and, unlike before,
- * `process.getBuiltinModule` is not even referenced until then either.
+ * No browser-only and no Node-only imports at module level: the mesh URL parser comes from
+ * `@johnhenry/browsermesh-primitives`, a required peer (#550).
  */
 
-import { createLazyRequire } from './internal/lazy-node-require.mjs'
+import { parseMeshRequest } from '@johnhenry/browsermesh-primitives'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 
@@ -392,10 +372,6 @@ export class BrowserMeshWebSocket {
     if (!peerNode || typeof peerNode.sendTo !== 'function' || typeof peerNode.onIncomingData !== 'function') {
       throw new Error('BrowserMeshWebSocket: opts.peerNode is required and must provide sendTo()/onIncomingData()')
     }
-    // Lazy, synchronous (see module doc comment) -- cached by require()'s
-    // own module cache after the first construction.
-    const require = createLazyRequire(import.meta.url)
-    const { parseMeshRequest } = require('@johnhenry/browsermesh-discovery')
     const parsed = parseMeshRequest(url)
     if (!parsed) {
       throw new Error(`BrowserMeshWebSocket: invalid mesh URL '${url}' (expected mesh://podId/path or https://podId.mesh.local/path)`)

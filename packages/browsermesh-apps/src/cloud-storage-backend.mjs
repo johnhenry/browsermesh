@@ -147,19 +147,18 @@
  *
  * No browser-only imports at module level.
  *
- * `@johnhenry/browsermesh-netway` (an optional peerDependency) is lazily
- * resolved via `createLazyRequire(import.meta.url)`
- * (`./internal/lazy-node-require.mjs`, using
- * `process.getBuiltinModule('module')` rather than a static
- * `import ... from 'node:module'`, so no Node-only code runs merely from
- * importing this file -- see issue #183). `Backend` is used as a
+ * `@johnhenry/browsermesh-netway` (an optional peerDependency) is looked up when it is
+ * first needed (`./internal/optional-peers.mjs`), so importing this file needs neither
+ * the peer nor Node. A browser page imports `@johnhenry/browsermesh-apps/peers/netway`
+ * first; Node finds the peer by itself (#183, #550).
+ * `Backend` is the base class of `CloudStorageBackend`, and an
  * `extends` clause is evaluated at class-DECLARATION time, and a
  * `class ... extends ... {}` statement written at module top level always
  * runs at module-LOAD time, no matter how the `Backend` reference feeding
  * it is obtained -- there is no way to defer that with a plain lazy
  * import, sync or async. The fix here instead moves the class declaration
  * itself out of module-top-level scope, into a function that resolves
- * `Backend` via `require()` and builds+memoizes the class on first call, so
+ * `Backend` and builds+memoizes the class on first call, so
  * it still only runs once, lazily, the first time this file is actually
  * used, not merely imported. (`@johnhenry/browsermesh-sync` and
  * `@johnhenry/browsermesh-primitives`, imported below, are both REQUIRED
@@ -174,7 +173,8 @@
  * full rationale and the sibling `mesh-relay-backend.mjs` fix.
  */
 
-import { createLazyRequire } from './internal/lazy-node-require.mjs'
+import { nodeBuiltin } from './internal/lazy-node-require.mjs'
+import { optionalPeer } from './internal/optional-peers.mjs'
 import { readJsonMessage, DEFAULT_MAX_MESSAGE_BYTES } from './internal/json-message.mjs'
 import { randomUUID } from './internal/secure-id.mjs'
 import { KEY_NOT_AVAILABLE } from './internal/bucket-key-error.mjs'
@@ -236,7 +236,7 @@ function generateIV() {
  */
 async function aesEncrypt(data, key, iv) {
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const cipher = nodeCrypto.createCipheriv('aes-256-gcm', key, iv)
     const encrypted = cipher.update(data)
     const final = cipher.final()
@@ -267,7 +267,7 @@ async function aesEncrypt(data, key, iv) {
  */
 async function aesDecrypt(ciphertext, key, iv) {
   try {
-    const nodeCrypto = await import('node:crypto')
+    const nodeCrypto = nodeBuiltin('node:crypto')
     const authTag = ciphertext.slice(ciphertext.length - 16)
     const data = ciphertext.slice(0, ciphertext.length - 16)
 
@@ -341,8 +341,7 @@ let _CloudStorageBackendClass = null
  */
 function resolveCloudStorageBackendClass() {
   if (_CloudStorageBackendClass) return _CloudStorageBackendClass
-  const require = createLazyRequire(import.meta.url)
-  const { Backend, StreamSocket } = require('@johnhenry/browsermesh-netway')
+  const { Backend, StreamSocket } = optionalPeer('netway', 'createCloudStorageBackend()')
 
   /**
    * A `Backend` exposing a durable, encrypted-at-rest, single-peer S3-like

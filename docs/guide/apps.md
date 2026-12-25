@@ -17,7 +17,7 @@ npm install @johnhenry/browsermesh-apps @johnhenry/browsermesh-primitives @johnh
 npm install @johnhenry/browsermesh-apps @johnhenry/browsermesh-primitives @johnhenry/browsermesh-pod @johnhenry/browsermesh-sync @johnhenry/browsermesh-core @johnhenry/browsermesh-transport @johnhenry/browsermesh-discovery
 ```
 
-Every peer range has an upper bound of `<1.0.0`. The package needs Node 26 or later and its root entry imports in a browser as it is: nothing Node-only runs from importing it. An optional peer is looked up inside the function that needs it.
+Every peer range has an upper bound of `<1.0.0`. The package needs Node 26 or later and its root entry imports in a browser as it is: nothing Node-only runs from importing it. An optional peer is looked up inside the function that needs it. In a browser, import `@johnhenry/browsermesh-apps/peers/netway` before `CloudStorage` or `createMeshRelayBackend()`, and `.../peers/discovery` before `createMeshDht()`, `createSwarmService()` or `createServerlessFetchRouter()`; `createMeshNode()` does the second one itself, and Node needs neither.
 
 ```js
 import { createMeshNode, attachService, createMeshProtocolService } from '@johnhenry/browsermesh-apps'
@@ -25,7 +25,7 @@ import { createMeshNode, attachService, createMeshProtocolService } from '@johnh
 
 ## Entry points
 
-The `exports` map lists the root and eleven subpaths. Anything else (`@johnhenry/browsermesh-apps/peer-payments`, say) does not resolve.
+The `exports` map lists the root and thirteen subpaths. Anything else (`@johnhenry/browsermesh-apps/peer-payments`, say) does not resolve.
 
 | Import | What it is |
 | --- | --- |
@@ -34,6 +34,7 @@ The `exports` map lists the root and eleven subpaths. Anything else (`@johnhenry
 | `.../mesh-channel`, `.../protocol-channel`, `.../protocol-stream`, `.../protocol-roots`, `.../channel-advertisement` | the channel layers by themselves, for a small bundle |
 | `.../mesh-rpc`, `.../mesh-fetch`, `.../mesh-service`, `.../peer-registry` | the request/response service, `fetch()`-shaped access, the service base, the registry |
 | `.../compat` | compatibility names |
+| `.../peers/netway`, `.../peers/discovery` | for a browser: make an optional peer available to the functions that need it at once |
 
 `createMeshNode` imports every optional service, so a bundler that follows the root pulls in about a megabyte. A page that only needs to reach one pod should start from `lean-node`.
 

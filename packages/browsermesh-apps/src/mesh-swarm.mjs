@@ -205,23 +205,22 @@
  *
  * No browser-only imports at module level.
  *
- * `@johnhenry/browsermesh-discovery` (an optional peerDependency) is
- * lazily resolved via `createLazyRequire(import.meta.url)`
- * (`./internal/lazy-node-require.mjs`, using
- * `process.getBuiltinModule('module')` rather than a static
- * `import ... from 'node:module'`, so no Node-only code runs merely from
- * importing this file -- see issue #183), not a dynamic `import()`.
+ * `@johnhenry/browsermesh-discovery` (an optional peerDependency) is looked up when it is
+ * first needed (`./internal/optional-peers.mjs`), so importing this file needs neither
+ * the peer nor Node. A browser page imports `@johnhenry/browsermesh-apps/peers/discovery`
+ * first; Node finds the peer by itself (#183, #550).
+ * It is looked up synchronously, not with a dynamic `import()`:
  * `SwimMembership`/`SwarmCoordinator` are both constructed synchronously
  * inside this service's `attach()`, whose synchronous-return contract is a
  * hard, repo-wide convention (`mesh-service.mjs`'s `attachService()`,
  * relied on -- without `await` -- throughout `mesh-bootstrap.mjs`); an
  * async `import()` would have broken that (see the CHANGELOG entry
- * documenting this fix across the package). `require()` resolves lazily
+ * documenting this fix across the package). The peer is looked up
  * (only when `attach()` actually runs) while staying fully synchronous, so
  * `attach()`'s contract doesn't change.
  */
 
-import { createLazyRequire } from './internal/lazy-node-require.mjs'
+import { optionalPeer } from './internal/optional-peers.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 
 const DEFAULT_SWIM_ENVELOPE_TYPE = 'swarm-swim'
@@ -289,7 +288,6 @@ export function createSwarmService(opts = {}) {
       const localPodId = peerNode.podId
 
       // Lazy, synchronous (see module doc comment).
-      const require = createLazyRequire(import.meta.url)
       const {
         SwarmCoordinator,
         SwimMembership,
@@ -297,7 +295,7 @@ export function createSwarmService(opts = {}) {
         SWARM_LEAVE,
         SWARM_HEARTBEAT,
         SWARM_TASK_ASSIGN,
-      } = require('@johnhenry/browsermesh-discovery')
+      } = optionalPeer('discovery', 'createSwarmService()')
 
       // -----------------------------------------------------------------
       // SwimMembership -- see module doc comment's "SWIM BRIDGE" section.
