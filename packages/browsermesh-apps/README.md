@@ -1894,6 +1894,7 @@ const handle = attachService(peerNode, undefined, createPodHostService({
   resource: 'pod-host',        // ACL resource every verb is checked against
   auditChain,                  // optional; writes PLACEMENT_AUDIT records
   hostLabel: 'alice-laptop',
+  statusTimeoutMs: 5000,       // how long a spawn waits for driver.status(); Infinity: no limit
 }))
 
 handle.api.describe()
@@ -1996,6 +1997,21 @@ events (its log and lifecycle events go only to the owner and to requesters
 granted something on the pod). A refusal answers `EACCES`, emits
 `pod-host:denied` and writes a `placement_denied` record. Separate resources
 remain the way to keep tenants' scopes apart.
+
+Who gets a pod's events is asked again for every event: a requester that no
+longer holds a verb on the host, or neither owns the pod nor holds a verb on it,
+is sent none. The earlier owner of a name that is used again has no part in the
+new pod, from the moment the spawn begins. Nor does the new owner see the `env`
+values and `run.input` of the earlier pod; until the driver has the new one, its
+other verbs answer `EBUSY`. A spawn of a name that has a pod is refused with
+`EEXIST` before the driver is asked to start it, and so is the second of two
+spawns of one name at the same time. A spawn asks the driver's `status()` first: if that takes longer than
+`statusTimeoutMs` it fails with `ETIMEDOUT`, and if it fails with anything but
+`ENOENT`, the request fails with it.
+
+The last requester that spawned a name keeps it after the pod is gone. A pod
+that the host then starts itself, directly on the driver, under that name is
+that requester's too: use a name of your own for such a pod.
 
 `describe()` is **not** gated, and travels on its own `pod-host:describe`
 envelope rather than as a ninth verb: it returns only what the host would
