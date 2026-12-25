@@ -17,7 +17,7 @@
  *   cd packages/browsermesh-discovery && node --import ./test/_setup-globals.mjs --test test/dht.test.mjs
  */
 
-import { DiscoveryStrategy } from './discovery.mjs'
+import { DiscoveryRecord, DiscoveryStrategy } from './discovery.mjs'
 import { canonicalJson, isDhtAuth, verifyDhtStore, podIdOfPublicKey, classifyStoreKey, stealthPlainId, looksLikePodId } from './dht-auth.mjs'
 
 const MAX_KEY_LENGTH = 1024
@@ -472,6 +472,16 @@ export class DhtNode {
       }
     }
     return { found: false, closest: this.findNode(key) }
+  }
+
+  /**
+   * How long ago `key` was last stored here, by this node's clock.
+   * @param {string} key
+   * @returns {number|null} ms, or null if it is not held (any more)
+   */
+  ageOf(key) {
+    const entry = this.#store.get(key)
+    return !entry || this.#isExpired(entry) ? null : Math.max(0, this.#now() - entry.storedAt)
   }
 
   #isExpired(entry) {
@@ -1075,6 +1085,10 @@ export class DhtDiscoveryStrategy extends DiscoveryStrategy {
 
   /**
    * Query the DHT for a value. Optionally apply a filter.
+   *
+   * A `DiscoveryRecord` is returned for its `ttl` after it was last stored on
+   * this node, by this node's clock, and as a `DiscoveryRecord`. Any other
+   * value is returned as it was stored, for as long as the node holds it.
    * @param {object} [filter]
    * @returns {Promise<Array>}
    */
@@ -1083,15 +1097,15 @@ export class DhtDiscoveryStrategy extends DiscoveryStrategy {
     const results = []
 
     // If filter has a key/podId, look it up directly
-    if (filter && filter.podId) {
-      const result = this.#dhtNode.findValue(filter.podId)
-      if (result.found) {
-        results.push(result.value)
-      }
-    } else if (filter && filter.key) {
-      const result = this.#dhtNode.findValue(filter.key)
-      if (result.found) {
-        results.push(result.value)
+    const key = filter?.podId || filter?.key
+    const result = key ? this.#dhtNode.findValue(key) : { found: false }
+    if (result.found) {
+      const { value } = result
+      if (typeof value?.podId === 'string' && value.podId && typeof value.ttl === 'number' && typeof value.discoveredAt === 'number') {
+        const record = DiscoveryRecord.fromJSON({ ...value, discoveredAt: Date.now() - this.#dhtNode.ageOf(key) })
+        if (!record.isExpired()) results.push(record)
+      } else {
+        results.push(value)
       }
     }
 

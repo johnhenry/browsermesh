@@ -289,6 +289,11 @@ The package root exports these modules:
 | share release (opt-in) | `createShareHolder`, `requestShareRelease`, `createReleaseRequest`, `createReleaseResponse`, `stealthReleaseChannel`, `stealthReleaseTag`, `RELEASE_REFUSALS` |
 | stealth threshold (opt-in) | `dealStealthShares`, `reconstructStealthSecret`, `verifyStealthShare`, `thresholdEpochKeys`, `stealthEpochKeyId`, `stealthShareSigningBytes` |
 
+**How long a peer is found.** A peer is found while it runs and for its `ttl` after the last sign of life, counted on the
+receiver's clock: `discoveredAt` on a record you receive is when your side last heard from the peer. A manager announces
+every `announceInterval` (15 seconds by default), which should stay well below the `ttl` (30 seconds by default).
+`ManualStrategy` finds a peer until you remove it.
+
 **`MeshFetchRouter` is addressing, not isolation.** It answers `mesh://` and `*.mesh.local` requests inside the app's own
 service worker, so what a peer returns is delivered on the app's origin. A peer's HTML or script that the page then renders
 runs with that origin (its storage, cookies and service worker). Route only sites the app trusts as much as its own code,

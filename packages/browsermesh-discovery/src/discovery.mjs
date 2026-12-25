@@ -94,7 +94,7 @@ export class DiscoveryRecord {
    * @param {string[]} [opts.capabilities] - List of capability tags
    * @param {object} [opts.metadata]     - Arbitrary metadata
    * @param {number} [opts.ttl]          - Time-to-live in ms (default 30000)
-   * @param {number} [opts.discoveredAt] - Timestamp when discovered
+   * @param {number} [opts.discoveredAt] - When this device last heard from the peer (ms, its own clock)
    * @param {string} [opts.source]       - Discovery source strategy type
    * @param {string} [opts.peerType]     - Canonical peer type (see PEER_TYPE).
    *   Unknown values are accepted but normalised to `'unknown'` to keep the
@@ -186,6 +186,76 @@ export class DiscoveryRecord {
   static fromJSON(data) {
     return new DiscoveryRecord(data);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Freshness of a record
+// ---------------------------------------------------------------------------
+//
+// A record lives for `ttl` after `discoveredAt`, and `isExpired()` reads this
+// device's clock. So `discoveredAt` has to be the time THIS side last heard from
+// the peer. On the wire the field is the sender's clock and only says which of
+// two announcements of one peer is the newer one.
+
+/** How long the newest announcement of a peer is remembered after it arrived. */
+const HEARD_MEMORY_MS = 10 * 60_000;
+
+/**
+ * Remembers the newest announcement of each peer, so that an old one that
+ * arrives again does not count as a sign of life. The sender's clock is only
+ * compared with itself. The memory is bounded: a peer that restarts after its
+ * clock was set back is refused for HEARD_MEMORY_MS at most.
+ */
+class HeardAnnouncements {
+  /** @type {Map<string, {sentAt: number, at: number}>} */
+  #heard = new Map();
+
+  /**
+   * @param {string} podId
+   * @param {*} sentAt - `discoveredAt` as it was sent
+   * @returns {boolean} false if this announcement, or a newer one, was heard before
+   */
+  isNew(podId, sentAt) {
+    const now = Date.now();
+    for (const [id, { at }] of this.#heard) {
+      if (now - at < HEARD_MEMORY_MS) break; // oldest first
+      this.#heard.delete(id);
+    }
+    if (typeof sentAt !== 'number') return true; // nothing to compare
+    if (sentAt <= this.#heard.get(podId)?.sentAt) return false;
+    this.#heard.delete(podId);
+    this.#heard.set(podId, { sentAt, at: now });
+    return true;
+  }
+}
+
+/**
+ * A record for a peer that something else than announcements shows to be there:
+ * a relay's member list, an open connection. It does not expire until `leave()`
+ * is called, and lives for its ttl from then on.
+ *
+ * @param {object} fields - As for `DiscoveryRecord`
+ * @returns {{record: DiscoveryRecord, present: boolean, leave: () => void, join: () => void}}
+ */
+function presence(fields) {
+  const record = new DiscoveryRecord(fields);
+  let at = record.discoveredAt;
+  const entry = {
+    record,
+    present: true,
+    leave() {
+      if (entry.present) at = Date.now();
+      entry.present = false;
+    },
+    join() { entry.present = true; },
+  };
+  Object.defineProperty(record, 'discoveredAt', {
+    configurable: true,
+    enumerable: true,
+    get: () => (entry.present ? Date.now() : at),
+    set: (value) => { at = value; },
+  });
+  return entry;
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +377,11 @@ export class BroadcastChannelStrategy extends DiscoveryStrategy {
   /** @type {Map<string, DiscoveryRecord>} */
   #peers = new Map();
 
+  #heard = new HeardAnnouncements();
+
+  /** @type {number} Time in the last announcement made here */
+  #announcedAt = 0;
+
   /**
    * @param {object} [opts]
    * @param {string} [opts.channelName='mesh-discovery'] - BroadcastChannel name
@@ -349,9 +424,11 @@ export class BroadcastChannelStrategy extends DiscoveryStrategy {
    */
   async announce(record) {
     if (this.#channel) {
+      // Later than the one before even if the clock was set back, or it would not count.
+      this.#announcedAt = Math.max(Date.now(), this.#announcedAt + 1);
       this.#channel.postMessage({
         type: DISCOVERY_ANNOUNCE,
-        record: record.toJSON(),
+        record: { ...record.toJSON(), discoveredAt: this.#announcedAt },
       });
     }
   }
@@ -384,13 +461,10 @@ export class BroadcastChannelStrategy extends DiscoveryStrategy {
   #handleMessage(data) {
     if (!data || typeof data !== 'object') return;
 
-    if (data.type === DISCOVERY_ANNOUNCE && data.record) {
+    if ((data.type === DISCOVERY_ANNOUNCE || data.type === DISCOVERY_RESPONSE) && data.record) {
       const record = DiscoveryRecord.fromJSON(data.record);
-      record.source = 'broadcast';
-      this.#peers.set(record.podId, record);
-      this._fireDiscovered(record);
-    } else if (data.type === DISCOVERY_RESPONSE && data.record) {
-      const record = DiscoveryRecord.fromJSON(data.record);
+      if (!this.#heard.isNew(record.podId, data.record.discoveredAt)) return;
+      record.discoveredAt = Date.now();
       record.source = 'broadcast';
       this.#peers.set(record.podId, record);
       this._fireDiscovered(record);
@@ -414,7 +488,7 @@ export class RelayStrategy extends DiscoveryStrategy {
   /** @type {string} */
   #podId;
 
-  /** @type {Map<string, DiscoveryRecord>} */
+  /** @type {Map<string, ReturnType<typeof presence>>} Members of the relay, by podId */
   #peers = new Map();
 
   /** @type {Function|null} */
@@ -470,6 +544,7 @@ export class RelayStrategy extends DiscoveryStrategy {
       this.#ws.close(1000, 'strategy stopped');
       this.#ws = null;
     }
+    for (const peer of this.#peers.values()) peer.leave();
     this.#peers.clear();
   }
 
@@ -497,7 +572,7 @@ export class RelayStrategy extends DiscoveryStrategy {
    */
   async query(filter) {
     const results = [];
-    for (const record of this.#peers.values()) {
+    for (const { record } of this.#peers.values()) {
       if (!record.isExpired() && record.matchesFilter(filter)) {
         results.push(record);
       }
@@ -550,6 +625,8 @@ export class RelayStrategy extends DiscoveryStrategy {
 
       ws.onclose = () => {
         this.#ws = null;
+        // Nobody says who leaves from here on.
+        for (const peer of this.#peers.values()) peer.leave();
         // Auto-reconnect after 3s if still active
         if (this.active) {
           this.#reconnectTimer = setTimeout(() => this.#connect(), 3000);
@@ -567,38 +644,39 @@ export class RelayStrategy extends DiscoveryStrategy {
   #handleMessage(msg) {
     if (msg.type === 'peers') {
       // Full peer list from server — sync our cache
-      for (const podId of msg.peers) {
-        if (podId === this.#podId) continue;
-        if (!this.#peers.has(podId)) {
-          const record = new DiscoveryRecord({
-            podId,
-            label: podId.slice(0, 8),
-            transport: 'relay',
-            source: 'relay',
-          });
-          this.#peers.set(podId, record);
-          this._fireDiscovered(record);
-        }
+      const listed = new Set(msg.peers);
+      for (const podId of this.#peers.keys()) {
+        if (!listed.has(podId)) this.#left(podId);
       }
+      for (const podId of listed) this.#joined(podId);
     }
 
-    if (msg.type === 'peer-joined') {
-      const { podId } = msg;
-      if (podId && podId !== this.#podId && !this.#peers.has(podId)) {
-        const record = new DiscoveryRecord({
-          podId,
-          label: podId.slice(0, 8),
-          transport: 'relay',
-          source: 'relay',
-        });
-        this.#peers.set(podId, record);
-        this._fireDiscovered(record);
-      }
-    }
+    if (msg.type === 'peer-joined') this.#joined(msg.podId);
 
-    if (msg.type === 'peer-left') {
-      this.#peers.delete(msg.podId);
+    if (msg.type === 'peer-left') this.#left(msg.podId);
+  }
+
+  /** The relay says `podId` is connected: it is there until the relay says it left. */
+  #joined(podId) {
+    if (!podId || podId === this.#podId) return;
+    const known = this.#peers.get(podId);
+    if (known && !known.record.isExpired()) {
+      known.join();
+      return;
     }
+    const peer = presence({
+      podId,
+      label: podId.slice(0, 8),
+      transport: 'relay',
+      source: 'relay',
+    });
+    this.#peers.set(podId, peer);
+    this._fireDiscovered(peer.record);
+  }
+
+  #left(podId) {
+    this.#peers.get(podId)?.leave(); // a DiscoveryManager holds the record too
+    this.#peers.delete(podId);
   }
 }
 
@@ -607,7 +685,8 @@ export class RelayStrategy extends DiscoveryStrategy {
 // ---------------------------------------------------------------------------
 
 /**
- * Allows explicit manual peer addition and removal.
+ * Allows explicit manual peer addition and removal. A peer is there until
+ * `removePeer()`: its `ttl` is not looked at, since nobody announces it.
  */
 export class ManualStrategy extends DiscoveryStrategy {
   /** @type {Map<string, DiscoveryRecord>} */
@@ -690,6 +769,12 @@ export class ManualStrategy extends DiscoveryStrategy {
  * This reduces dependency on the signaling server — peers can discover
  * each other transitively through the mesh itself.
  *
+ * A directly connected peer is there until `removePeer()`. Any other lives for
+ * three exchange intervals (30 s at least) after somebody was last connected to
+ * it: a list carries for each peer how long ago that was, so that two peers that
+ * tell each other about a third one do not keep it alive. A release that does
+ * not send these ages only makes a peer known, once.
+ *
  * Usage:
  *   const pex = new PexStrategy({ localId: podId })
  *   discoveryManager.addStrategy(pex)
@@ -702,8 +787,11 @@ export class PexStrategy extends DiscoveryStrategy {
   /** @type {string} */
   #localId;
 
-  /** @type {Map<string, DiscoveryRecord>} */
+  /** @type {Map<string, ReturnType<typeof presence>>} */
   #peers = new Map();
+
+  /** @type {Set<string>} Peers that a list without ages made known: no such list does it again. */
+  #toldWithoutAge = new Set();
 
   /** @type {Map<string, function>} podId -> sendFn */
   #transports = new Map();
@@ -748,7 +836,9 @@ export class PexStrategy extends DiscoveryStrategy {
     clearInterval(this.#timer);
     this.#timer = null;
     this.#transports.clear();
+    for (const peer of this.#peers.values()) peer.leave();
     this.#peers.clear();
+    this.#toldWithoutAge.clear();
   }
 
   /**
@@ -765,7 +855,7 @@ export class PexStrategy extends DiscoveryStrategy {
    */
   async query(filter) {
     const results = [];
-    for (const record of this.#peers.values()) {
+    for (const { record } of this.#peers.values()) {
       if (!record.isExpired() && record.matchesFilter(filter)) {
         results.push(record);
       }
@@ -784,16 +874,9 @@ export class PexStrategy extends DiscoveryStrategy {
     this.#transports.set(podId, sendFn);
 
     // Add as a discovered peer if not already known
-    if (!this.#peers.has(podId)) {
-      const record = new DiscoveryRecord({
-        podId,
-        label: podId.slice(0, 8),
-        transport: 'webrtc',
-        source: 'pex',
-      });
-      this.#peers.set(podId, record);
-      this._fireDiscovered(record);
-    }
+    const known = this.#live(podId);
+    if (known) known.join();
+    else this.#learn(podId);
 
     // Immediately send our peer list to the new peer
     this.#sendExchange(podId);
@@ -806,6 +889,7 @@ export class PexStrategy extends DiscoveryStrategy {
    */
   removePeer(podId) {
     this.#transports.delete(podId);
+    this.#peers.get(podId)?.leave();
   }
 
   /**
@@ -813,29 +897,29 @@ export class PexStrategy extends DiscoveryStrategy {
    * Creates DiscoveryRecords for any unknown peers and fires callbacks.
    *
    * @param {string} fromPodId
-   * @param {object} msg - { type: 'pex-exchange', peers: string[] }
+   * @param {object} msg - { type: 'pex-exchange', peers: string[], ages?: number[] }, `ages[i]` in ms
    */
   handleMessage(fromPodId, msg) {
     if (msg.type !== 'pex-exchange' || !Array.isArray(msg.peers)) return;
 
-    for (const podId of msg.peers) {
+    for (const [i, podId] of msg.peers.entries()) {
       if (podId === this.#localId) continue;
-      if (this.#peers.has(podId)) continue;
-
-      const record = new DiscoveryRecord({
-        podId,
-        label: podId.slice(0, 8),
-        transport: 'webrtc',
-        source: 'pex',
-      });
-      this.#peers.set(podId, record);
-      this._fireDiscovered(record);
+      const age = msg.ages?.[i];
+      const known = this.#live(podId);
+      if (typeof age !== 'number') {
+        // An earlier release: it lists a peer for good, also one that is gone.
+        if (!known && !this.#toldWithoutAge.has(podId)) this.#learn(podId, 0);
+        this.#toldWithoutAge.add(podId);
+      } else if (age >= 0 && age < this.#ttl) {
+        if (!known) this.#learn(podId, age);
+        else if (!known.present) known.record.discoveredAt = Math.max(known.record.discoveredAt, Date.now() - age);
+      }
     }
   }
 
   /** @returns {string[]} List of known peer IDs */
   knownPeers() {
-    return [...this.#peers.keys()];
+    return [...this.#peers.keys()].filter((podId) => this.#live(podId));
   }
 
   /** @returns {number} Number of peers with active transports */
@@ -845,14 +929,43 @@ export class PexStrategy extends DiscoveryStrategy {
 
   // ── Internal ──────────────────────────────────────────────────────
 
+  /** @returns {number} ms that a peer nobody is connected to stays known; an exchange may be late or lost */
+  get #ttl() {
+    return Math.max(30_000, 3 * this.#exchangeIntervalMs);
+  }
+
+  /** The entry of a peer that has not expired. An expired one is forgotten. */
+  #live(podId) {
+    const peer = this.#peers.get(podId);
+    if (!peer?.record.isExpired()) return peer;
+    this.#peers.delete(podId);
+    return undefined;
+  }
+
+  /** @param {number} [age] - ms since somebody was connected to it; without it, this pod is */
+  #learn(podId, age) {
+    const peer = presence({ podId, label: podId.slice(0, 8), transport: 'webrtc', source: 'pex', ttl: this.#ttl });
+    if (age !== undefined) {
+      peer.leave();
+      peer.record.discoveredAt -= age;
+    }
+    this.#peers.set(podId, peer);
+    this._fireDiscovered(peer.record);
+  }
+
   /** Send our peer list to a specific peer. */
   #sendExchange(targetPodId) {
     const sendFn = this.#transports.get(targetPodId);
     if (!sendFn) return;
+    const peers = this.knownPeers();
     sendFn({
       type: 'pex-exchange',
       from: this.#localId,
-      peers: [...this.#peers.keys()],
+      peers,
+      ages: peers.map((podId) => {
+        const { present, record } = this.#peers.get(podId);
+        return present ? 0 : Math.max(0, Date.now() - record.discoveredAt);
+      }),
     });
   }
 
@@ -1183,13 +1296,21 @@ export class DiscoveryManager {
   }
 
   /**
-   * Announce the local record to all strategies.
+   * Announce the local record to all strategies, with the time of this
+   * announcement as its `discoveredAt`.
    * @returns {Promise<void>}
    */
   async announce() {
+    let record = this.#localRecord;
+    if (Object.getPrototypeOf(record) === DiscoveryRecord.prototype) {
+      // A copy: a strategy may still be signing or sending the one before.
+      record = Object.assign(Object.create(DiscoveryRecord.prototype), record, { discoveredAt: Date.now() });
+    } else {
+      Reflect.set(record, 'discoveredAt', Date.now()); // a class of the app's own cannot be copied safely
+    }
     for (const s of this.#strategies) {
       try {
-        await s.announce(this.#localRecord);
+        await s.announce(record);
       } catch {
         // Ignore announce failures on individual strategies
       }
@@ -1282,7 +1403,7 @@ export class DiscoveryManager {
   _pruneExpired() {
     const now = Date.now();
     for (const [podId, record] of this.#peers) {
-      if (record.isExpired(now)) {
+      if (record.isExpired?.(now)) { // a strategy may return something else than a DiscoveryRecord
         this.#peers.delete(podId);
         for (const cb of this.#peerLostCallbacks) {
           cb(record);
