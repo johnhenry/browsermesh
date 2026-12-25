@@ -184,7 +184,7 @@ describe('caps and budgets', () => {
   })
 
   it('bytesPerConnection counts both directions of all of a session\'s streams, ends every one 0x49 and the session', async () => {
-    const { open, events } = make(caps({ bytesPerConnection: 1000 }))
+    const { open, events, guard } = make(caps({ bytesPerConnection: 1000 }))
     let ended = null
     const conn = open(PEER, { onEnd: (r) => { ended = r } })
     const codes = []
@@ -197,7 +197,9 @@ describe('caps and budgets', () => {
     assert.equal(ended, 'cap-bytes-per-connection')
     assert.deepEqual(codes, ['cap-bytes-per-connection 73', 'cap-bytes-per-connection 73'])
     assert.equal(a.account('up', 1), false)
-    assert.equal(events.filter((e) => e.event === 'end').length, 2)
+    // the chunk that broke the cap is in the record (and so in what the provider meters): the provider had read it
+    assert.deepEqual(events.filter((e) => e.event === 'end').map((e) => [e.bytesUp, e.bytesDown]), [[600, 0], [0, 401]])
+    assert.deepEqual(guard.counters().bytes, { up: 600, down: 401 })
   })
 
   it('egress\'s budgets: a refusal, a byte budget, a time budget, and what they hold freed exactly once', async () => {
@@ -301,6 +303,35 @@ describe('revocation and the kill switch', () => {
     assert.equal((await attempt(one, 'a.test')).outcome, 'killed 0x48')
     assert.deepEqual(guard.admit(PEER), { ok: false, reason: 'killed' })
     assert.deepEqual([guard.killed, guard.counters().streams.open, guard.counters().connections.open], [true, 0, 0])
+  })
+})
+
+describe('a peer that has gone', () => {
+  it('its core guard is forgotten with its last session, or with the dial that outlived it, and made anew when it comes back', async () => {
+    const made = []
+    const counting = { ...core, createRelayGuard: (...args) => { made.push(1); return core.createRelayGuard(...args) } }
+    let go
+    const gate = new Promise((r) => { go = r })
+    const policies = createWispRules({ rules: {}, where: 'test', core: counting })
+    const dial = async ({ host }) => { if (host === 'c.test') await gate; return { socket: fakeSocket(), address: PUBLIC, class: 'public' } }
+    const guard = createCoreWispGuard(counting, { policies, dial, classifyAddress, connectTimeoutMs: 5000 })
+    const open = () => guard.admit(PEER, { rules: policies.forPeer(true) }).client.openConnection()
+    const one = open(); const two = open()
+    await attempt(one, 'a.test')
+    one.end('consumer-left')
+    open().end('consumer-left')
+    assert.equal(made.length, 1, 'a session is still open')
+    const pending = attempt(two, 'c.test')
+    await tick()
+    two.end('consumer-left')
+    open().end('consumer-left')
+    assert.equal(made.length, 1, 'a stream is still being opened, and counts against the caps')
+    go()
+    await pending
+    open().end('consumer-left')
+    assert.equal(made.length, 2)
+    open().end('consumer-left')
+    assert.equal(made.length, 3)
   })
 })
 

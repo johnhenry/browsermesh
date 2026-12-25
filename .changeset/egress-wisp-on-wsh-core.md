@@ -17,7 +17,10 @@ The entries a page loads still contain no wsh. Grants, caps, budgets, refusal co
 - The idle cut can come up to a second after `idleTimeout`.
 - A destination socket that arrives after `connectTimeoutMs` is closed. It was left open before.
 - `perHost` counts one address as one, however it is written.
-- A CONNECT to port 0 is refused as a port (`0x48`), not as a host (`0x41`).
+- When a CONNECT is wrong in more than one way, the order of the checks decides its close code, and the order changed: port 0 is now `0x48` (it was `0x41`), and a host that is no destination on a port that is not allowed can be `0x41` where it was `0x48`, or the other way round.
+- A UDP CONNECT to a provider with UDP off is now in the audit and the refusal counters. The client is told `0x48`, as before.
+- An empty UDP datagram from a destination is not passed on to the client.
+- `limits.wispBufferFrames: 1` acts as 2.
 - A CONNECT whose host is not UTF-8 closes that stream (`0x41`) instead of the session.
 - A CLOSE or a DATA frame on stream 0 ends the session `bad-frame`. The first was a goodbye and the second was ignored.
 - Bytes after a CLOSE's reason or a CONTINUE's count are ignored.

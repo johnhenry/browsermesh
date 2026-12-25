@@ -3,6 +3,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import dgram from 'node:dgram'
 import * as core from '@johnhenry/wsh/wisp'
 import { classifyAddress } from '@johnhenry/wsh/address-guard'
 import { framedStreamTransport } from '../src/wisp-transport.mjs'
@@ -27,12 +28,12 @@ function destination(takes) {
   return s
 }
 
-function serve({ rules = {}, version = 2, udp = false, handshake = true, takes = true, session = {}, frameBytes = 65536, readDown = true } = {}) {
+function serve({ rules = {}, version = 2, udp = false, handshake = true, takes = true, session = {}, frameBytes = 65536, readDown = true, make = destination } = {}) {
   const policies = createWispRules({ rules: { ...rules, ...(udp ? { udp: true } : {}) }, where: 'test', core })
   const events = []; const sockets = []; const frames = []; const refusals = []
   const dial = async ({ host }) => {
     if (host === '10.0.0.1') throw Object.assign(new Error('private'), { code: 'ADDRESS_REFUSED', refused: [{ address: host, class: 'private' }] })
-    const socket = destination(takes); sockets.push(socket)
+    const socket = await make(takes); sockets.push(socket)
     return { socket, address: PUBLIC, class: 'public' }
   }
   const guard = createCoreWispGuard(core, { policies, dial, dialUdp: udp ? dial : undefined, classifyAddress, onEvent: (e) => { events.push(e); if (e.event === 'refused') refusals.push(e.reason) } })
@@ -52,6 +53,7 @@ function serve({ rules = {}, version = 2, udp = false, handshake = true, takes =
     raw(bytes) { inbox.push(bytes); poke() },
     send(...list) { for (const f of list) out.raw(encodeLengthPrefixed(f)) },
     leave() { gone = true; poke() },
+    unread: () => inbox.reduce((n, b) => n + b.byteLength, 0),
     readDown() { stuck = false; held.splice(0).forEach((r) => r()) },
     of: (id, type) => frames.filter((f) => f.streamId === id && f.type === type),
     closeOf: (id) => out.of(id, WISP_TYPE.CLOSE)[0]?.reason,
@@ -209,12 +211,23 @@ describe('floods', () => {
     const socks = [await s.open(1), await s.open(2), await s.open(3), await s.open(4)]
     for (let i = 0; i < 20; i++) for (const id of [1, 2, 3, 4]) s.send(encodeData(id, new Uint8Array(4000)))
     await settle(30)
-    const up = () => s.guard.counters().bytes.up
-    assert.ok(up() <= 108_000, `${up()} bytes were read`)
+    assert.ok(s.unread() >= 200_000, `${s.unread()} bytes were left`)
     assert.equal(await reasonOf(s), still)
     for (const x of socks) x.take()
     await settle(200)
     assert.equal(socks.reduce((n, x) => n + x.written.length, 0), 80, 'every frame got there')
+  })
+
+  it('bytes count when they are written to the destination, not when they arrive', async () => {
+    const s = serve({ takes: false })
+    const socket = await s.open()
+    s.send(...Array.from({ length: 32 }, () => encodeData(1, new Uint8Array(60_000))))
+    await settle(20)
+    assert.equal(s.guard.counters().bytes.up, 60_000)
+    s.send(encodeClose(1, 2))
+    await settle()
+    assert.equal(socket.written.length, 1)
+    assert.equal(s.events.find((e) => e.event === 'end').bytesUp, 60_000)
   })
 
   it('opening and closing in a loop: a closed stream\'s socket is closed at once, so the caps bound the sockets', async () => {
@@ -272,6 +285,38 @@ describe('an end in the middle of a transfer', () => {
     assert.equal(s.of(1, WISP_TYPE.DATA).length, 1)
     assert.equal(s.frames.filter((f) => f.streamId === 1).at(-1).type, WISP_TYPE.CLOSE)
     assert.deepEqual([a.written.length, a.destroyed, b.written.length, b.destroyed], [1, true, 1, false])
+  })
+
+  it('a destination that says only `error`, or only `close`, has failed: CLOSE 0x03, its socket closed and its place free', async () => {
+    for (const udp of [false, true]) {
+      for (const [event, ...args] of [['error', new Error('reset')], ['close', false], ['close']]) {
+        const s = serve({ udp })
+        const socket = await s.open(1, udp ? WISP_STREAM.UDP : WISP_STREAM.TCP)
+        socket.emit(event, ...args)
+        await settle()
+        assert.equal(s.closeOf(1), 0x03, `${event}, udp ${udp}`)
+        assert.equal(socket.destroyed, true)
+        assert.equal(s.guard.counters().streams.open, 0)
+        assert.equal(s.events.find((e) => e.event === 'end').reason, 'origin-error')
+        socket.emit('error', new Error('again'))
+        assert.equal(s.of(1, WISP_TYPE.CLOSE).length, 1)
+      }
+    }
+  })
+
+  it('a real UDP socket whose port nobody listens on: the stream ends 0x03 and frees its place', async (t) => {
+    const free = dgram.createSocket('udp4')
+    await new Promise((r) => free.bind(0, '127.0.0.1', r))
+    const { port } = free.address()
+    await new Promise((r) => free.close(r))
+    const make = async () => { const x = dgram.createSocket('udp4'); t.after(() => { try { x.close() } catch { /* closed, as it should be */ } }); await new Promise((r) => x.connect(port, '127.0.0.1', r)); return x }
+    const s = serve({ udp: true, make })
+    await s.open(1, WISP_STREAM.UDP)
+    for (let i = 0; i < 100 && s.closeOf(1) === undefined; i++) { s.send(encodeData(1, new Uint8Array(4))); await new Promise((r) => setTimeout(r, 20)) }
+    assert.equal(s.closeOf(1), 0x03)
+    assert.equal(s.guard.counters().streams.open, 0)
+    s.leave()
+    await s.over
   })
 
   it('the destination ends or fails: what it sent is delivered, then CLOSE, and the audit reason', async () => {

@@ -144,12 +144,7 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
         conn.core.frame() // a session's idle clock starts when its last stream goes, not at that stream's last byte
         tidy(conn)
       },
-      account(direction, n) {
-        const st = stats(conn.client)
-        if (direction === 'up') { stream.bytesUp += n; st.bytesUp += n } else { stream.bytesDown += n; st.bytesDown += n }
-        counters.bytes[direction] += n
-        return mine.account ? mine.account(direction, n) : true
-      },
+      account: (direction, n) => (mine.account ? mine.account(direction, n) : true),
       opened(lease) {
         stream = { type, host, port, address: lease.address, class: lease.class, grant: grant ?? { ok: true }, conn, lease, startedAt: now(), bytesUp: 0, bytesDown: 0 }
         req.stream = stream
@@ -235,7 +230,15 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
     let lease
     try { lease = await conn.core.openStream({ type, host, port, context: req }) } catch (e) { refused(req, e); throw e }
     if (onEnd) lease.onEnd(({ reason, closeCode }) => onEnd(reason, closeCode))
-    return lease
+    return { ...lease, account: (direction, n) => { count(req.stream, direction, n); return lease.account(direction, n) } }
+  }
+
+  /** What a stream moved. Counted before the caps are asked: the chunk that breaks one was read, so it is recorded and metered. */
+  function count(stream, direction, n) {
+    if (!streams.has(stream)) return
+    const st = stats(stream.conn.client)
+    if (direction === 'up') { stream.bytesUp += n; st.bytesUp += n } else { stream.bytesDown += n; st.bytesDown += n }
+    counters.bytes[direction] += n
   }
 
   function refused(req, e) {
@@ -290,21 +293,29 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
 const STREAM_ENDS = { 'client-closed': 'consumer-left', closed: 'consumer-left', 'remote-closed': 'closed', 'network-error': 'origin-error', 'max-queued-bytes': 'stream-abuse' }
 
 /**
- * A TCP destination as the core's session is given it: one write in flight, the rest queued here, at most `limit` frames, as this
- * package has always bounded a stream whose destination does not read. There is no `end`: a stream the client closed is over
- * now, with its place in the caps, so its socket is closed now too.
+ * The events of a destination, as the core's session hears them. `error`, or a `close` with no `end` before it, is a failure
+ * (`onFail`), whichever comes first and whether or not the other follows: the core waits for `close`, which a connected
+ * datagram socket does not send after an error.
  */
-function pacedSocket(socket, limit, onOver) {
+const listen = (socket, onFail) => (name, cb) => socket.on(name, name === 'error' || name === 'close' ? onFail : cb)
+
+/**
+ * A TCP destination as the core's session is given it: one write in flight, the rest queued here, at most `limit` frames, as this
+ * package has always bounded a stream whose destination does not read. `onWrite(n)` counts the bytes at each write; a no writes
+ * nothing. There is no `end`: a stream the client closed is over now, with its place in the caps, so its socket is closed now too.
+ */
+function pacedSocket(socket, limit, { onOver, onWrite, onFail }) {
   const queue = []
   let busy = false
   const next = () => {
     if (busy || queue.length === 0) return
     const [bytes, done] = queue.shift()
+    if (!onWrite(bytes.byteLength)) return
     busy = true
-    try { socket.write(bytes, () => { busy = false; done(); next() }) } catch { socket.destroy() }
+    try { socket.write(bytes, () => { busy = false; done(); next() }) } catch { onFail() }
   }
   return {
-    on: (name, cb) => socket.on(name, cb),
+    on: listen(socket, onFail),
     write(bytes, done) {
       if (queue.length + (busy ? 1 : 0) >= limit) { onOver(); return }
       queue.push([bytes, done])
@@ -317,11 +328,14 @@ function pacedSocket(socket, limit, onOver) {
 }
 
 /** A UDP destination: a datagram that does not fit one frame is dropped, never cut into several. */
-const wholeDatagrams = (socket, max) => ({
-  on: (name, cb) => socket.on(name, name === 'message' ? (m) => { if (m.byteLength <= max) cb(m) } : cb),
-  send: (bytes) => socket.send(bytes),
-  close: () => socket.close(),
-})
+function wholeDatagrams(socket, max, { onFail }) {
+  const on = listen(socket, onFail)
+  return {
+    on: (name, cb) => on(name, name === 'message' ? (m) => { if (m.byteLength <= max) cb(m) } : cb),
+    send: (bytes) => socket.send(bytes),
+    close: () => socket.close(),
+  }
+}
 
 /**
  * Serve one Wisp session with the core's `createWispServer`, over egress's stream pair (`framedStreamTransport`) and a
@@ -338,10 +352,14 @@ export function serveCoreWispSession(core, { transport, connection, version = 2,
     close: (reason) => connection.end(cause ?? reason),
     async openStream(req) {
       const lease = await connection.openStream(req)
-      const socket = req.type === 'udp'
-        ? wholeDatagrams(lease.socket, transport.maxMessageBytes - 5)
-        : pacedSocket(lease.socket, 2 * bufferFrames, () => lease.end('grant-exceeded', WISP_CLOSE.ConnThrottled))
-      return { ...lease, socket, release: (reason) => lease.release(STREAM_ENDS[reason] ?? cause ?? reason) }
+      const onFail = () => lease.end('origin-error', WISP_CLOSE.NetworkError)
+      const release = (reason) => lease.release(STREAM_ENDS[reason] ?? cause ?? reason)
+      if (req.type === 'udp') return { ...lease, release, socket: wholeDatagrams(lease.socket, transport.maxMessageBytes - 5, { onFail }) }
+      const socket = pacedSocket(lease.socket, 2 * bufferFrames, {
+        onFail, onWrite: (n) => lease.account('up', n), onOver: () => lease.end('grant-exceeded', WISP_CLOSE.ConnThrottled),
+      })
+      // The core counts a frame when it arrives. It waits here until it is written, and only then has it moved.
+      return { ...lease, release, socket, account: (direction, n) => direction === 'up' || lease.account(direction, n) }
     },
   }
   const server = core.createWispServer({
