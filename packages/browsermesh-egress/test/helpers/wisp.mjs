@@ -6,8 +6,9 @@
  * classified by wsh's real address guard, and every connection goes to a local listener the test started.
  */
 import { classifyAddress } from '@johnhenry/wsh/address-guard'
+import * as wispCore from '@johnhenry/wsh/wisp'
 import { rig, until, deferred } from './mesh.mjs'
-import { WISP_STREAM, WISP_TYPE, encodeConnect, encodeData, encodeClose, encodeInfo, parseFrame } from '../../src/wisp-frames.mjs'
+import { WISP_STREAM, WISP_TYPE, encodeConnect, encodeData, encodeClose, encodeInfo, parseFrame } from './wisp-codec.mjs'
 
 export const WISP_OPEN = 'egress:wisp:open'
 
@@ -16,7 +17,7 @@ export async function wispRig(cleanups, { wisp = {}, egress = {}, ...rest } = {}
   const extra = typeof egress === 'function' ? egress : () => egress
   return rig(cleanups, {
     ...rest,
-    egress: (pods) => ({ ...(wisp === false ? {} : { wisp: { classifyAddress, ...wisp } }), ...extra(pods) }),
+    egress: (pods) => ({ ...(wisp === false ? {} : { wisp: { classifyAddress, ...wisp }, wispCore }), ...extra(pods) }),
   })
 }
 

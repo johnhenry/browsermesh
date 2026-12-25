@@ -18,9 +18,8 @@ import { checkHost, setsCovering, compileSets, EGRESS_SCOPES } from './destinati
 import { BUDGET_NAMES, EgressError, REFUSAL_CODES, refusalAnswer } from './errors.mjs'
 import { CONSUMER_HEADER, DEFAULT_FETCH_METHODS, FETCH_USER_AGENT, KNOWN_METHODS, MAX_HEADERS, NO_BODY_STATUSES, REDIRECT_STATUSES, headerBytes, originOf, parseTarget, requestHeaders, responseHeaders } from './http-policy.mjs'
 import { createByteBudget, createInflight, createRateLimiter, resolveLimits } from './limits.mjs'
-import { combineStreamRules, parseStreamRules } from './wisp-policy.mjs'
-import { createWispGuard } from './wisp-guard.mjs'
-import { framedStreamTransport, serveWispSession } from './wisp-session.mjs'
+import { createCoreWispGuard, createWispRules, isWispCore, serveCoreWispSession } from './wisp-core.mjs'
+import { framedStreamTransport } from './wisp-transport.mjs'
 import {
   CONNECT_METHOD, EGRESS_CONSUMER, EGRESS_PROTOCOL, EGRESS_VERSIONS, END_METHOD, FETCH_METHOD, KIND_DOWN, KIND_UP, MAX_ANSWER_ADDRESSES, RESOLVE_METHOD, UDP_METHOD, WISP_METHOD,
   createFrameReader, encodeDatagram, signedRequestBytes, validateConnect, validateFetch, validateResolve, validateStreamMeta, validateWisp,
@@ -122,10 +121,12 @@ const endedAnswer = (conn) => (conn.endReason === 'shutdown' ? refusalAnswer('sh
  *   needs the TCP (or UDP) grant a `connect` (or `udp`) to that host and port needs. Wisp streams reach public addresses only,
  *   judged on the address dialled (`classifyAddress`, wsh's classifier from `./node`, judges it again), and count against the
  *   limits above as connections do.
+ * @param {object} [opts.wispCore] - the shared Wisp core, `@johnhenry/wsh/wisp` of wsh 0.69.0 or later. `nodeDialer()` returns it, so
+ *   spreading that into these options passes it. Wisp needs it: with `wisp` on and no core, `start()` throws.
  */
 export function createMeshEgress({
   service, registry, dial, resolve, exchange, dialUdp, fetchMethods = DEFAULT_FETCH_METHODS, identifyConsumers = false, auditUrls = 'none', sets, wide, blockedPorts = DEFAULT_BLOCKED_PORTS,
-  blockedUdpPorts = DEFAULT_BLOCKED_UDP_PORTS, connectByResolvedAddress = false, keepAlive: keepAliveOption, limits: limitOptions, allowFrom, deny, verifyRequest, indicator, unattended, onAudit, onMeter, clock, recheckIntervalMs = 30_000, protocol = EGRESS_PROTOCOL, onLog, wisp: wispOption,
+  blockedUdpPorts = DEFAULT_BLOCKED_UDP_PORTS, connectByResolvedAddress = false, keepAlive: keepAliveOption, limits: limitOptions, allowFrom, deny, verifyRequest, indicator, unattended, onAudit, onMeter, clock, recheckIntervalMs = 30_000, protocol = EGRESS_PROTOCOL, onLog, wisp: wispOption, wispCore,
 } = {}) {
   const api = service && typeof service === 'object' ? (service.api ?? service) : null
   if (typeof api?.serveProtocol !== 'function') throw new TypeError('createMeshEgress: service is a mesh service with serveProtocol (createMeshProtocolService)')
@@ -173,7 +174,9 @@ export function createMeshEgress({
     } else throw new TypeError('createMeshEgress: allowFrom is a non-empty list of pod ids, or a function')
   }
 
+  if (wispCore !== undefined && !isWispCore(wispCore)) throw new TypeError('createMeshEgress: wispCore is the Wisp core of @johnhenry/wsh 0.69.0 or later (`nodeDialer()` and `wispCore` of the ./node entry give it)')
   // Wisp: off unless the operator says so. The ceiling is checked now, so a bad block refuses the provider, not the first session.
+  let wispRules = null
   let wispCeiling = null
   let wispRulesFor = null
   let wispClassify = null
@@ -181,7 +184,8 @@ export function createMeshEgress({
     const o = wispOption === true ? {} : wispOption
     if (!o || typeof o !== 'object' || Array.isArray(o)) throw new TypeError('createMeshEgress: wisp is true, or { rules, rulesFor, classifyAddress }')
     for (const k of Object.keys(o)) if (!['rules', 'rulesFor', 'classifyAddress'].includes(k)) throw new TypeError(`createMeshEgress: wisp.${k} is not an option (rules, rulesFor, classifyAddress)`)
-    wispCeiling = parseStreamRules(o.rules ?? {}, { where: 'createMeshEgress: wisp.rules' })
+    wispRules = createWispRules({ rules: o.rules ?? {}, where: 'createMeshEgress: wisp.rules', core: wispCore })
+    wispCeiling = wispRules.ceiling
     if (o.rulesFor !== undefined && typeof o.rulesFor !== 'function') throw new TypeError('createMeshEgress: wisp.rulesFor is a function of a pod id')
     if (o.classifyAddress !== undefined && typeof o.classifyAddress !== 'function') throw new TypeError('createMeshEgress: wisp.classifyAddress is a function of an address')
     wispRulesFor = o.rulesFor ?? null
@@ -282,8 +286,9 @@ export function createMeshEgress({
   const wispEnd = (reason) => ({ 'cap-bytes-per-connection': 'byte-budget', 'grant-exceeded': 'stream-abuse' })[reason]
     ?? (['closed', 'revoked', 'shutdown', 'killed', 'bad-frame', 'byte-budget', 'consumer-budget', 'idle', 'time-budget', 'stream-abuse', 'origin-error', 'consumer-left', 'up-timeout'].includes(reason) ? reason : 'closed')
 
-  const wispGuard = wispCeiling && createWispGuard({
-    rules: wispCeiling,
+  // Without the core there is no guard, and `start()` refuses.
+  const wispGuard = wispCeiling && wispCore && createCoreWispGuard(wispCore, {
+    policies: wispRules,
     // Every Wisp stream is dialled as a wildcard grant's destination is: PUBLIC addresses only, whatever `allowPrivate` admits for a named `connect`.
     dial: (r) => dial({ ...r, wide: true }),
     dialUdp: dialUdp ? (r) => dialUdp({ ...r, wide: true }) : undefined,
@@ -1032,8 +1037,7 @@ export function createMeshEgress({
       if (!(await verified(req, 'wisp', { host: undefined, port: undefined }))) return refuse(req, 'wisp', refusalAnswer('bad-request'), { detail: 'request-unverified' })
       let rules
       try {
-        const block = wispRulesFor ? wispRulesFor(peer) : true
-        rules = combineStreamRules(wispCeiling, block === true || block === undefined || block === null ? true : parseStreamRules(block, { where: 'wisp.rulesFor', grant: true }))
+        rules = wispRules.forPeer(wispRulesFor ? wispRulesFor(peer) : true)
       } catch (e) {
         log('egress:wisp-rules', { peer, why: e?.message })
         return refuse(req, 'wisp', refusalAnswer('wisp-not-granted'))
@@ -1078,14 +1082,13 @@ export function createMeshEgress({
         endConnection(conn, 'killed')
         return
       }
-      conn.session = serveWispSession({
+      conn.session = serveCoreWispSession(wispCore, {
         transport: conn.transport,
         connection,
         version: conn.version,
         udp: conn.rules.udp && typeof dialUdp === 'function',
         bufferFrames: limits.wispBufferFrames,
         maxQueuedBytes: limits.maxWispQueuedBytes,
-        highWater: WISP_HIGH_WATER,
         // A protocol break by the client is its own reason; the others map onto END_REASONS.
         onEnd: (reason) => (reason === 'bad-frame' ? endConnection(conn, 'bad-frame') : endConnection(conn, wispEnd(reason))),
       })
@@ -1184,6 +1187,7 @@ export function createMeshEgress({
       if (stopped) throw new Error('createMeshEgress: this provider was stopped')
       if (started) return
       if (!indicator && unattended !== true) throw new TypeError('createMeshEgress: start() needs an indicator (the person at this pod sees what it lends and can stop it) or unattended: true')
+      if (wispCeiling && !wispCore) throw new TypeError('createMeshEgress: Wisp needs the shared Wisp core: spread `nodeDialer()` into the options, or pass `wispCore` from the ./node entry (it is undefined there when the installed @johnhenry/wsh is older than 0.69.0)')
       started = true
       if (typeof registry.onAccessChange === 'function') offAccess = registry.onAccessChange((change) => recheck(change?.pubKey))
       interval = unref(setInterval(() => recheck(), recheckIntervalMs))
@@ -1215,12 +1219,12 @@ export function createMeshEgress({
      * and every later `wisp` request is refused `not-offered`; the rest of the provider keeps serving. It cannot be undone.
      */
     get wisp() {
-      if (!wispGuard) return null
+      if (!wispCeiling) return null
       return {
-        kill: () => { wispGuard.kill('killed'); for (const conn of [...conns]) if (conn.form === 'wisp') endConnection(conn, 'killed') },
-        get killed() { return wispGuard.killed },
+        kill: () => { wispGuard?.kill('killed'); for (const conn of [...conns]) if (conn.form === 'wisp') endConnection(conn, 'killed') },
+        get killed() { return wispGuard?.killed ?? false },
         get rules() { return wispCeiling },
-        counters: () => ({ ...wispGuard.counters(), sessions: { open: [...conns].filter((c) => c.form === 'wisp' && c.opened).length, opened: wispCounters.sessions, ended: { ...wispCounters.ended } } }),
+        counters: () => ({ ...wispGuard?.counters(), sessions: { open: [...conns].filter((c) => c.form === 'wisp' && c.opened).length, opened: wispCounters.sessions, ended: { ...wispCounters.ended } } }),
       }
     },
     stats() {

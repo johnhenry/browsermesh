@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { WebSocketServer } from 'ws'
 import { client as wispClient, packet } from '@mercuryworkshop/wisp-js/client'
 import { wispWebSocketClass } from '../src/index.mjs'
-import { WISP_CLOSE, encodeClose, encodeConnect, encodeContinue, encodeData, encodeInfo, parseFrame } from '../src/wisp-frames.mjs'
+import { WISP_CLOSE, encodeClose, encodeConnect, encodeContinue, encodeData, encodeInfo, parseFrame } from './helpers/wisp-codec.mjs'
 import { patternChunk, patternByte, PUBLIC } from './helpers/mesh.mjs'
 import { wispRig, WISP_OPEN } from './helpers/wisp.mjs'
 

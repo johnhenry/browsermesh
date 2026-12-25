@@ -58,7 +58,7 @@
   "peerDependencies": {
     "@johnhenry/browsermesh-apps": ">=0.21.0 <1.0.0",
     "@johnhenry/browsermesh-netway": ">=0.3.0 <1.0.0",
-    "@johnhenry/wsh": ">=0.55.0 <1.0.0"
+    "@johnhenry/wsh": ">=0.69.0 <1.0.0"
   },
   "peerDependenciesMeta": {
     "@johnhenry/wsh": {
