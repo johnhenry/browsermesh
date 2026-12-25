@@ -84,6 +84,9 @@ Locally you may point Playwright at a browser you already have with
   the untrusted label, cancel reaching the tool's signal, list-changed. wsh's browser-safe `page` entry is
   served from `node_modules` for this (`/vendor/wsh/`), the one third-party module the harness serves; the
   default DOM dialog of that bridge is not used (the harness answers with its own `prompt`).
+- The `sendBuffer` option on a browser's own data channel (`send-buffer.spec.mjs`, #491): a 4 MiB burst arrives whole and in
+  order with the option off and on; on, part of it is held on the page's side, the channel's buffer stays at the high-water
+  mark and one frame at most, and `bufferedamountlow` drains the rest. The times it prints are a reading, not a check.
 - A page that answers real HTTP (`@johnhenry/browsermesh-ingress`, `ingress.spec.mjs`, `docs/design/http-ingress.md`):
   the page serves a `(Request) => Response` handler on the protocol `http`, the ingress and a Node listener run in
   the test process (a real `node-datachannel` peer for the page's own `RTCPeerConnection`, signalled through
