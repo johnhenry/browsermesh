@@ -1090,7 +1090,12 @@ export class CloudStorage {
     // without needing an acknowledgement protocol this phase doesn't have.
     for (const delayMs of [0, 20, 150]) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
-      await this.#manifestSyncApi.syncWith(pubKey, { missingOnly: delayMs > 0 })
+      try {
+        await this.#manifestSyncApi.syncWith(pubKey, { missingOnly: delayMs > 0 })
+      } catch (err) {
+        if (err?.code === 'MANIFEST_SYNC_NO_ACCESS') return // its access changed meanwhile
+        throw err
+      }
     }
     this.#events.emit('cloud-storage:grant-issued', { bucket: this.#bucket, pubKey, scopes: list })
   }
