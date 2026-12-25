@@ -140,7 +140,8 @@ into one would mean buffering indefinitely.
 `meshctl hosts` prints one entry per host and reports a failed host in its own entry (`error: { code, message }`), so a
 single refused or silent host does not hide the others. Its exit code says whether anything worked: **0 if at least one
 host answered; if every listed host failed, the exit code they share (3 if all were refusals such as `WSH_REFUSED`, 6 if
-all timed out, and so on), or 1 when they failed in different ways.** The document is printed either way. Before this
+all timed out, and so on), or 1 when they failed in different ways.** The document is printed either way, on
+stdout; when no host answered, stderr also gets an error document with each host's reason. Before this
 rule `hosts` exited 0 even when every host refused, so a script that checked only the exit code missed "nothing worked".
 
 Every `POD_HOST_ERROR` code from `host-protocol.mjs` round-trips as
