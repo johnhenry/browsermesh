@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.32.0
+
+### Minor Changes
+
+- f6a834b: `CloudStorage`, `createCloudStorageBackend()`, `createMeshRelayBackend()`, `createMeshDht()`, `createSwarmService()`, `createServerlessFetchRouter()` and `BrowserMeshWebSocket` work in a browser. Before, they threw there, because they found their optional peer with Node's `require()`.
+
+  In a page, import the peer once before you use them: `import '@johnhenry/browsermesh-apps/peers/netway'` for the first three, `import '@johnhenry/browsermesh-apps/peers/discovery'` for the next three. `createMeshNode()` does the second one itself. `BrowserMeshWebSocket` needs no optional peer any more. Nothing changes in Node.
+
+  `CloudStorage` and the encrypted store no longer try to load `node:crypto` in a page. A strict content security policy reported that.
+
+  In a page, `CloudStorage` stored an object of about 130,000 bytes or more, but `get()` failed with "Maximum call stack size exceeded". Objects of any allowed size now come back; those that are already stored can be read too. The relay backend, the encrypted store and the timestamp proofs had the same fault.
+
+  `CloudStorage.put()` refuses an object that is too large, with `code: 'CLOUD_STORAGE_TOO_LARGE'` and the limit (12 MiB, less the key, content type and metadata). Before, it failed with "Socket is closed", and later calls on that store failed too.
+
+### Patch Changes
+
+- 109d035: `PeerNode.adoptIncomingSession()` now works with a `WebRTCTransport` that is passed in directly, for example one from `HandshakeCoordinator`. It listened only through `onMessage()`, `onClose()` and `onError()`, which that class does not have. So the messages did not arrive, and after a close the session stayed active. Now a transport that has `on(event, callback)` instead is heard too. The same holds for `connectToPeer()`.
+
+  **Who the peer is.** To get a peer that has proven its key, use `createMeshNode()`: the proof is made in its WebRTC negotiator, not in `PeerNode`. A transport from `HandshakeCoordinator` has only the id that the signalling server gives for the peer. Its messages, which were dropped until now, are delivered under that id. If you pass such a transport in, make sure that you trust the server to check ids, or check the peer yourself first.
+
+  A session that has ended gets no more messages or errors from its transport. Its close is still announced, once. Before, a late message was still delivered after a close, `disconnectPeer()` or `removePeer()`, and a transport that was adopted again delivered each message twice.
+
+- a8d2f1e: `CloudStorage`: a lost message no longer locks a granted peer out of a bucket.
+
+  A peer asked for the bucket key once, when its first grant arrived. If that request or the answer was lost, every later `put()`, `get()` and `grant()` ended in `CLOUD_STORAGE_KEY_UNAVAILABLE`. A call that waits for the key now asks the bucket's admins again, at most twice a second.
+
+  New: `requestKey()` on the API of `createKeyDistributionService`.
+
+- fc15957: `CloudStorage` objects of more than about 196,000 bytes now reach other peers over WebRTC. Before, `put()` answered `durability: 'local-only'` after 2 seconds, although a replica was connected, and `get()` on another peer failed after 3 seconds. The object was stored in pieces of 256 KiB, and one piece, encrypted and encoded, was larger than the 262,144 bytes that one message over a data channel can have. New objects are stored in pieces of 128 KiB. Peers with 0.31.0 can read them, and new releases read objects stored by 0.31.0.
+
+  Larger objects that an earlier release stored do not have to be stored again if both peers have this release: `get()` on another peer then receives their pieces in two parts. A peer with an earlier release can read such an object only after it has been stored again with this one.
+
+  Also:
+
+  - When a piece cannot be sent, `put()` and `get()` no longer wait for a timeout. `get()` says why it failed.
+  - At most 8 pieces are on the way to a replica at a time, of all `put()` calls together. A large object could overflow the send queue of a wsh link (4 MiB). If `put()` has answered after its 2 seconds, the rest is still sent while the store is open and the link holds.
+  - `put()` refuses a key, content type and metadata that are over the limit without any data too, with `code: 'CLOUD_STORAGE_TOO_LARGE'`.
+  - After a `get()` of an object that is too large to read, the next call on the store works. Before, it failed.
+
+- c19648a: A `CloudStorage` bucket with about a thousand objects or more now syncs over WebRTC. The list of its objects was one message, and a data channel takes at most 262,144 bytes in one: 700 small objects worked, with 1,200 `grant()` failed with "Message size exceeds limit" and other peers no longer saw new objects. The list now goes out in pages.
+
+  - A list that arrives only in part never deletes anything. If the connection breaks between two pages, the rest is sent when it is back, without another `put()`, after at most 30 seconds.
+  - After a change, a peer is sent only what it has not confirmed. Before, every `put()` and `delete()` sent the whole list. Entries that another peer wrote are no longer sent along; every receiver refused them.
+  - One object whose key and metadata alone are too large for a message does not hold up the others. New event of `createManifestSyncService()`: `manifest-sync:entry-not-sent`.
+  - `manifest-sync:entry-merged` now names only the keys that changed.
+  - Access is checked before every page.
+  - New option of its API: `syncWith(peer, { missingOnly: true })`. `syncWith()` to a peer that is neither watched nor has `read` access rejects with `code: 'MANIFEST_SYNC_NO_ACCESS'`: call `watch(peer)` first.
+
+  `put()` now answers `durability: 'replicated'` only when a replica has confirmed the object's entry in its list as well. Before, the acknowledged data was enough, also when the list never arrived, and the replica could not find the object.
+
+  - `'local-only'` comes with a `reason`, a text that says why.
+  - A replica with 0.31.0 or earlier does not confirm the list. With such a replica the answer is now always `'local-only'`, also if it got everything.
+  - A replica gets entries of the list only from the peer that designated it, as before. A `put()` on another peer sends it the data and answers `'local-only'`.
+  - New event `cloud-storage:replicated` `{ bucket, key, to }`: a replica has the object, also when `put()` answered before that.
+
+  A peer with 0.31.0 reads the pages. It does not confirm them, so it is sent the whole list after a change, at most once a second if that is more than one page. Its own list still has to fit one message.
+
+- 89cbc39: Two `CloudStorage` backends on the same `dbName` no longer lose each other's entries. Each one wrote its whole manifest over what the other had stored since. A save now merges in what is stored first, by the manifest's last-write-wins rule, so a deleted key stays deleted. An open backend sees what another one stored after its own next write or a reload, as before.
+
+  The bucket key in use is now always the stored one:
+
+  - If two backends store their first object, the second uses the key that the first created instead of writing its own over it.
+  - `importKeyRaw()` refuses a different key that another backend stored at the same moment, unless `overwrite` is given.
+  - A key that could not be saved is not used, so a `put` no longer answers `stored: true` for an object that nobody can read after a reload.
+  - If the storage was cleared while a backend is open, its next `put` stores the key again.
+
+  This applies where several backends share an IndexedDB, such as two tabs of one site, Electron windows, or Node with an IndexedDB implementation.
+
+  The read and the write are done under a Web Lock. Where there are no Web Locks, two writes at the same moment can still lose one, and two first writes can each make a key, which leaves the objects of one of them unreadable.
+
+  Reload every open tab after updating: one that still runs an older version can write its own key over a new one.
+
 ## 0.31.0
 
 ### Minor Changes

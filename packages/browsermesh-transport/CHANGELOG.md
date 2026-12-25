@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.15.0
+
+### Minor Changes
+
+- 62c44da: `WebRTCTransport`: `connect()` and `handleOffer()` reject when the connection fails or is closed before the data channel opens. Before, they never settled, although the transport's state was already `closed`. A handshake no longer loses an answer that arrives before `sendOffer()` returns, a data channel that arrives before `sendAnswer()` returns, or candidates that arrive before the remote description (up to 256 are held). `open` fires once per connection.
+
+  `close` is fired after the old connection is gone, so its handler can call `connect()` again.
+
+  If you call `connect()` or `handleOffer()` without awaiting it, handle its rejection: an unhandled one ends a Node process.
+
+- 17eab7e: `WebRTCTransport` no longer gets stuck. When a step of the handshake fails (the signaler throws, the answer cannot be used or does not come), the promise rejects with that error, the connection is closed, `close` fires, and `connect()` works again.
+
+  `handleOffer()` on a transport that is already connecting or connected now rejects and leaves the connection alone. Before, it put an open transport back to `connecting` and never settled. After a close, it makes a new connection.
+
+### Patch Changes
+
+- 09e614c: `HandshakeCoordinator.connectToPeer()` connects when the first answer it gets belongs to an earlier offer, for example because the page was reloaded while that answer was on its way. Before, the dial failed 2 s after the right answer had come, and only the next one connected. Now the same dial sends a new offer then, as long as its `timeout` has not passed; from the second time on after a random pause of up to 3 s, so that two tabs with the same id do not keep offering in step. For this, `WebRTCTransport.connect()` rejects with `error.code` `'WEBRTC_TWO_ANSWERS'` in that case. The messages are unchanged. The repair needs this release on both sides.
+- e9fe12b: `HandshakeCoordinator`: a side that closes a connection and dials again at once connects. Before, its message could arrive before the close, was ignored, and the dial timed out after 30 s. The other side now remembers the message and announces it as `incoming` when it learns that the peer closed, so an offer can be announced twice. After a close of its own it drops what it remembered.
+
+  An offer that comes while another offer of the same peer is being answered no longer ends that handshake at once: the handshake gets 400 ms. When its ICE is connected by then, it gets one second, or on a slow network six times as long as ICE took, up to 3 s. So a peer whose page reloads during a handshake can wait that much longer for its new connection: up to one second on a fast network, up to 3 s on a slow one. When the signalling server vouched for the sender of the first offer and not of the new one, the wait is up to 3 s. Offers without a usable SDP are refused, offers that were already replaced are ignored, and a peer gets at most four new connections per second, for its newest offer. With a signalling server that neither stamps nor checks who sends (`sourceVerified` is missing), somebody who sends offers under a peer's id from before a dial can keep that dial from connecting: with an offer about every 400 ms or faster on a fast network, and with fewer on a slow one.
+
+  `WebRTCTransport.connect()` rejects 2 s after a second, different answer if the data channel has not opened by then. Before, it waited until the connection failed, about 40 s. A `close` callback of `WebRTCTransport` gets `{ local }`: true when `close()` was called on this side. `getStats().iceState` is the state at the time of the call, and `getStats().iceConnectedMs` is how long ICE took on the side that answered.
+
+- 4a4f2fc: `HandshakeCoordinator.connectToPeer()` tries once more when a new connection closes by itself right after the answer. This happens rarely with `node-datachannel`. Before, the dial failed, or waited until its timeout. The new attempt uses the time that is left of the dial. `WebRTCTransport` marks such an error with `code: 'WEBRTC_CLOSED_EARLY'`. Both packages are needed for it. With an older release on the other side, such a dial can fail at its timeout instead of at once.
+
+  `onIncomingConnection()` can be called twice for one peer in this case. Count connections at the `connected` event.
+
 ## 0.14.0
 
 ### Minor Changes

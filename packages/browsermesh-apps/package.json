@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-apps",
-  "version": "0.31.0",
+  "version": "0.32.0",
   "description": "The application layer of browsermesh: createMeshNode(), the protocol channel and access registry that the service packages build on, and the marketplace, chat, payments, compute, orchestration, storage and agent-tool modules",
   "type": "module",
   "main": "./src/index.mjs",
