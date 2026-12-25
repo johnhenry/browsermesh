@@ -640,12 +640,13 @@ function resolveCloudStorageBackendClass() {
    * @returns {Promise<Array<{cid: string, iv: string}>>}
    */
   async #encryptAndChunk(plaintext) {
+    const key = this.#bucketKey // one key for the whole object
     const chunks = []
     let offset = 0
     do {
       const slice = plaintext.subarray(offset, Math.min(offset + CHUNK_SIZE, plaintext.length))
       const iv = generateIV()
-      const ciphertext = await aesEncrypt(slice, this.#bucketKey, iv)
+      const ciphertext = await aesEncrypt(slice, key, iv)
       const cid = await IndexedDBChunkStore.computeCid(ciphertext)
       await this.#chunkStore.save(cid, ciphertext)
       chunks.push({ cid, iv: toBase64(iv) })
@@ -711,11 +712,11 @@ function resolveCloudStorageBackendClass() {
    */
   async #ensureKey() {
     await this.#ensureReady()
-    if (this.#bucketKey) return
-    await this.#loadKey() // another instance on this storage (a second tab) may have created it since
-    if (this.#bucketKey) return
-    if (this.#mayCreateKey && !(await this.#mayCreateKey())) throw new Error(KEY_NOT_AVAILABLE)
-    if (this.#bucketKey) return // created or received while the guard was asked
+    // The stored key is the one to use: another instance on this storage (a second tab) may have created or replaced it, and the
+    // storage may have been cleared.
+    const stored = await this.#storedKey()
+    if (stored) { this.#bucketKey = stored; return }
+    if (!this.#bucketKey && this.#mayCreateKey && !(await this.#mayCreateKey())) throw new Error(KEY_NOT_AVAILABLE)
     await this.#saveKeyDocs({ createKey: true })
   }
 
@@ -762,39 +763,53 @@ function resolveCloudStorageBackendClass() {
   }
 
   async #loadKey() {
-    // `importKeyRaw()` (Phase E) sets `#bucketKey` directly, and may do so
-    // before this runs or while the load below is in flight: never replace
-    // a key that is already held.
+    // `importKeyRaw()` (Phase E) may set `#bucketKey` before this runs or
+    // while the load below is in flight: never replace a key that is already held.
     if (this.#bucketKey) return
+    const stored = await this.#storedKey()
+    if (stored) this.#bucketKey ??= stored
+  }
+
+  /** @returns {Promise<Uint8Array|null>} The key in the storage. */
+  async #storedKey() {
     const doc = findKeyDoc((await this.#keyStorage.load()) || [])
-    if (doc) this.#bucketKey ??= fromBase64(doc.key)
+    return doc ? fromBase64(doc.key) : null
   }
 
   /**
    * Write what the key storage holds: the bucket key and the founder. `save()`
-   * replaces everything stored, so both are always written together. The
-   * founder stays as stored unless `founder` is given, and so does a key this
-   * instance does not hold: another one on the same storage (a second tab) may
-   * have written either at any time.
+   * replaces everything stored, so both are always written together. What is
+   * stored stays unless `founder` or `importKey` replaces it: another instance
+   * on the same storage (a second tab) may have written either at any time.
+   * Which key it is, is decided here, where no other instance writes, and it is
+   * held (`#bucketKey`) only once it is stored.
    * @param {object} [what]
    * @param {{podId: string, replace: boolean}} [what.founder] - `replace`: also if another one is stored.
    * @param {boolean} [what.createKey] - if no key is held or stored, create one.
+   * @param {{key: Uint8Array, overwrite: boolean}} [what.importKey] - `overwrite`: also if a different one is held or stored.
    * @returns {Promise<string|null>} The founder now stored.
    */
-  #saveKeyDocs({ founder, createKey = false } = {}) {
+  #saveKeyDocs({ founder, createKey = false, importKey } = {}) {
     const save = this.#keyDocsSave.then(() => this.#exclusive('keys', async () => {
       const stored = (await this.#keyStorage.load()) || []
       let founderDoc = stored.find((d) => d.id === FOUNDER_DOC_ID)
       if (founder && (!founderDoc || founder.replace)) founderDoc = { id: FOUNDER_DOC_ID, podId: founder.podId }
-      if (createKey && !this.#bucketKey) {
-        // Set before the save's await: `peekKeyRaw()`/`importKeyRaw()` read
-        // `#bucketKey` first, so a key arriving during the save is compared
-        // with this one instead of being written over it.
-        const doc = findKeyDoc(stored)
-        this.#bucketKey = doc ? fromBase64(doc.key) : generateKey()
+      const storedKeyDoc = findKeyDoc(stored)
+      if (storedKeyDoc) this.#bucketKey = fromBase64(storedKeyDoc.key)
+      let key = this.#bucketKey
+      if (importKey) {
+        if (key && !importKey.overwrite && !bytesEqual(key, importKey.key)) {
+          throw new Error(
+            'CloudStorageBackend.importKeyRaw: a different bucket key is already stored locally ' +
+            '-- pass { overwrite: true } to replace it (existing encrypted chunks will not be re-encrypted)',
+          )
+        }
+        key = importKey.key.slice()
+      } else if (!key && createKey) {
+        key = generateKey()
       }
-      const keyDoc = this.#bucketKey ? { id: KEY_DOC_ID, key: toBase64(this.#bucketKey) } : findKeyDoc(stored)
-      await this.#keyStorage.save([keyDoc, founderDoc].filter(Boolean))
+      await this.#keyStorage.save([key && { id: KEY_DOC_ID, key: toBase64(key) }, founderDoc].filter(Boolean))
+      this.#bucketKey = key
       return founderDoc?.podId ?? null
     }))
     this.#keyDocsSave = save.catch(() => {})
@@ -877,9 +892,7 @@ function resolveCloudStorageBackendClass() {
    */
   async peekKeyRaw() {
     if (this.#bucketKey) return this.#bucketKey.slice()
-    const docs = await this.#keyStorage.load()
-    const doc = findKeyDoc(docs || [])
-    return doc ? fromBase64(doc.key) : null
+    return this.#storedKey()
   }
 
   /**
@@ -912,8 +925,8 @@ function resolveCloudStorageBackendClass() {
    * self-generated key, so it survives reload identically (see
    * `#loadKey`'s "reload" test coverage).
    *
-   * Idempotent: importing the same key bytes that are already stored is a
-   * silent no-op. By default, importing DIFFERENT key bytes than whatever is
+   * Idempotent: importing the same key bytes that are already stored changes
+   * nothing. By default, importing DIFFERENT key bytes than whatever is
    * already stored throws rather than silently clobbering local state that
    * may already have encrypted chunks written under the existing key -- pass
    * `{ overwrite: true }` to force replacement (there is no supported way to
@@ -930,20 +943,7 @@ function resolveCloudStorageBackendClass() {
       throw new Error('CloudStorageBackend.importKeyRaw: rawKeyBytes must be a 32-byte Uint8Array')
     }
 
-    const existing = await this.peekKeyRaw()
-    if (existing && !overwrite) {
-      if (!bytesEqual(existing, rawKeyBytes)) {
-        throw new Error(
-          'CloudStorageBackend.importKeyRaw: a different bucket key is already stored locally ' +
-          '-- pass { overwrite: true } to replace it (existing encrypted chunks will not be re-encrypted)',
-        )
-      }
-      this.#bucketKey = existing
-      return
-    }
-
-    this.#bucketKey = rawKeyBytes.slice()
-    await this.#saveKeyDocs()
+    await this.#saveKeyDocs({ importKey: { key: rawKeyBytes, overwrite } })
   }
 
   // -----------------------------------------------------------------------
