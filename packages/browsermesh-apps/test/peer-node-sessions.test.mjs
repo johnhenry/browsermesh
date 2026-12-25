@@ -151,3 +151,133 @@ describe('a session whose transport closed is not active', () => {
     assert.deepEqual(old.sent, [])
   })
 })
+
+/** Like `WebRTCTransport` without an adapter. */
+function bareTransport() {
+  const cbs = { message: [], close: [], error: [] }
+  return {
+    state: 'connected',
+    send() {},
+    on(event, cb) { cbs[event].push(cb) }, // any other event throws, as in WebRTCTransport
+    fire(event, data) { for (const cb of cbs[event]) cb(data) },
+  }
+}
+
+describe('a transport with on(event, cb) and without onMessage(), onClose() and onError() (#563)', () => {
+  it('its messages and errors reach the node, and its session ends when it closes', async () => {
+    const node = await bootedNode('a')
+    const seen = []
+    node.onIncomingData((pubKey, data) => seen.push([pubKey, data]))
+    node.on('peer:transport-error', (e) => seen.push(['error', e.error]))
+    node.on('peer:transport-close', (e) => seen.push(['close', e.pubKey]))
+    const transport = bareTransport()
+    await node.adoptIncomingSession('peer-x', transport, 'webrtc')
+    transport.fire('message', 'hello')
+    transport.fire('error', new Error('lost'))
+    assert.equal(node.hasActiveSession('peer-x'), true)
+    transport.state = 'closed'
+    transport.fire('close', { local: false })
+    assert.deepEqual(seen, [['peer-x', 'hello'], ['error', 'lost'], ['close', 'peer-x']])
+    assert.equal(node.hasActiveSession('peer-x'), false)
+    await assert.rejects(node.sendTo('peer-x', 'more'), /no active session/)
+  })
+
+  it('a transport with one of those methods is not listened to with on() as well', async () => {
+    const node = await bootedNode('a')
+    const seen = []
+    node.onIncomingData((_pubKey, data) => seen.push(data))
+    const transport = Object.assign(fakeTransport(), { on() { throw new Error('not needed') } })
+    await node.adoptIncomingSession('peer-x', transport, 'webrtc')
+    transport.receive('hello')
+    assert.deepEqual(seen, ['hello'])
+  })
+
+  it('connectToPeer: the same for a transport that the negotiator gives', async () => {
+    const transport = Object.assign(bareTransport(), { type: 'webrtc' })
+    const node = await bootedNode('a', { transportNegotiator: { negotiate: async () => transport } })
+    const seen = []
+    node.onIncomingData((pubKey, data) => seen.push([pubKey, data]))
+    node.on('peer:transport-error', (e) => seen.push(['error', e.error]))
+    node.on('peer:transport-close', (e) => seen.push(['close', e.pubKey]))
+    await node.connectToPeer('peer-x', { webrtc: 'peer-x' })
+    transport.fire('message', 'hello')
+    transport.fire('error', new Error('lost'))
+    assert.equal(node.hasActiveSession('peer-x'), true)
+    transport.state = 'closed'
+    transport.fire('close', { local: false })
+    assert.deepEqual(seen, [['peer-x', 'hello'], ['error', 'lost'], ['close', 'peer-x']])
+    assert.equal(node.hasActiveSession('peer-x'), false)
+  })
+})
+
+describe('a session that has ended hears nothing more from its transport', () => {
+  const kinds = {
+    'an adapter': () => {
+      const t = Object.assign(fakeTransport(), { errorCbs: [], onError(cb) { t.errorCbs.push(cb) }, fail() { for (const cb of t.errorCbs) cb(new Error('late')) } })
+      return t
+    },
+    'a bare transport': () => {
+      const t = Object.assign(bareTransport(), { receive: (data) => t.fire('message', data), fail: () => t.fire('error', new Error('late')), close() { t.state = 'closed'; t.fire('close', { local: true }) } })
+      return t
+    },
+  }
+  for (const [name, make] of Object.entries(kinds)) {
+    async function watched() {
+      const node = await bootedNode('a')
+      const seen = []
+      node.onIncomingData((_pubKey, data) => seen.push(data))
+      node.on('peer:transport-error', () => seen.push('error'))
+      node.on('peer:transport-close', () => seen.push('close'))
+      const transport = make()
+      await node.adoptIncomingSession('peer-x', transport, 'webrtc')
+      return { node, seen, transport }
+    }
+
+    for (const [how, end, said] of [
+      ['its close', ({ transport }) => transport.close(), ['close']],
+      ['disconnectPeer()', ({ node }) => node.disconnectPeer('peer-x'), ['close']],
+      ['removePeer()', ({ node }) => node.removePeer('peer-x'), []],
+      ['shutdown()', ({ node }) => node.shutdown(), []],
+    ]) {
+      it(`${name}, after ${how}`, async () => {
+        const all = await watched()
+        await end(all)
+        all.transport.receive('late')
+        all.transport.fail()
+        assert.deepEqual(all.seen, said)
+      })
+    }
+
+    it(`${name}: adopted again after its session ended, it delivers each message once`, async () => {
+      const { node, seen, transport } = await watched()
+      node.removePeer('peer-x')
+      await node.adoptIncomingSession('peer-x', transport, 'webrtc')
+      transport.receive('hello')
+      transport.close()
+      transport.state = 'connected'
+      await node.adoptIncomingSession('peer-x', transport, 'webrtc')
+      transport.receive('again')
+      assert.deepEqual(seen.filter((x) => x !== 'close'), ['hello', 'again'])
+    })
+
+    for (const [how, end] of [
+      ['disconnectPeer()', (node) => node.disconnectPeer('peer-x')],
+      ['removePeer()', (node) => node.removePeer('peer-x')],
+      ['shutdown()', (node) => node.shutdown()],
+    ]) {
+      it(`${name} that closes a little after ${how}: the close is announced once, and nothing else`, async () => {
+        const { node, seen, transport } = await watched()
+        const close = transport.close
+        transport.close = () => { transport.state = 'closing' } // like a WebSocketTransport
+        await end(node)
+        assert.deepEqual(seen, [])
+        transport.receive('late')
+        transport.fail()
+        close()
+        close()
+        assert.deepEqual(seen, ['close'])
+        assert.equal(node.hasActiveSession('peer-x'), false)
+      })
+    }
+  }
+})
