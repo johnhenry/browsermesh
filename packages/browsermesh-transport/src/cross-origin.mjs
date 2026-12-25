@@ -437,7 +437,8 @@ export class CrossOriginBridge {
     this.#pendingRequests.delete(data.requestId)
     if (pending.timer) clearTimeout(pending.timer)
     if (data.error) {
-      pending.reject(new Error(data.error))
+      // The other side can send anything, and new Error({ toString: null }) throws: the caller would then never get an answer.
+      pending.reject(new Error(typeof data.error === 'string' ? data.error : 'remote error'))
     } else {
       pending.resolve(data.result)
     }

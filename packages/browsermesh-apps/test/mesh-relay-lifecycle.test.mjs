@@ -477,6 +477,31 @@ describe('relayed connections hold a bounded amount of memory', () => {
     assert.ok(reasons.every((r) => /buffer limit/.test(r)))
   })
 
+  for (const [what, data] of [['a text that is not base64', 'AAAA*AAA'], ['no text', { x: 1 }]]) {
+    it(`closes the connection at a data frame with ${what}, in both directions`, async () => {
+      await setup('sink')
+      const raw = bus.node('raw')
+      registry.grantCapabilities('raw', [SCOPE])
+      await raw.sendTo(ALICE, { type: 'mesh-relay', op: 'connect', connId: 'b1', service: 'svc', window: 65536 })
+      await settle()
+      await raw.sendTo(ALICE, { type: 'mesh-relay', op: 'data', connId: 'b1', data })
+      await settle()
+      assert.match(bus.log.find((m) => m.to === 'raw' && m.data.op === 'close')?.data.reason ?? '', /not base64/)
+
+      const other = createMeshRelayBackend({ node: bus.node('carl'), relayPeerPubKey: 'raw' })
+      const connecting = other.connect('svc')
+      await settle()
+      const { connId } = bus.log.find((m) => m.from === 'carl' && m.data.op === 'connect').data
+      await raw.sendTo('carl', { type: 'mesh-relay', op: 'ok', connId, window: 65536 })
+      const socket = await connecting
+      await raw.sendTo('carl', { type: 'mesh-relay', op: 'data', connId, data })
+      await settle()
+      assert.equal(await Promise.race([socket.read(), new Promise((r) => setTimeout(r, 300, 'open'))]), null)
+      assert.match(socket.closeReason, /not base64/)
+      await other.close()
+    })
+  }
+
   it('closes a credit-aware peer that sends more than its window, or an oversized frame', async () => {
     await setup('stall')
     const raw = bus.node('raw')

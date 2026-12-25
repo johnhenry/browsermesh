@@ -21,6 +21,7 @@ const FIXTURES = path.join(fileURLToPath(new URL('.', import.meta.url)), 'fixtur
 const MODULES = {
   probe: path.join(FIXTURES, 'probe.mjs'),
   broken: path.join(FIXTURES, 'broken.mjs'),
+  oddErrors: path.join(FIXTURES, 'odd-errors.mjs'),
 }
 const SPEC = { name: 'pod', lane: 'node', run: { kind: 'module', ref: 'probe' } }
 
@@ -51,6 +52,11 @@ for (const [label, makeRuntime] of Object.entries(RUNTIMES)) {
     let made
     before(() => { made = makeDriver() })
     after(async () => { await made.cleanup() })
+
+    it('a module that sends an error that is not a text ends the request, and not the host', async () => {
+      await made.driver.spawn({ ...SPEC, name: 'run-odd', run: { kind: 'module', ref: 'oddErrors' } })
+      await assert.rejects(made.driver.send('run-odd', { payload: 1 }), /not a text/)
+    })
 
     it('loads the catalog module, answers send, and captures its log line', async () => {
       const events = []

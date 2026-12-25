@@ -14,6 +14,7 @@ import { createSwarmService } from '../src/mesh-swarm.mjs'
 import { POD_HOST_RESPONSE } from '@johnhenry/browsermesh-pod'
 import { FileClient } from '../src/peer-files.mjs'
 import { TerminalClient } from '../src/peer-terminal.mjs'
+import { AppRPC } from '../src/apps.mjs'
 
 const PEER = 'bob'
 /** What JSON can carry and `String()` cannot turn into text. */
@@ -86,6 +87,47 @@ describe('an answer that cannot be read ends the request with an error', () => {
 
   it('chunk-replication: a cid that is not a text', () =>
     assertRejects(fetchChunk({ error: 'not found', cid: NO_TEXT }), /fetch of cid1 from bob failed: not found/))
+
+  for (const [what, bad] of [['data of something else', { data: 'AAAA' }], ['an error', { error: NO_TEXT }]]) {
+    it(`chunk-replication: a peer that says first that it has the chunk, and sends ${what}, does not keep it from the caller`, async () => {
+      const peers = ['bad', 'good'].map((p) => ({ fingerprint: p, pubKey: p, status: 'connected' }))
+      const node = nodeWith(() => null)
+      const listeners = new Set()
+      node.registry.listPeers = node.listPeers = () => peers
+      node.onIncomingData = (cb) => { listeners.add(cb); return () => listeners.delete(cb) }
+      node.sendTo = async (to, msg) => {
+        const reply = msg.kind === 'chunk-have-query'
+          ? { ...msg, kind: 'chunk-have-response', has: true }
+          : { ...msg, parts: undefined, kind: 'chunk-fetch-response', ...(to === 'bad' ? bad : { data: btoa('good') }) }
+        setTimeout(() => { for (const cb of listeners) { try { cb(to, reply) } catch { /* as in PeerNode */ } } }, to === 'bad' ? 1 : 20)
+      }
+      const backend = {
+        setReplicationHook() {}, hasChunkRaw: async () => false, getChunkRaw: async () => null,
+        putChunkRaw: async (_cid, bytes) => { if (new TextDecoder().decode(bytes) !== 'good') throw new Error('not the chunk') },
+      }
+      const { api } = attachService(node, undefined, createChunkReplicationService({ bucketId: 'b', cloudStorageBackend: backend }))
+      assert.deepEqual((await outcome(api.fetchChunk('cid1'))).value, new TextEncoder().encode('good'))
+    })
+  }
+
+  for (const [what, answers] of [['nobody has said that it has the chunk', false], ['the chunk is on its way', true]]) {
+    it(`chunk-replication: the store is closed while ${what}`, async () => {
+      const node = nodeWith((msg) => (answers && msg.kind === 'chunk-have-query' ? { ...msg, kind: 'chunk-have-response', has: true } : null))
+      const backend = { setReplicationHook() {}, hasChunkRaw: async () => false, getChunkRaw: async () => null, putChunkRaw: async () => {} }
+      const { api, teardown } = attachService(node, undefined, createChunkReplicationService({ bucketId: 'b', cloudStorageBackend: backend }))
+      const fetching = outcome(api.fetchChunk('cid1'))
+      await new Promise((r) => setTimeout(r, 20))
+      await teardown()
+      assert.ok((await fetching).error instanceof Error)
+    })
+  }
+
+  it('AppRPC', async () => {
+    const rpc = new AppRPC({ appId: 'x', localPodId: 'alice' })
+    const call = rpc.call(PEER, 'm')
+    try { rpc.handleIncoming({ type: 'response', id: rpc._getLastOutgoing().id, error: NO_TEXT }) } catch { /* as in PeerNode */ }
+    await assertRejects(call, /remote error/)
+  })
 
   /** download() from a real seeder whose chunk answers get `fields` on the way. */
   const download = async (fields) => {

@@ -87,6 +87,17 @@ function forEachLine(stream, onLine) {
 }
 
 /**
+ * The error that a hosted module reported. The module can post anything on its
+ * channel, and `new Error({ toString: null })` throws in the host's listener,
+ * which would end the host process.
+ * @param {*} message
+ * @returns {Error}
+ */
+function podError(message) {
+  return new Error(typeof message === 'string' ? message : 'the module sent an error that is not a text')
+}
+
+/**
  * The request/reply plumbing both runtimes share: a handle over a channel
  * that speaks `node-runtime-entry.mjs`'s protocol.
  *
@@ -122,7 +133,7 @@ function makeRequester(channel) {
       pending.delete(message.id)
       clearTimeout(entry.timer)
       if (message.ok) entry.resolve(message.reply)
-      else entry.reject(new Error(message.message))
+      else entry.reject(podError(message.message))
     },
     failAll(err) {
       for (const [id, entry] of pending) {
@@ -195,7 +206,7 @@ export function createWorkerThreadsRuntime({ startTimeoutMs = DEFAULT_START_TIME
 
         worker.on('message', (message) => {
           if (message?.type === 'ready') finish(null)
-          else if (message?.type === 'start-error') finish(new Error(message.message))
+          else if (message?.type === 'start-error') finish(podError(message.message))
           else if (message?.type === 'log') opts.onLog(message.line)
           else requester.onMessage(message)
         })
@@ -287,7 +298,7 @@ export function createPermissionProcessRuntime({ startTimeoutMs = DEFAULT_START_
 
         child.on('message', (message) => {
           if (message?.type === 'ready') finish(null)
-          else if (message?.type === 'start-error') finish(new Error(message.message))
+          else if (message?.type === 'start-error') finish(podError(message.message))
           else if (message?.type === 'log') opts.onLog(message.line)
           else requester.onMessage(message)
         })
