@@ -203,7 +203,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     await p.lo.pcs[0].close() // the side that offered gives up
     await assert.rejects(gaveUp)
     const t0 = Date.now()
-    await assert.rejects(p.lo.coord.connectToPeer(HI), /second, different answer/)
+    await assert.rejects(p.lo.coord.connectToPeer(HI), /two different answers/)
     await p.lo.coord.connectToPeer(HI)
     assert.ok(Date.now() - t0 < 5000, `connected ${Date.now() - t0} ms after the second dial`)
     await talk(p)
