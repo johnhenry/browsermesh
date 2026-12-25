@@ -52,7 +52,7 @@ function world({ drop = () => false, twice = false } = {}) {
           opened()
         }
         pods[this.me].on.answer.add(onAnswer)
-        const timer = setTimeout(() => { this.abort(new Error('WebRTC answer timeout')); this.close() }, 30_000)
+        const timer = this.timer = setTimeout(() => { this.abort(new Error('WebRTC answer timeout')); this.close() }, 30_000)
         deliver(this.me, this.other, 'offer', { offer })
       })
     }
@@ -63,6 +63,7 @@ function world({ drop = () => false, twice = false } = {}) {
     }
     async close() {
       this.state = 'closed'
+      clearTimeout(this.timer)
       this.abort?.(new Error('closed before the data channel opened'))
       for (const cb of this.#close) cb()
     }
@@ -354,6 +355,20 @@ describe('HandshakeCoordinator: which offer replaces another (#566)', () => {
     await later()
     assert.equal(w.hi.made.length, 1)
     assert.equal(w.hi.made[0].state, 'connecting')
+  })
+
+  it('one without a usable SDP does not end a dial that waits for the real one, before or after it', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    for (const offer of [null, { type: 'offer', sdp: 'garbage' }]) {
+      const w = world()
+      const bad = async () => { w.deliver(LO, HI, 'offer', { offer }); await flush(); await w.hi.live()[0]?.close(); await flush() }
+      await bad()
+      const dial = w.hi.coord.connectToPeer(LO)
+      await bad()
+      mock.timers.tick(1000)
+      await flush()
+      assert.equal((await dial).transport.state, 'connected')
+    }
   })
 
   it('one that was replaced before is not answered again', async () => {

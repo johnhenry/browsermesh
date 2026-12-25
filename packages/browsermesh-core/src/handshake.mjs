@@ -1103,6 +1103,11 @@ function isUsableOffer(offer) {
   return typeof offer?.sdp === 'string' && DATA_CHANNEL_SDP.every((line) => line.test(offer.sdp))
 }
 
+/** Whether a dial that waits should fail with this negotiation: not when it is about an offer that could not lead to a connection. */
+function isWorthJoining(entry) {
+  return entry.connected || !('offer' in entry) || isUsableOffer(entry.offer) || isUsableOffer(entry.next?.offer)
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** `promise`, or a rejection after `ms`. */
@@ -1289,7 +1294,7 @@ export class HandshakeCoordinator {
     // starting a second, competing one.
     const deadline = Date.now() + timeout
     const existing = this.#current(remotePodId)
-    if (existing) {
+    if (existing && isWorthJoining(existing)) {
       this.#onLog(2, `Reusing existing connection/negotiation with ${remotePodId}`)
       if (existing.connected || this.#isDesignatedOfferer(remotePodId)) return existing.promise
       // An offer that is being answered. It may be one that remotePodId has given up on (our answer was lost): if it comes to
@@ -1716,7 +1721,7 @@ export class HandshakeCoordinator {
     // Re-check: acceptConnection() may have already settled this between
     // connectToPeer()'s own check and this call.
     const existing = this.#current(remotePodId)
-    if (existing) return existing.promise
+    if (existing && isWorthJoining(existing)) return existing.promise
 
     return new Promise((resolve, reject) => {
       const entry = {}
@@ -1791,6 +1796,7 @@ export class HandshakeCoordinator {
         if (current === entry) this.#peerConnections.delete(remotePodId)
         // Forgotten before it failed, and another one is under way: those who wait, wait for that one.
         else if (current) return
+        if (!isWorthJoining(entry)) return // the offer they wait for may still come
         wake('reject', err)
       },
     )
