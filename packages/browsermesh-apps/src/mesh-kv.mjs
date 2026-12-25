@@ -154,6 +154,7 @@
 
 import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync'
 import { attachService, createEventBus } from './mesh-service.mjs'
+import { afterGrants } from './internal/after-grants.mjs'
 import { createGrantLogService } from './grant-log.mjs'
 
 /** Default `envelope.type` used to route mesh-kv sync payloads on the shared `onIncomingData()` bus. */
@@ -194,6 +195,8 @@ function resourceFor(storeId) {
  * @param {string} opts.storeId - Store identifier. The synced document id
  *   and the ACL resource checked are both `kv:<storeId>`.
  * @param {string} [opts.envelopeType='mesh-kv']
+ * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer
+ *   sends waits for the grants that arrived before it. Without it, a write that comes while a grant is being checked is refused.
  * @param {(api: {storeId: string, docId: string, resource: string,
  *   get: (key: string) => *, set: (key: string, value: *) => void,
  *   delete: (key: string) => void, keys: (prefix?: string) => string[],
@@ -207,7 +210,7 @@ function resourceFor(storeId) {
  * @param {Function} [opts.onLog]
  * @returns {import('./mesh-service.mjs').MeshService}
  */
-export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_TYPE, onReady, onLog } = {}) {
+export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_TYPE, grantsPending, onReady, onLog } = {}) {
   if (!storeId || typeof storeId !== 'string') {
     throw new Error('createMeshKvService: storeId is required and must be a non-empty string')
   }
@@ -289,10 +292,15 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
       // Remote input -- the ONLY path untrusted data enters this service.
       // See the module doc comment for why filtering happens here, on the
       // raw wire payload, strictly before any merge.
+      let closed = false
+      const whenGrantsAreKnown = afterGrants(grantsPending, (from) => log('mesh-kv:message-dropped', { storeId, from, reason: 'too many wait for a grant that is being checked' }))
       const unsubscribeIncoming = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
         if (!data || data.docId !== docId || !data.payload || data.payload.type !== 'lww-map') return
-        handleIncoming(fromPubKey, data.payload).catch((err) => {
-          log('mesh-kv:merge-failed', { storeId, from: fromPubKey, error: err?.message || String(err) })
+        whenGrantsAreKnown(fromPubKey, () => {
+          if (closed) return
+          handleIncoming(fromPubKey, data.payload).catch((err) => {
+            log('mesh-kv:merge-failed', { storeId, from: fromPubKey, error: err?.message || String(err) })
+          })
         })
       })
 
@@ -386,6 +394,7 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
       return {
         api,
         teardown() {
+          closed = true
           unsubscribeBroadcast()
           unsubscribeIncoming()
         },
@@ -492,6 +501,7 @@ export class MeshKv {
 
     const kvHandle = attachService(node, network, createMeshKvService({
       storeId: store,
+      grantsPending: grantLogApi.pending,
       onLog: this.#onLog,
     }))
     this.#kvApi = kvHandle.api
@@ -634,7 +644,8 @@ export class MeshKv {
     // grantLogApi.syncWith() can arrive and be ACL-checked before the
     // recipient's registry has actually absorbed the grant. CRDT merge is
     // idempotent, so resending at increasing delays is a cheap, safe
-    // self-heal.
+    // self-heal. Since #577 a recipient checks the grants that have arrived
+    // first, so this is for recipients with an earlier release.
     for (const delayMs of [0, 20, 150]) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
       if (!isGranted()) return

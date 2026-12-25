@@ -1314,6 +1314,11 @@ export class GrantLog {
     return this.#founder
   }
 
+  /** @param {string} podId @returns {boolean} Whether it is the founder, or an admin after the last replay. */
+  isAdministrator(podId) {
+    return podId === this.#founder || this.#effective.admins.has(podId)
+  }
+
   /**
    * @returns {{elements: Array<{element: string, tags: string[]}>, tombstones: string[]}}
    *   The whole log, in the form of an `ORSet`, as `mergeRemote()` takes it.
@@ -1459,7 +1464,7 @@ function paginate(elements) {
  * @param {(api: {resource: string, grant: Function, revoke: Function,
  *   bootstrapAdmin: Function, syncWith: Function, revocationsConfirmed: Function, effective: Function,
  *   founder: Function, claimFounder: Function, ready: Function,
- *   toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
+ *   pending: (pubKey: string) => Promise<void>|null, toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
  *   inside `attach()` with the service's public API. This is the only way
  *   to get a handle back to call `grant()`/`bootstrapAdmin()`/etc. later
  *   (see the friction note above).
@@ -1523,6 +1528,33 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
       /** @type {Map<string, {bytes: number, tail: Promise<void>}>} */
       const queues = new Map()
 
+      /** Grants that have arrived and are still being checked: sender -> merge -> its number. @type {Map<string, Map<Promise<void>, number>>} */
+      const merging = new Map()
+      let arrivals = 0
+
+      /** The founder, a known admin, or a node that a known admin signs on. */
+      const sendsForAdmin = (podId) => grantLog.isAdministrator(podId) || [...spokenFor].some(([identity, node]) => node === podId && grantLog.isAdministrator(identity))
+
+      /**
+       * Wait for the grants that have arrived by now and can matter for `pubKey`: those that it sent itself, and those of the founder
+       * and the known admins. Anybody can send grants, so waiting for all would let a stranger hold up everybody.
+       * @param {string} pubKey
+       * @returns {Promise<void>|null} When they are in the registry, or refused. `null`: none is being checked.
+       */
+      function pending(pubKey) {
+        const until = arrivals
+        const open = () => {
+          const merges = []
+          for (const [from, own] of merging) {
+            if (from !== pubKey && !sendsForAdmin(from)) continue
+            for (const [merge, number] of own) if (number <= until) merges.push(merge)
+          }
+          // These can make another sender an admin whose grants have arrived too.
+          return merges.length > 0 ? Promise.all(merges).then(open) : null
+        }
+        return open()
+      }
+
       const unsubscribe = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
         if (!data || data.resource !== resource) return
         if (data.answer) return handleAnswer(fromPubKey, data.answer)
@@ -1539,13 +1571,18 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           return
         }
         queue.bytes += bytes
-        queue.tail = queue.tail.then(() => receive(fromPubKey, data, page)).catch((err) => {
+        const merge = queue.tail = queue.tail.then(() => receive(fromPubKey, data, page)).catch((err) => {
           log('grant-log-service:merge-error', { from: fromPubKey, resource, error: err?.message || String(err) })
           if (knownPeers().has(fromPubKey)) answer(fromPubKey, page, false)
         }).then(() => {
+          const own = merging.get(fromPubKey)
+          own.delete(merge)
+          if (own.size === 0) merging.delete(fromPubKey)
           queue.bytes -= bytes
           if (queue.bytes === 0 && queues.get(fromPubKey) === queue) queues.delete(fromPubKey)
         })
+        if (!merging.has(fromPubKey)) merging.set(fromPubKey, new Map())
+        merging.get(fromPubKey).set(merge, ++arrivals)
       })
 
       async function receive(from, { orSet, speaksFor }, page) {
@@ -1928,6 +1965,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         founder: () => grantLog.founder(),
         claimFounder: (podId) => grantLog.claimFounder(podId),
         ready: () => grantLog.ready(),
+        pending,
         toJSON: () => grantLog.toJSON(),
       }
 
