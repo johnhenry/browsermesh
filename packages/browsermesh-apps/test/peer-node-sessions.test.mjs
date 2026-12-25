@@ -260,12 +260,24 @@ describe('a session that has ended hears nothing more from its transport', () =>
       assert.deepEqual(seen.filter((x) => x !== 'close'), ['hello', 'again'])
     })
 
-    it(`${name}: a close after removePeer() is still announced, as before`, async () => {
-      const { node, seen, transport } = await watched()
-      node.removePeer('peer-x')
-      transport.close()
-      transport.close()
-      assert.deepEqual(seen, ['close'])
-    })
+    for (const [how, end] of [
+      ['disconnectPeer()', (node) => node.disconnectPeer('peer-x')],
+      ['removePeer()', (node) => node.removePeer('peer-x')],
+      ['shutdown()', (node) => node.shutdown()],
+    ]) {
+      it(`${name} that closes a little after ${how}: the close is announced once, and nothing else`, async () => {
+        const { node, seen, transport } = await watched()
+        const close = transport.close
+        transport.close = () => { transport.state = 'closing' } // like a WebSocketTransport
+        await end(node)
+        assert.deepEqual(seen, [])
+        transport.receive('late')
+        transport.fail()
+        close()
+        close()
+        assert.deepEqual(seen, ['close'])
+        assert.equal(node.hasActiveSession('peer-x'), false)
+      })
+    }
   }
 })

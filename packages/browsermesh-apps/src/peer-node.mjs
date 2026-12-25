@@ -222,7 +222,7 @@ export class PeerNode {
       this.#registry.disconnectAll()
 
       // Clear all sessions
-      for (const session of this.#sessions.values()) session.state = 'closed'
+      for (const session of this.#sessions.values()) session.state = 'removed'
       this.#sessions.clear()
 
       // Log shutdown to audit chain
@@ -314,7 +314,7 @@ export class PeerNode {
     // Remove any sessions associated with this peer
     for (const [sessionId, session] of this.#sessions) {
       if (session.pubKey === pubKey) {
-        session.state = 'removed' // the transport stays open; its close is still announced
+        session.state = 'removed' // the transport stays open
         this.#sessions.delete(sessionId)
       }
     }
@@ -545,7 +545,8 @@ export class PeerNode {
     }
 
     // The listeners stay on the transport when the session ends, so each looks at the session first: the transport may still
-    // deliver something, or be adopted again as a new session with listeners of its own.
+    // deliver something, or be adopted again as a new session with listeners of its own. A close is announced once also for a
+    // session that this node ended before its transport closed (`'removed'`): a channel link to the peer ends with it.
     listen('onMessage', 'message', (data) => {
       if (session.state !== 'active') return
       for (const cb of this.#dataListeners) {
@@ -796,7 +797,7 @@ export class PeerNode {
             // Swallow close errors
           }
         }
-        session.state = 'closed'
+        if (session.state === 'active') session.state = 'removed' // it says later that it has closed
         this.#sessions.delete(sessionId)
         this.#onLog('peer-node:session:closed', { sessionId, pubKey })
       }
