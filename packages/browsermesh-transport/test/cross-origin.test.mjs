@@ -452,6 +452,73 @@ describe('CrossOriginBridge response handling', () => {
   })
 })
 
+describe('CrossOriginBridge: who can answer', () => {
+  /** Like a Window: other origins can read `window` and `postMessage`. */
+  function makeWindow() {
+    const win = makePostMessageTarget()
+    win.window = win
+    return win
+  }
+
+  function ask(target) {
+    const b = new CrossOriginBridge({ localPodId: 'pod-1', defaultTimeout: 50 })
+    b.registerPeer('b', { origin: 'https://b.test', trust: TRUST_LEVELS.TRUSTED })
+    b.registerPeer('c', { origin: 'https://c.test', trust: TRUST_LEVELS.TRUSTED })
+    const answer = b.send('b', 'balance', {}, target).catch((err) => err.message)
+    return { b, answer, requestId: target.sent[0].msg.requestId }
+  }
+
+  const forged = (requestId, more) => ({ type: XO_RESPONSE, requestId, result: 'FORGED', error: null, ...more })
+
+  it('no other origin or window, with or without a name', async () => {
+    const target = makeWindow()
+    const other = makeWindow()
+    const { b, answer, requestId } = ask(target)
+    for (const more of [{}, { fromPodId: 'b' }, { fromPodId: 'c' }, { fromPodId: 'nobody' }]) {
+      for (const [origin, source] of [
+        ['https://evil.test', other], ['https://evil.test', target], ['https://evil.test', null], ['https://c.test', other], ['null', other],
+        ['https://b.test', other], ['https://b.test', null], ['', null], [undefined, undefined], ['', target],
+      ]) b.handleMessage(makeEvent(forged(requestId, more), origin ?? null, source))
+    }
+    b.handleMessage(makeEvent({ type: XO_RESPONSE, requestId, fromPodId: 'b', result: 'real', error: null }, 'https://b.test', target))
+    assert.equal(await answer, 'real')
+  })
+
+  it('a MessagePort answers without an origin or a source', async () => {
+    const { b, answer, requestId } = ask(makePostMessageTarget())
+    b.handleMessage(makeEvent(forged(requestId), 'https://evil.test'))
+    b.handleMessage(makeEvent({ type: XO_RESPONSE, requestId, result: 'real', error: null }, '', null))
+    assert.equal(await answer, 'real')
+  })
+
+  it('request ids cannot be guessed', () => {
+    const ids = new Set(Array.from({ length: 50 }, () => ask(makeWindow()).requestId))
+    assert.equal(ids.size, 50)
+    for (const id of ids) assert.match(id, /^xo_[0-9a-f]{32}$/)
+  })
+
+  it('an origin that names no one origin is refused', () => {
+    const b = new CrossOriginBridge({ localPodId: 'pod-1' })
+    for (const origin of ['*', 'null']) assert.throws(() => b.registerPeer('p', { origin }), /one exact origin/)
+  })
+
+  it('a handshake is acknowledged by the window that it was sent to', async (t) => {
+    const listeners = new Set()
+    const { addEventListener, removeEventListener } = globalThis
+    globalThis.addEventListener = (_type, fn) => listeners.add(fn)
+    globalThis.removeEventListener = (_type, fn) => listeners.delete(fn)
+    t.after(() => { Object.assign(globalThis, { addEventListener, removeEventListener }) })
+    const target = makeWindow()
+    const done = CrossOriginHandshake.initiate(target, 'https://b.test', { timeout: 500 })
+    const post = (peerId, origin, source) => { for (const fn of [...listeners]) fn(makeEvent({ type: XO_HANDSHAKE_ACK, peerId }, origin, source)) }
+    post('evil', 'https://evil.test', target)
+    post('other', 'https://b.test', makeWindow())
+    post('real', 'https://b.test', target)
+    assert.equal((await done).peerId, 'real')
+    assert.equal(listeners.size, 0)
+  })
+})
+
 // ---------------------------------------------------------------------------
 // CrossOriginBridge -- destroy
 // ---------------------------------------------------------------------------
