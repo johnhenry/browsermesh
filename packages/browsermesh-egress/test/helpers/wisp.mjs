@@ -8,16 +8,16 @@
 import { classifyAddress } from '@johnhenry/wsh/address-guard'
 import * as wispCore from '@johnhenry/wsh/wisp'
 import { rig, until, deferred } from './mesh.mjs'
-import { WISP_STREAM, WISP_TYPE, encodeConnect, encodeData, encodeClose, encodeInfo, parseFrame } from '../../src/wisp-frames.mjs'
+import { WISP_STREAM, WISP_TYPE, encodeConnect, encodeData, encodeClose, encodeInfo, parseFrame } from './wisp-codec.mjs'
 
 export const WISP_OPEN = 'egress:wisp:open'
 
-/** A rig whose provider offers Wisp (`wisp`: the option; `false` leaves Wisp off), on the shared core unless `WISP_CORE=0`. Grants are the test's. */
+/** A rig whose provider offers Wisp (`wisp`: the option; `false` leaves Wisp off). Grants are the test's. */
 export async function wispRig(cleanups, { wisp = {}, egress = {}, ...rest } = {}) {
   const extra = typeof egress === 'function' ? egress : () => egress
   return rig(cleanups, {
     ...rest,
-    egress: (pods) => ({ ...(wisp === false ? {} : { wisp: { classifyAddress, ...wisp }, ...(process.env.WISP_CORE === '0' ? {} : { wispCore }) }), ...extra(pods) }),
+    egress: (pods) => ({ ...(wisp === false ? {} : { wisp: { classifyAddress, ...wisp }, wispCore }), ...extra(pods) }),
   })
 }
 

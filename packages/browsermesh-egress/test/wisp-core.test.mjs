@@ -28,6 +28,18 @@ describe('the core is handed in by the ./node entry', () => {
     for (const bad of [older, {}, null, 'wisp']) assert.throws(() => createMeshEgress({ ...base, wispCore: bad }), /wispCore is the Wisp core of @johnhenry\/wsh 0\.69\.0/)
   })
 
+  it('without a core a provider with Wisp on is made but does not start, and says what to pass; with Wisp off it needs none', () => {
+    const egress = createMeshEgress({ ...base, wisp: true, unattended: true })
+    assert.equal(egress.wisp.rules.udp, false)
+    assert.equal(egress.wisp.killed, false)
+    assert.throws(() => egress.start(), /Wisp needs the shared Wisp core: spread `nodeDialer\(\)`.*wispCore/)
+    assert.equal(egress.started, false)
+    const off = createMeshEgress({ ...base, unattended: true })
+    off.start()
+    assert.equal(off.started, true)
+    return off.stop()
+  })
+
   it('no entry a page loads bundles wsh; the ./node entry does', async () => {
     const inputs = async (entry) => {
       const result = await build({ entryPoints: [path.join(root, 'src', entry)], bundle: true, format: 'esm', platform: 'browser', conditions: ['browser'], external: ['node:*', 'ws'], write: false, metafile: true, logLevel: 'silent' })

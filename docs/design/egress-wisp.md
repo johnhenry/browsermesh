@@ -1,6 +1,6 @@
 # Egress Wisp: the Wisp protocol over the egress channel, to a granted provider
 
-Status: **Built** (`@johnhenry/browsermesh-egress`, since 0.4.0). Approved (comment on #488); implemented for [#487](https://github.com/johnhenry/browsermesh/issues/487) in `@johnhenry/browsermesh-egress` behind the relay policy format's field names, on this package's own guard and codec until `@johnhenry/wsh/wisp` is published.** Written
+Status: **Built** (`@johnhenry/browsermesh-egress`, since 0.4.0). Approved (comment on #488); implemented for [#487](https://github.com/johnhenry/browsermesh/issues/487) in `@johnhenry/browsermesh-egress` behind the relay policy format's field names. Since [#490](https://github.com/johnhenry/browsermesh/issues/490) it runs on the shared core, `@johnhenry/wsh/wisp`. Written
 2026-12-12 against `main` (`@johnhenry/browsermesh-egress` 0.3.4, `@johnhenry/browsermesh-apps` protocol channel and stream
 layer) and `@mercuryworkshop/wisp-js` 0.5.4. It builds on two wsh designs:
 
@@ -104,7 +104,7 @@ notify   end    { cid, reason }       provider -> consumer, before it aborts a s
 
 ### Inside the session
 
-The provider runs a Wisp server session, wsh#363's `createWispRelay` once it exists, over `framedStreamTransport` (the stream
+The provider runs a Wisp server session, wsh#363's `createWispServer`, over `framedStreamTransport` (the stream
 pair). Each Wisp CONNECT goes through the guard (section 3.3). The page runs any Wisp client it likes through a
 WebSocket-shaped object (section 6), because a Service Worker cannot intercept a WebSocket and existing Wisp clients expect one.
 
@@ -216,8 +216,8 @@ operator's `deny`, the blocked ports, the address guard and the budgets apply. S
   open Wisp streams are at most `min(perClient, maxConnectionsPerConsumer)`, and Wisp opens no hole in a budget. New limits:
   `maxWispSessionsPerConsumer` (2), `wispBufferFrames` (32), `maxWispFrameBytes` (65536), `maxWispQueuedBytes` (8 MiB).
 - **Validation:** a block that does not validate against #364's `streamRules` (an unknown field, a who-field, a zero cap, a bad
-  range) refuses the file at start, as an unknown key does today. Until wsh ships a parser, egress validates with its own code
-  and runs `spec/relay-policy.vectors.json`'s `streamRules` vectors from the `@johnhenry/wsh` dev dependency.
+  range) refuses the file at start, as an unknown key does today. Egress's own parser says why, as it is
+  what a page can load, and the core's parser reads the rules a session runs under; both run `spec/relay-policy.vectors.json`'s `streamRules` vectors from the `@johnhenry/wsh` dev dependency.
 - **The library:** `createMeshEgress({ wisp: { rules, rulesFor(podId) } })`. `rules` is the ceiling and `rulesFor` returns a
   peer's block (or `true`). The command builds both from the file. The opt-in itself is the registry scope (section 4).
 - **`--dry-run`** says it in sentences: "`<peer>` may open Wisp sessions (at most 8 streams, 256 MiB per session, two idle
@@ -264,10 +264,10 @@ And for the page author, in the consumer section:
   matcher as `connect`. When #483 makes that matcher run wsh's vectors as egress's declared class (no suffix wildcards in
   grants, no IPv6, `*` only with wide mode acknowledged), Wisp follows with no change. #364's `destinations` field is not used in
   egress (destinations are scopes), so its host class and egress's never meet in one file.
-- **wsh#363 (the core).** Until it exists, egress implements the session and the guard itself, with the same field names and the
-  same interfaces as `spec/wisp-core.md` (a `framedStreamTransport`, a guard with `authorizeDestination`), so that moving onto
-  the core deletes code rather than rewriting it. It then raises its `@johnhenry/wsh` peer floor to the version that ships
-  `./wisp` (floors only go up).
+- **wsh#363 (the core).** Built (#490): the frames, the session and the guard are the core's. Egress keeps the transport
+  (`framedStreamTransport`) and a layer that runs one core guard per peer, with egress's grants in `authorizeDestination`, its
+  budgets in `reserve` and its checked dial in `dialHost`. The core comes in through the `./node` entry, so a page's entry has no
+  wsh. The `@johnhenry/wsh` peer floor is 0.69.0, the first version with `dialHost`.
 - **wsh#364 (the format).** Section 5 is the egress side of its `streamRules`, and its mapping table is #364's
   "How it maps to browsermesh-egress's `grants.json`".
 
