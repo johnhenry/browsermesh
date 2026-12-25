@@ -632,7 +632,7 @@ export class WebRTCTransport {
   /** Runs after a second, different answer, until the data channel opens. */
   #secondAnswerTimer = null;
 
-  /** @type {{ messagesSent: number, messagesReceived: number, bytesIn: number, bytesOut: number, iceState: string }} */
+  /** @type {{ messagesSent: number, messagesReceived: number, bytesIn: number, bytesOut: number, iceState: string, iceConnectedMs?: number }} */
   #stats = { messagesSent: 0, messagesReceived: 0, bytesIn: 0, bytesOut: 0, iceState: 'new' };
 
   /** `null` (off) or the resolved `sendBuffer` option. */
@@ -962,6 +962,14 @@ export class WebRTCTransport {
 
     this.#pc.addEventListener('connectionstatechange', () => this.#onConnectionState());
 
+    const pc = this.#pc;
+    const startedAt = Date.now();
+    this.#stats.iceConnectedMs = undefined;
+    pc.addEventListener('iceconnectionstatechange', () => {
+      if (this.#pc !== pc || !['connected', 'completed'].includes(pc.iceConnectionState)) return;
+      this.#stats.iceConnectedMs ??= Date.now() - startedAt;
+    });
+
     this.#track(this.#signaler.onIceCandidate((data, fromPodId) => {
       if (!this.#isFromRemote(fromPodId)) return;
       this.#addRemoteCandidate(data.candidate);
@@ -997,7 +1005,6 @@ export class WebRTCTransport {
       });
     });
 
-    const pc = this.#pc;
     await this.#setRemoteDescription(pc, offer);
     if (!this.#isCurrent(pc)) return;
     const answer = await pc.createAnswer();
@@ -1092,7 +1099,8 @@ export class WebRTCTransport {
 
   /**
    * Get transport statistics.
-   * @returns {{ messagesSent: number, messagesReceived: number, bytesIn: number, bytesOut: number, iceState: string }}
+   * @returns {{ messagesSent: number, messagesReceived: number, bytesIn: number, bytesOut: number, iceState: string, iceConnectedMs?: number }}
+   *   `iceConnectedMs`: after `handleOffer()`, how long it took until ICE was connected.
    */
   getStats() {
     // Read it here: ICE changes without a `connectionstatechange` too.

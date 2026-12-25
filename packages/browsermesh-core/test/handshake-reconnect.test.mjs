@@ -254,7 +254,7 @@ describe('HandshakeCoordinator: a lost answer (#559)', () => {
     assert.equal(w.hi.made[0].state, 'connected')
   })
 
-  it('of many offers four per second are answered, on one connection at a time, and the last offer counts', async () => {
+  it('of many offers at most three per second are answered, on one connection at a time, and the last offer counts', async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     const w = world({ drop: (kind) => kind === 'answer' })
     let most = 0
@@ -269,7 +269,7 @@ describe('HandshakeCoordinator: a lost answer (#559)', () => {
     await flush()
     assert.equal(most, 1)
     assert.equal(w.hi.live().length, 1)
-    assert.ok(w.hi.made.length >= 14 && w.hi.made.length <= 18, `${w.hi.made.length} connections for 200 offers in 4 s`)
+    assert.ok(w.hi.made.length >= 9 && w.hi.made.length <= 12, `${w.hi.made.length} connections for 200 offers in 4 s`)
     assert.equal(answers(w).at(-1), sdpOf('flood-199'))
   })
 
@@ -435,7 +435,7 @@ describe('HandshakeCoordinator: which offer replaces another (#566)', () => {
     assert.equal(w.hi.made[1].state, 'connecting')
   })
 
-  it('the handshake under way has a quarter of a second to connect', async () => {
+  it('the handshake under way keeps its turn when another offer comes', async () => {
     const w = world({ drop: (kind) => kind === 'answer' })
     offerTo(w, 'good')
     await flush()
@@ -451,15 +451,33 @@ describe('HandshakeCoordinator: which offer replaces another (#566)', () => {
     offerTo(w, 'next', { sourceVerified: true })
     await flush()
     w.hi.made[0].getStats = () => ({ iceState: 'connected' })
-    mock.timers.tick(250)
+    mock.timers.tick(400)
     await flush()
-    mock.timers.tick(749)
+    mock.timers.tick(599)
     await flush()
     assert.equal(w.hi.made.length, 1)
     mock.timers.tick(1)
     await flush()
     assert.deepEqual(answers(w), [sdpOf('good'), sdpOf('next')])
   })
+
+  for (const [state, iceConnectedMs, turn] of [
+    ['new', undefined, 400], ['connected', 20, 1000], ['completed', 300, 1800], ['connected', 390, 2340], ['connected', 5000, 3000], ['disconnected', 300, 400],
+  ]) {
+    it(`a handshake whose ICE is ${state} after ${iceConnectedMs} ms has ${turn} ms`, async () => {
+      const w = await pending()
+      offerTo(w, 'next', { sourceVerified: true })
+      await flush()
+      w.hi.made[0].getStats = () => ({ iceState: state, iceConnectedMs })
+      mock.timers.tick(400 - 1)
+      await flush()
+      if (turn > 400) { mock.timers.tick(1); await flush(); mock.timers.tick(turn - 400 - 1); await flush() }
+      assert.equal(w.hi.made.length, 1)
+      mock.timers.tick(1)
+      await flush()
+      assert.deepEqual(answers(w), [sdpOf('good'), sdpOf('next')])
+    })
+  }
 
   it('one that the signalling server does not vouch for waits 3 s for one that it does, and does not push one out', async () => {
     const w = await pending()

@@ -101,6 +101,16 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     })
   }
 
+  it('the side that answers knows how long ICE took (#572)', async () => {
+    const p = pair()
+    const start = Date.now()
+    await p.lo.coord.connectToPeer(HI)
+    await talk(p)
+    const { iceConnectedMs } = p.hi.sessions[0].getStats()
+    assert.ok(iceConnectedMs >= 0 && iceConnectedMs <= Date.now() - start, `${iceConnectedMs} ms`)
+    assert.equal(p.lo.sessions[0].getStats().iceConnectedMs, undefined)
+  })
+
   it('both dial at once, with every offer delivered twice: one connection each', async () => {
     const p = pair({ route: (kind, _n, deliver) => { deliver(); if (kind === 'offer') { deliver(); setTimeout(deliver, 200) } } })
     await Promise.all([p.lo.coord.connectToPeer(HI), p.hi.coord.connectToPeer(LO)])
