@@ -1,7 +1,9 @@
+import { readFile } from 'node:fs/promises'
 import { test, expect, exposeHostCandidates } from './fixtures.mjs'
 import { connectNodePeer } from './node-peer.mjs'
 
-// The handshake helper of the specs whose other end is in Node: a first try that stalls is recorded and tried once more (#528).
+// The handshake helper of the specs whose other end is in Node: a try that stalls is recorded, and in Firefox made once more
+// (#528). A signalling step that throws is an error and is not tried again.
 
 const PAGE = 'pod-page'
 const NODE = 'pod-node'
@@ -19,8 +21,8 @@ async function swallow(servers, until) {
   return () => { servers.a.hub.intercept = null; ws.close() }
 }
 
-async function openPage(servers, open) {
-  const page = await open(servers.a, { isolated: true })
+async function openPage(servers, open, opts = {}) {
+  const page = await open(servers.a, { isolated: true, ...opts })
   await exposeHostCandidates(page)
   await page.evaluate((i) => window.bm.rtcRegister(i), { local: PAGE, remote: NODE })
   return page
@@ -30,10 +32,10 @@ test('a handshake that stalls once is recorded and tried again', async ({ server
   const page = await openPage(servers, open)
   const stop = await swallow(servers, (count) => count === 1) // the first offer never arrives
   try {
-    const { conn, ws } = await connectNodePeer({ port: servers.a.port, page, local: NODE, remote: PAGE, waitMs: 5000 })
+    const { conn, ws } = await connectNodePeer({ port: servers.a.port, page, local: NODE, remote: PAGE, attempts: 2, waitMs: 5000 })
     expect(conn.isOpen).toBe(true)
     expect(info.annotations.map((a) => a.type)).toEqual(['handshake retried'])
-    const record = JSON.parse(info.attachments.find((a) => a.name === 'handshake-1.json').body)
+    const record = JSON.parse(await readFile(info.attachments.find((a) => a.name === 'handshake-1.json').path, 'utf8'))
     expect(record.node.pc.signaling).toBe('have-local-offer')
     expect(record.node.log).toContain('sent offer')
     expect(record.page.connections).toEqual([])
@@ -42,10 +44,46 @@ test('a handshake that stalls once is recorded and tried again', async ({ server
   } finally { stop() }
 })
 
-test('a handshake that stalls twice fails with what both ends said', async ({ servers, open }) => {
+test('a handshake that keeps stalling fails with what both ends said, after a second try only in Firefox', async ({ servers, open, browserName }) => {
   const page = await openPage(servers, open)
   const stop = await swallow(servers, () => false)
   try {
-    await expect(connectNodePeer({ port: servers.a.port, page, local: NODE, remote: PAGE, waitMs: 500 })).rejects.toThrow(/did not open \(2 attempts of 500 ms\)[^]*have-local-offer/)
+    await expect(connectNodePeer({ port: servers.a.port, page, local: NODE, remote: PAGE, waitMs: 500 }))
+      .rejects.toThrow(browserName === 'firefox' ? /did not open \(2 of 2 attempts[^]*have-local-offer/ : /did not open \(1 of 1 attempts[^]*have-local-offer/)
   } finally { stop() }
 })
+
+for (const method of ['handleAnswer', 'addIceCandidate']) {
+  test(`${method} throwing once in the test process fails the handshake at once`, async ({ servers, open }, info) => {
+    const page = await openPage(servers, open)
+    const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
+    const real = WebRTCPeerConnection.prototype[method]
+    WebRTCPeerConnection.prototype[method] = async function () {
+      WebRTCPeerConnection.prototype[method] = real
+      throw new Error('product bug')
+    }
+    try {
+      await expect(connectNodePeer({ port: servers.a.port, page, local: NODE, remote: PAGE, attempts: 2 }))
+        .rejects.toThrow(new RegExp(`the handshake failed: ${method} threw in the test process: product bug`))
+    } finally { WebRTCPeerConnection.prototype[method] = real }
+    expect(info.annotations).toEqual([])
+    expect(info.attachments.map((a) => a.name)).toEqual(['handshake-1.json'])
+  })
+}
+
+for (const method of ['handleOffer', 'addIceCandidate']) {
+  test(`${method} throwing once in the page fails the handshake at once`, async ({ servers, open }, info) => {
+    const page = await openPage(servers, open, { probe: true }) // not watched: the error is the point
+    await page.evaluate(async (name) => {
+      const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
+      const real = WebRTCPeerConnection.prototype[name]
+      WebRTCPeerConnection.prototype[name] = async () => {
+        WebRTCPeerConnection.prototype[name] = real
+        throw new Error('product bug')
+      }
+    }, method)
+    await expect(connectNodePeer({ port: servers.a.port, page, local: NODE, remote: PAGE, attempts: 2 }))
+      .rejects.toThrow(/the handshake failed: the page refused a signalling step: .*product bug/)
+    expect(info.annotations).toEqual([])
+  })
+}

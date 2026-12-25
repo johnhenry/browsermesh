@@ -1,15 +1,18 @@
+import { writeFile } from 'node:fs/promises'
 import { test } from './fixtures.mjs'
 
 /**
  * A real WebRTC peer in the test process (node-datachannel) for a page that called `bm.rtcRegister`, signalled through the
  * local /signaling. Used by the specs whose other end runs in Node.
  *
- * A handshake with Firefox once stalled in CI after signalling had finished, and nothing recorded where (#528). So a data
- * channel that does not open within `waitMs` is given one more try, on new connections at both ends, and what both ends said
- * about the first is kept: an annotation on the test and a `handshake-N.json` attachment. If the second does not open either,
- * the test fails with that record in the message.
+ * A handshake with Firefox once stalled in CI after signalling had finished, and nothing recorded where (#528). So in Firefox
+ * a data channel that silently does not open within `waitMs` is given one more try, on new connections at both ends, and what
+ * both ends said about the first is kept: an annotation on the test and a `handshake-N.json` attachment.
+ *
+ * Everything else fails the test, with that record in the message: a stall in another browser, a second stall, and, at once
+ * and in every browser, a signalling step that throws or that the page refuses. Those are errors, not stalls.
  */
-export async function connectNodePeer({ port, page, local, remote, attempts = 2, waitMs = 30_000 }) {
+export async function connectNodePeer({ port, page, local, remote, attempts = isFirefox(page) ? 2 : 1, waitMs = 30_000 }) {
   const ndc = await import('node-datachannel/polyfill')
   // Every connection the package makes in this process, so that its states can be read when the handshake stalls.
   const made = []
@@ -23,6 +26,8 @@ export async function connectNodePeer({ port, page, local, remote, attempts = 2,
   const listeners = new Set()
   let conn = null
   let log = []
+  let broken = null // the first signalling step that threw
+  let settled = false
   const ws = new WebSocket(`ws://127.0.0.1:${port}/signaling`)
   const signal = (envelope) => {
     log.push(`sent ${envelope.kind}${envelope.candidate ? ` ${envelope.candidate.candidate}` : ''}`)
@@ -33,13 +38,17 @@ export async function connectNodePeer({ port, page, local, remote, attempts = 2,
     const msg = JSON.parse(event.data)
     if (msg.type !== 'signal') return
     const to = conn
+    const { kind, description, candidate } = msg.envelope
     chain = chain.then(async () => {
-      const { kind, description, candidate } = msg.envelope
-      if (to !== conn) return // for a connection that was given up
+      if (!to || to !== conn) return // for a connection that was given up
       log.push(`got ${kind}${candidate ? ` ${candidate.candidate}` : ''}`)
       if (kind === 'answer') await conn.handleAnswer(description)
       else if (kind === 'ice') await conn.addIceCandidate(candidate)
-    }).catch((e) => { log.push(`failed: ${e.message}`) })
+    }).catch((e) => {
+      if (settled) throw e // nobody waits any more: unhandled, so the test fails
+      log.push(`failed: ${e.message}`)
+      broken ??= `${kind === 'ice' ? 'addIceCandidate' : 'handleAnswer'} threw in the test process: ${e.message}`
+    })
   })
   await new Promise((resolve, reject) => {
     ws.addEventListener('open', () => ws.send(JSON.stringify({ type: 'register', podId: local })))
@@ -47,6 +56,10 @@ export async function connectNodePeer({ port, page, local, remote, attempts = 2,
     ws.addEventListener('message', (event) => { if (JSON.parse(event.data).type === 'registered') resolve() })
   })
 
+  const pageErrors = async () => {
+    const errors = await page.evaluate(() => window.bm.rtcErrors())
+    if (errors.length) broken ??= `the page refused a signalling step: ${errors.join('; ')}`
+  }
   const states = (pc) => pc && { connection: pc.connectionState, ice: pc.iceConnectionState, gathering: pc.iceGatheringState, signaling: pc.signalingState }
   for (let attempt = 1; ; attempt += 1) {
     log = []
@@ -56,18 +69,33 @@ export async function connectNodePeer({ port, page, local, remote, attempts = 2,
     conn.onMessage((data) => { for (const l of listeners) l(data) })
     conn.onStateChange((state) => log.push(`state ${state}`))
     signal({ kind: 'offer', description: await conn.createOffer() })
-    while (!conn.isOpen && Date.now() - started < waitMs) await new Promise((r) => setTimeout(r, 15))
-    if (conn.isOpen) return { conn, ws, listeners }
+    for (let i = 1; !broken && !conn.isOpen && Date.now() - started < waitMs; i += 1) {
+      await new Promise((r) => setTimeout(r, 15))
+      if (i % 20 === 0) await pageErrors()
+    }
+    if (!broken) await pageErrors()
+    if (!broken && conn.isOpen) {
+      settled = true
+      return { conn, ws, listeners }
+    }
 
     const record = JSON.stringify({ attempt, waitMs, node: { state: conn.state, pc: states(made.at(-1)), log }, page: await page.evaluate(() => window.bm.rtcReport()) }, null, 1)
     conn.close()
-    await test.info().attach(`handshake-${attempt}.json`, { body: record, contentType: 'application/json' })
-    if (attempt >= attempts) {
+    // A file in the test's output directory: CI uploads it also when the retry passes.
+    const file = test.info().outputPath(`handshake-${attempt}.json`)
+    await writeFile(file, record)
+    await test.info().attach(`handshake-${attempt}.json`, { path: file, contentType: 'application/json' })
+    if (broken || attempt >= attempts) {
+      conn = null
       ws.close()
-      throw new Error(`the data channel did not open (${attempts} attempts of ${waitMs} ms); the last one:\n${record}`)
+      throw new Error(broken
+        ? `the handshake failed: ${broken}\n${record}`
+        : `the data channel did not open (${attempt} of ${attempts} attempts, ${waitMs} ms each); the last one:\n${record}`)
     }
     test.info().setTimeout(test.info().timeout + waitMs + 5000) // a retry has its own time, not the test's
     test.info().annotations.push({ type: 'handshake retried', description: `the data channel did not open in ${waitMs} ms, see handshake-${attempt}.json (#528)` })
     console.warn(`handshake retried (#528): ${record}`)
   }
 }
+
+const isFirefox = (page) => page.context().browser().browserType().name() === 'firefox'
