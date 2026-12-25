@@ -1082,6 +1082,10 @@ export class GrantLog {
       transfers.set(id, transfer = { n, seen: new Set(), records: new Map(), bytes: 0, admin, touched: 0 })
     }
     transfer.touched = Date.now()
+    // The removal of an admin can come while its transfers are under way.
+    if ([...transfers.values()].some((other) => other.admin) && this.#removed(speakers, () => [...transfer.records, ...records]).length > 0) {
+      for (const other of transfers.values()) other.admin = false
+    }
     transfer.admin ||= admin
     if (transfer.seen.has(i)) return transfer
     let bytes = 64
@@ -1114,10 +1118,20 @@ export class GrantLog {
     return transfer
   }
 
-  /** Whether these records, with those held, show that one of the speakers is an admin or was one. */
+  /** Whether these records, with those held, show that one of the speakers is an admin or was one. Not one that is known here to be removed. */
   #showsAdmin(speakers, records) {
     const { everAdmins } = this.#compute([...this.#recordsWith(records, true)])
-    return speakers.some((podId) => everAdmins.has(podId))
+    const removed = this.#removed(speakers, () => records)
+    return speakers.some((podId) => everAdmins.has(podId) && !removed.includes(podId))
+  }
+
+  /** The speakers that the records held here show as removed admins, and that `more()` does not make an admin again. */
+  #removed(speakers, more) {
+    const held = this.#compute([...this.#recordsWith(new Map(), false)])
+    const removed = speakers.filter((podId) => held.everAdmins.has(podId) && !held.admins.has(podId))
+    if (removed.length === 0) return removed
+    const { admins } = this.#compute([...this.#recordsWith(new Map(more()), false)])
+    return removed.filter((podId) => !admins.has(podId))
   }
 
   /**

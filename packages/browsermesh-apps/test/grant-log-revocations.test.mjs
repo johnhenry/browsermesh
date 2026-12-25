@@ -861,6 +861,29 @@ describe('GrantLog.mergeFrom(): part of a log', () => {
     assert.deepEqual(normal(c.effective()), normal(a.effective()))
   })
 
+  it('a removed admin has the limits of any other peer, also for what it began to send before', async () => {
+    const { alice, bob, carol, mallory, a, before } = await setup()
+    const some = page(elementsOf(a).slice(0, 1))
+    const removal = page(pick(a, (r) => r.action === 'revoke' && r.pubKey === mallory.podId))
+    for (const began of [0, 10]) {
+      const c = logOf(carol, { founder: alice.podId })
+      await c.mergeRemote(before)
+      const send = (id) => c.mergeFrom(mallory.podId, some, { id, i: 0, n: 2 })
+      for (let k = 0; k < began; k++) assert.equal(await send(`t${k}`), true, 'an admin may have more')
+      await c.mergeFrom(bob.podId, removal)
+      let taken = 0
+      for (let k = 0; k < 10; k++) if (await send(`later-${k}`)) taken += 1
+      assert.equal(taken, began ? 0 : 4)
+    }
+    // Made an admin again, by records that are not known here yet.
+    const c = logOf(carol, { founder: alice.podId })
+    await c.mergeRemote(before)
+    await c.mergeFrom(bob.podId, removal)
+    await a.grant(mallory.podId, 'admin')
+    const again = page(elementsOf(a))
+    for (let k = 0; k < 10; k++) assert.equal(await c.mergeFrom(mallory.podId, again, { id: `again-${k}`, i: 0, n: 2 }), true)
+  })
+
   it('a removed admin cannot fill the memory with revocations, nor so keep a real one out', async () => {
     const { alice, bob, carol, mallory, a, before } = await setup()
     const c = logOf(carol, { founder: alice.podId })

@@ -646,7 +646,7 @@ export class MeshKv {
    * Revoke `pubKey`'s one or more bare capability actions on this store.
    * @param {string} pubKey
    * @param {string|string[]} scopes
-   * @returns {Promise<{confirmed: string[], unconfirmed: Array<{peer: string, reason: string, hasAccess: boolean}>}>}
+   * @returns {Promise<{confirmed: string[], unconfirmed: Array<{peer: string, reason: string, hasAccess: boolean, signsOn?: string}>}>}
    *   Which peers have confirmed that they know every revocation so far, and
    *   which have not, with the reason. A peer in `unconfirmed` may still serve
    *   `pubKey` what it holds. It is told again until it confirms, and when it
