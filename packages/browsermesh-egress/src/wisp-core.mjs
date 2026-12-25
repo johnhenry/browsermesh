@@ -285,3 +285,78 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
     }),
   }
 }
+
+/** How the core's session names the end of a stream, in the names this package's audit has always used. */
+const STREAM_ENDS = { 'client-closed': 'consumer-left', closed: 'consumer-left', 'remote-closed': 'closed', 'network-error': 'origin-error', 'max-queued-bytes': 'stream-abuse' }
+
+/**
+ * A TCP destination as the core's session is given it: one write in flight, the rest queued here, at most `limit` frames, as this
+ * package has always bounded a stream whose destination does not read. There is no `end`: a stream the client closed is over
+ * now, with its place in the caps, so its socket is closed now too.
+ */
+function pacedSocket(socket, limit, onOver) {
+  const queue = []
+  let busy = false
+  const next = () => {
+    if (busy || queue.length === 0) return
+    const [bytes, done] = queue.shift()
+    busy = true
+    try { socket.write(bytes, () => { busy = false; done(); next() }) } catch { socket.destroy() }
+  }
+  return {
+    on: (name, cb) => socket.on(name, cb),
+    write(bytes, done) {
+      if (queue.length + (busy ? 1 : 0) >= limit) { onOver(); return }
+      queue.push([bytes, done])
+      next()
+    },
+    pause: () => socket.pause(),
+    resume: () => socket.resume(),
+    destroy() { queue.length = 0; socket.destroy() },
+  }
+}
+
+/** A UDP destination: a datagram that does not fit one frame is dropped, never cut into several. */
+const wholeDatagrams = (socket, max) => ({
+  on: (name, cb) => socket.on(name, name === 'message' ? (m) => { if (m.byteLength <= max) cb(m) } : cb),
+  send: (bytes) => socket.send(bytes),
+  close: () => socket.close(),
+})
+
+/**
+ * Serve one Wisp session with the core's `createWispServer`, over egress's stream pair (`framedStreamTransport`) and a
+ * connection of `createCoreWispGuard`. The options and the answer are those of `serveWispSession`. `onEnd` gets the first cause
+ * there was: what `end` was given, the guard's reason, the carrier's, or `bad-frame` when the client broke the protocol.
+ */
+export function serveCoreWispSession(core, { transport, connection, version = 2, udp = false, bufferFrames = 32, maxQueuedBytes = 8 << 20, handshakeTimeoutMs = 10_000, onEnd }) {
+  let cause = null
+  const because = (reason) => { cause ??= reason }
+  const face = {
+    client: connection.core.client,
+    frame: () => connection.touch(),
+    onEnd: (cb) => connection.core.onEnd((e) => { because(e.reason); cb(e) }),
+    close: (reason) => connection.end(cause ?? reason),
+    async openStream(req) {
+      const lease = await connection.openStream(req)
+      const socket = req.type === 'udp'
+        ? wholeDatagrams(lease.socket, transport.maxMessageBytes - 5)
+        : pacedSocket(lease.socket, 2 * bufferFrames, () => lease.end('grant-exceeded', WISP_CLOSE.ConnThrottled))
+      return { ...lease, socket, release: (reason) => lease.release(STREAM_ENDS[reason] ?? cause ?? reason) }
+    },
+  }
+  const server = core.createWispServer({
+    guard: { udpAvailable: udp, connect: () => ({ ok: true, connection: face }) }, // admitted already: the opt-in, then the guard
+    bufferFrames: Math.min(Math.max(bufferFrames, 2), 65535), maxQueuedBytes: Math.max(maxQueuedBytes, 1024), handshakeTimeoutMs,
+    requireUdpExtension: true,
+    onEvent: (e) => { if (e.type === 'protocol-error') because('bad-frame') },
+  })
+  transport.onClose((info) => because(info?.reason ?? 'consumer-left'))
+  let ended = false
+  const over = (reason) => { ended = true; onEnd?.(cause ?? reason) }
+  server.serve(transport, { version }).then((r) => over(r.reason), () => { transport.close(); over('closed') })
+  transport.start()
+  return {
+    get ended() { return ended },
+    end(reason) { because(reason); connection.end(reason) },
+  }
+}
