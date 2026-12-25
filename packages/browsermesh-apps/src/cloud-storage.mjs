@@ -589,6 +589,7 @@ export class CloudStorage {
     const manifestSyncHandle = attachService(node, network, createManifestSyncService({
       bucketId: bucket,
       cloudStorageBackend: this.#backend,
+      grantsPending: grantLogApi.pending,
       onLog: this.#onLog,
     }))
     this.#manifestSyncApi = manifestSyncHandle.api
@@ -597,6 +598,7 @@ export class CloudStorage {
       bucketId: bucket,
       cloudStorageBackend: this.#backend,
       entryStored: manifestSyncHandle.api.stored,
+      grantsPending: grantLogApi.pending,
       onLog: this.#onLog,
     }))
     this.#chunkReplicationApi = chunkReplicationHandle.api
@@ -1088,6 +1090,8 @@ export class CloudStorage {
     // time. A CRDT manifest merge is idempotent, so resending it a few times
     // at increasing delays is a cheap, safe way to self-heal this race
     // without needing an acknowledgement protocol this phase doesn't have.
+    // Since #577 a recipient checks the grants that have arrived first, so
+    // this is for recipients with an earlier release.
     for (const delayMs of [0, 20, 150]) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
       try {

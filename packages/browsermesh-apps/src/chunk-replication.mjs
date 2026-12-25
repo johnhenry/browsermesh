@@ -209,6 +209,7 @@
 
 import { randomRequestId } from './internal/secure-id.mjs'
 import { MAX_LINK_MESSAGE_BYTES, SEAL_BYTES, STORED_CHUNK_BYTES } from './internal/link-limits.mjs'
+import { afterGrants } from './internal/after-grants.mjs'
 
 /** Default `envelope.type` used to route chunk-replication payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
@@ -272,6 +273,9 @@ const MAX_PARTS = 16
 /** Chunks on the way to one replica, sent and not yet acknowledged, of all puts together. */
 const PUSH_WINDOW = 8
 
+/** Messages that are refused if the sender has no access. */
+const NEEDS_ACCESS = new Set(['chunk-push', 'chunk-have-query', 'chunk-fetch-request'])
+
 /** A replica that acknowledges nothing for this long is given up. `put()` does not wait for it. */
 const STALL_MS = 30_000
 
@@ -308,6 +312,8 @@ function resourceFor(bucketId) {
  *   `createManifestSyncService()`'s API). A replica counts only then: without
  *   the entry it holds chunks that it cannot find. Without this option, the
  *   chunks alone count.
+ * @param {() => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer sends or asks
+ *   for waits for the grants that arrived before it.
  * @param {number} [opts.replicationTimeoutMs=2000] - See `DEFAULT_REPLICATION_TIMEOUT_MS`'s doc comment.
  * @param {number} [opts.haveQueryTimeoutMs=1500] - See `DEFAULT_HAVE_QUERY_TIMEOUT_MS`'s doc comment.
  * @param {number} [opts.fetchTimeoutMs=3000] - See `DEFAULT_FETCH_TIMEOUT_MS`'s doc comment.
@@ -322,6 +328,7 @@ export function createChunkReplicationService({
   haveQueryTimeoutMs = DEFAULT_HAVE_QUERY_TIMEOUT_MS,
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   entryStored,
+  grantsPending,
   onLog,
 } = {}) {
   if (!bucketId || typeof bucketId !== 'string') {
@@ -381,6 +388,7 @@ export function createChunkReplicationService({
       // -----------------------------------------------------------------
       // Inbound dispatch
       // -----------------------------------------------------------------
+      const whenGrantsAreKnown = afterGrants(grantsPending)
       const handlers = {
         'chunk-push': handleChunkPush,
         'replicate-ack': handleReplicateAck,
@@ -394,9 +402,14 @@ export function createChunkReplicationService({
         if (!msg || msg.bucketId !== bucketId || typeof msg.kind !== 'string') return
         const handler = handlers[msg.kind]
         if (!handler) return
-        Promise.resolve(handler(fromPubKey, msg)).catch((err) => {
-          log('chunk-replication:handler-error', { bucketId, kind: msg.kind, from: fromPubKey, error: err?.message || String(err) })
-        })
+        const handle = () => {
+          if (detached) return
+          Promise.resolve(handler(fromPubKey, msg)).catch((err) => {
+            log('chunk-replication:handler-error', { bucketId, kind: msg.kind, from: fromPubKey, error: err?.message || String(err) })
+          })
+        }
+        if (NEEDS_ACCESS.has(msg.kind)) whenGrantsAreKnown(handle)
+        else handle()
       })
 
       // -----------------------------------------------------------------

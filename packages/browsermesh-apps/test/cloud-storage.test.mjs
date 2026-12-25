@@ -1515,6 +1515,34 @@ describe('CloudStorage: "replicated" means that the replica has the data and fin
     assert.equal(await b.list().then((l) => l.length >= 0), true)
   })
 
+  it('a replica that is still checking the signature of the grant takes the object when it is done (#577)', async (t) => {
+    // Only bob checks signatures here: alice made the records.
+    const { subtle } = globalThis.crypto
+    const { verify } = subtle
+    let done
+    const checked = new Promise((resolve) => { done = resolve })
+    t.mock.method(subtle, 'verify', async (...args) => { await checked; return Reflect.apply(verify, subtle, args) })
+    const { bob, a, b } = await withReplica(t)
+    let result = null
+    const put = a.put('k', data(1_000_000)).then((res) => { result = res })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(result, null, `answered before the replica knew the grant: ${JSON.stringify(result)}`)
+    done()
+    await put
+    assert.deepEqual([result.durability, result.replicatedTo, result.reason], ['replicated', [bob.podId], undefined])
+    assert.deepEqual(await b.get('k'), data(1_000_000))
+  })
+
+  it('and still refuses it when the grant is not valid', async (t) => {
+    const { subtle } = globalThis.crypto
+    t.mock.method(subtle, 'verify', async () => { await new Promise((resolve) => setTimeout(resolve, 20)); return false })
+    const { a, b } = await withReplica(t)
+    const res = await a.put('k', 'x')
+    assert.equal(res.durability, 'local-only')
+    assert.match(res.reason, /does not accept objects from this one/)
+    assert.deepEqual(await b.list(), [])
+  })
+
   it('a writer that did not designate the replica: local-only, at once, with a reason, and the replica is sent no entry', async (t) => {
     const lists = []
     const { alice, bob, a, bus } = await withReplica(t, {

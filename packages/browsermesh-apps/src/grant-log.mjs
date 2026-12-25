@@ -906,7 +906,7 @@ export class GrantLog {
  * @param {(api: {resource: string, grant: Function, revoke: Function,
  *   bootstrapAdmin: Function, syncWith: Function, effective: Function,
  *   founder: Function, claimFounder: Function, ready: Function,
- *   toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
+ *   pending: () => Promise<void>|null, toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
  *   inside `attach()` with the service's public API. This is the only way
  *   to get a handle back to call `grant()`/`bootstrapAdmin()`/etc. later
  *   (see the friction note above).
@@ -960,11 +960,14 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         },
       })
 
+      /** Grants that have arrived and are still being checked. @type {Set<Promise<void>>} */
+      const merging = new Set()
       const unsubscribe = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
         if (!data || data.resource !== resource || !data.orSet) return
-        grantLog.mergeRemote(data.orSet).catch((err) => {
+        const merge = grantLog.mergeRemote(data.orSet).catch((err) => {
           if (onLog) onLog('grant-log-service:merge-error', { from: fromPubKey, resource, error: err?.message || String(err) })
-        })
+        }).finally(() => { merging.delete(merge) })
+        merging.add(merge)
       })
 
       async function syncWith(pubKey) {
@@ -981,6 +984,8 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         founder: () => grantLog.founder(),
         claimFounder: (podId) => grantLog.claimFounder(podId),
         ready: () => grantLog.ready(),
+        // Until the grants that have arrived by now are in the registry (or refused). `null`: none is being checked.
+        pending: () => (merging.size > 0 ? Promise.all(merging).then(() => {}) : null),
         toJSON: () => grantLog.toJSON(),
       }
 
