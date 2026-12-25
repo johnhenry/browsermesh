@@ -17,6 +17,15 @@ const BOOLEAN_FLAGS = new Set([
   'authority-less', 'epoch', 'descriptor',
 ])
 
+/**
+ * A pod id: 43 base64url characters, so one may begin with `--`. No flag is
+ * that long, so a token of this shape is never read as one.
+ */
+const POD_ID = /^[A-Za-z0-9_-]{43}$/
+
+/** @param {string} tok */
+const isFlag = (tok) => tok.startsWith('--') && !POD_ID.test(tok)
+
 /** Groups whose second token is a subcommand (`meshctl <group> <cmd> ...`). */
 const GROUPS_WITH_SUBCOMMAND = new Set(['host', 'pods', 'vm', 'realm'])
 
@@ -56,7 +65,7 @@ export function tokenize(argv) {
     if (tok === '--') { sawDashDash = true; continue }
     if (tok === '-h') { setFlag(flags, 'help', true); continue }
 
-    if (tok.startsWith('--')) {
+    if (isFlag(tok)) {
       const eq = tok.indexOf('=')
       if (eq !== -1) {
         setFlag(flags, tok.slice(2, eq), tok.slice(eq + 1))
@@ -68,7 +77,7 @@ export function tokenize(argv) {
         continue
       }
       const next = argv[i + 1]
-      const nextLooksLikeAFlag = next !== undefined && next.startsWith('--') && next !== '--'
+      const nextLooksLikeAFlag = next !== undefined && isFlag(next) && next !== '--'
       if (next === undefined || nextLooksLikeAFlag) {
         // No value followed -- let the command's own validation (which
         // knows whether this flag was required) report the problem; the
