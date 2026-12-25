@@ -920,7 +920,8 @@ founder for it.
   on the origin, or against somebody who has a copy of the browser profile.
 - **The storage can be cleared**, by the user or by the browser when space is short, and then the key and the data are gone together. An
   object whose `durability` was `'local-only'` is lost. Ask for `navigator.storage.persist()`, and have a replica (`replicaPeers`) for what
-  must not be lost.
+  must not be lost. A replica works for objects of every allowed size since the release after 0.31.0. `put()` waits 2 s for it: a large
+  object on a slow link can answer `'local-only'`, and the rest is still sent while the store is open.
 - **Keep the pod identity.** `createMeshNode()` makes a new one at each call unless you pass one, and after a reload `becomeAdmin()` then
   fails with "is not a current admin". Store it, and pass it to the node:
 
@@ -941,6 +942,9 @@ founder for it.
 - **One object can be at most 12 MiB**, less its key, content type and metadata. This holds in Node too. `put()` refuses a larger one with
   `code: 'CLOUD_STORAGE_TOO_LARGE'` and an error that says the exact limit, and stores nothing. Store a larger file in parts, under a key
   each.
+- **Objects over 196,000 bytes that 0.31.0 or earlier stored** are in pieces that do not fit one message between peers over WebRTC. Both
+  the peer that has the object and the peer that reads it need a later release; then `get()` works and the object need not be stored
+  again. A peer that still has an earlier release can read it only after a later release has stored it again.
 
 ### Joining a bucket: pass the founder
 

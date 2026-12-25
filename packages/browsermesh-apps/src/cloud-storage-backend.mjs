@@ -45,13 +45,11 @@
  *     distribution separately, over a dedicated point-to-point channel, and
  *     deliberately does not reuse the manifest sync channel for the key
  *     itself.
- *   - `put()` encrypts the plaintext BEFORE chunking, reusing
- *     `files.mjs`'s `MeshFileTransfer` 256KB chunking convention
- *     (`TRANSFER_DEFAULTS.chunkSize`, imported directly so the two stay in
- *     sync rather than duplicating the literal). `MeshFileTransfer` itself is
- *     transfer-session-oriented (offers/accepts/progress), not a generic
- *     "slice this buffer" utility, so the slicing loop is replicated inline
- *     here rather than reused.
+ *   - `put()` cuts the plaintext into pieces of `STORED_CHUNK_BYTES` (128
+ *     KiB) and encrypts each. The size is the largest that still fits one
+ *     message to another peer (`internal/link-limits.mjs`). Releases up to
+ *     0.31.0 used 256 KiB, which did not (#561). `get()` takes the pieces as
+ *     they are, so either size can be read by any release.
  *   - The CID (`IndexedDBChunkStore.computeCid`, which delegates to
  *     `ChunkStore.computeCid` -- byte-identical) is computed over each
  *     CIPHERTEXT chunk, not the plaintext, and each ciphertext chunk is
@@ -179,12 +177,10 @@ import { optionalPeer } from './internal/optional-peers.mjs'
 import { readJsonMessage, DEFAULT_MAX_MESSAGE_BYTES } from './internal/json-message.mjs'
 import { randomUUID } from './internal/secure-id.mjs'
 import { KEY_NOT_AVAILABLE } from './internal/bucket-key-error.mjs'
+import { STORED_CHUNK_BYTES } from './internal/link-limits.mjs'
 
-import { IndexedDBChunkStore, IndexedDBSyncStorage, TRANSFER_DEFAULTS } from '@johnhenry/browsermesh-sync'
+import { IndexedDBChunkStore, IndexedDBSyncStorage } from '@johnhenry/browsermesh-sync'
 import { LWWMap } from '@johnhenry/browsermesh-primitives'
-
-/** 256KB, matching `MeshFileTransfer`'s existing chunking convention exactly (imported, not duplicated as a literal). */
-const CHUNK_SIZE = TRANSFER_DEFAULTS.chunkSize
 
 /** Fixed document id for the single manifest record persisted via `IndexedDBSyncStorage`. */
 const MANIFEST_DOC_ID = 'manifest'
@@ -608,8 +604,7 @@ function resolveCloudStorageBackendClass() {
 
   /**
    * Encrypt plaintext before chunking (per the plan's Design Decisions),
-   * slicing into `CHUNK_SIZE` pieces (`MeshFileTransfer`'s existing 256KB
-   * convention). CIDs are computed over ciphertext, not plaintext. A
+   * slicing into `STORED_CHUNK_BYTES` pieces. CIDs are computed over ciphertext, not plaintext. A
    * zero-length input still produces exactly one (empty-plaintext) chunk,
    * matching S3's support for zero-byte objects.
    *
@@ -621,13 +616,13 @@ function resolveCloudStorageBackendClass() {
     const chunks = []
     let offset = 0
     do {
-      const slice = plaintext.subarray(offset, Math.min(offset + CHUNK_SIZE, plaintext.length))
+      const slice = plaintext.subarray(offset, Math.min(offset + STORED_CHUNK_BYTES, plaintext.length))
       const iv = generateIV()
       const ciphertext = await aesEncrypt(slice, key, iv)
       const cid = await IndexedDBChunkStore.computeCid(ciphertext)
       await this.#chunkStore.save(cid, ciphertext)
       chunks.push({ cid, iv: toBase64(iv) })
-      offset += CHUNK_SIZE
+      offset += STORED_CHUNK_BYTES
     } while (offset < plaintext.length)
     return chunks
   }
