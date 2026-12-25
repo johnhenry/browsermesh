@@ -2,7 +2,7 @@
 //
 // #543: a WebRTCTransport whose connection fails before its data channel opens says so, and no step of the handshake is lost
 // when the other side is faster than the signalling call that made it answer.
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { WebRTCTransport } from '../src/websocket.mjs'
 
@@ -285,27 +285,53 @@ describe('WebRTCTransport: a handshake step that fails (#552)', () => {
     await connectsNow(made)
   })
 
-  it('a second, different answer before the channel is open: the same, at once (#566)', async () => {
-    const made = pair()
-    const connecting = made.alice.connect()
-    connecting.catch(() => {})
-    await settle()
-    const hear = made.heard.alice.answer
-    hear({ answer, sourceVerified: true }, 'bob')
-    // None of these says that the first answer was for another offer.
-    hear({ answer, sourceVerified: true }, 'bob')
-    hear({ answer: null, sourceVerified: true }, 'bob')
-    hear({ answer: { type: 'answer', sdp: 'other' }, sourceVerified: true }, 'carol')
-    hear({ answer: { type: 'answer', sdp: 'other' } }, 'bob')
-    assert.equal(await outcome(connecting), 'pending')
-    hear({ answer: { type: 'answer', sdp: 'other' }, sourceVerified: true }, 'bob')
-    assert.match((await outcome(connecting)).message, /second, different answer before the data channel opened/)
-    assert.equal(made.pcs.alice.closed, true)
-    await connectsNow(made)
-    hear({ answer: { type: 'answer', sdp: 'other' }, sourceVerified: true }, 'bob')
-    made.heard.alice.answer({ answer: { type: 'answer', sdp: 'other' } }, 'bob')
-    await settle()
-    assert.equal(made.alice.connected, true, 'nothing after it is open')
+  it('a second, different answer: the connection has 2 s to open, then the same (#566)', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      const other = { answer: { type: 'answer', sdp: 'other' } }
+      const made = pair()
+      const dial = async (...rest) => {
+        const connecting = made.alice.connect()
+        connecting.catch(() => {})
+        await settle()
+        for (const [data, from] of [[{ answer }, 'bob'], ...rest]) made.heard.alice.answer(data, from)
+        await settle()
+        return { connecting }
+      }
+      // Too late to open: it fails 2 s after the second answer, however many follow.
+      let { connecting } = await dial([other, 'bob'])
+      mock.timers.tick(1000)
+      made.heard.alice.answer({ answer: { type: 'answer', sdp: 'third' } }, 'bob')
+      mock.timers.tick(999)
+      assert.equal(await outcome(connecting), 'pending')
+      mock.timers.tick(1)
+      assert.match((await outcome(connecting)).message, /second, different answer and did not open/)
+      assert.equal(made.pcs.alice.closed, true)
+      // Opens in time: it stays.
+      ;({ connecting } = await dial([other, 'bob']))
+      made.pcs.alice.channels[0].open()
+      assert.equal(await outcome(connecting), 'resolved')
+      mock.timers.tick(60_000)
+      assert.equal(made.alice.connected, true)
+      await made.alice.close()
+      // None of these is a second, different answer.
+      ;({ connecting } = await dial([{ answer }, 'bob'], [{ answer: null }, 'bob'], [other, 'carol']))
+      mock.timers.tick(29_000)
+      assert.equal(await outcome(connecting), 'pending')
+    } finally { mock.timers.reset() }
+  })
+
+  it('close tells which side closed (#566)', async () => {
+    for (const local of [true, false]) {
+      const made = pair()
+      const seen = []
+      made.alice.on('close', (info) => seen.push(info))
+      made.alice.connect().catch(() => {})
+      await settle()
+      if (local) await made.alice.close()
+      else made.pcs.alice.become('failed')
+      assert.deepEqual(seen, [{ local }])
+    }
   })
 
   it('an answer that cannot be used: the same', async () => {

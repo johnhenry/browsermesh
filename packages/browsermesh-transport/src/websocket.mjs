@@ -560,6 +560,9 @@ const MAX_HELD_CANDIDATES = 256;
  */
 const BULK_CHANNEL_OPTIONS = Object.freeze({ ordered: false });
 
+/** How long a connection that got a second, different answer still has to open. */
+const SECOND_ANSWER_MS = 2000;
+
 /**
  * WebRTC data channel transport.
  *
@@ -625,6 +628,9 @@ export class WebRTCTransport {
 
   /** Runs while connect() waits for the answer. */
   #answerTimer = null;
+
+  /** Runs after a second, different answer, until the data channel opens. */
+  #secondAnswerTimer = null;
 
   /** @type {{ messagesSent: number, messagesReceived: number, bytesIn: number, bytesOut: number, iceState: string }} */
   #stats = { messagesSent: 0, messagesReceived: 0, bytesIn: 0, bytesOut: 0, iceState: 'new' };
@@ -751,6 +757,8 @@ export class WebRTCTransport {
     const aborts = [...this.#abortHandshake];
     this.#abortHandshake.clear();
     clearTimeout(this.#answerTimer);
+    clearTimeout(this.#secondAnswerTimer);
+    this.#secondAnswerTimer = null;
     if (!aborts.length) return;
     const err = new Error(`WebRTC connection to ${this.#remotePodId} ${reason} before the data channel opened`);
     for (const reject of aborts) reject(err);
@@ -759,6 +767,8 @@ export class WebRTCTransport {
   /** The control channel is open. */
   #opened() {
     if (this.#state !== 'connecting') return;
+    clearTimeout(this.#secondAnswerTimer);
+    this.#secondAnswerTimer = null;
     this.#state = 'connected';
     this._fireEvent('open');
   }
@@ -778,12 +788,12 @@ export class WebRTCTransport {
    * close(). `close` is fired last: its handler may call connect() again, and
    * nothing after it may touch the new connection.
    */
-  #shutDown(reason) {
+  #shutDown(reason, local = false) {
     this.#state = 'closed';
     this.#detachSignaler();
     this.#abort(reason);
     try { this.#pc?.close(); } catch (e) { silentCatch('websocket', 'close-peer-connection', e) }
-    this._fireEvent('close');
+    this._fireEvent('close', { local });
   }
 
   /** Whether `pc` is still in use: close(), and connect() after it, may have come in between. */
@@ -886,12 +896,11 @@ export class WebRTCTransport {
           return;
         }
         // An offer gets one answer; a repeat must not re-apply to a stable pc.
-        if (!this.#isCurrent(pc) || this.#state !== 'connecting' || channel.readyState === 'open') return;
+        if (this.#secondAnswerTimer || !this.#isCurrent(pc) || this.#state !== 'connecting') return;
         if (typeof data.answer?.sdp !== 'string' || data.answer.sdp === first.answer?.sdp) return;
-        // The signalling server vouched for the sender of the first one and not of this one.
-        if (first.sourceVerified === true && data.sourceVerified !== true) return;
-        // One of the two answers an earlier offer, and the first is in use already: do not wait for a connection that cannot come up.
-        this.#shutDown('got a second, different answer');
+        // Two different answers: if the first one, which is in use, was for an earlier offer, this connection cannot come up. If it
+        // was the right one (two tabs of the peer answer, or somebody else does), it opens about now.
+        this.#secondAnswerTimer = setTimeout(() => this.#shutDown('got two different answers and was given up'), SECOND_ANSWER_MS);
       });
       this.#track(offAnswer);
     });
@@ -1064,12 +1073,13 @@ export class WebRTCTransport {
     if (this.#bulkChannel) {
       try { this.#bulkChannel.close(); } catch (e) { silentCatch('websocket', 'this', e) }
     }
-    this.#shutDown('was closed');
+    this.#shutDown('was closed', true);
   }
 
   /**
    * Register an event listener.
-   * @param {string} event - One of: 'open', 'message', 'close', 'error', 'ice-candidate'
+   * @param {string} event - One of: 'open', 'message', 'close', 'error', 'ice-candidate'. A `close` callback gets
+   *   `{ local }`: true when close() was called here, false when the peer closed or the connection failed.
    * @param {Function} cb
    */
   on(event, cb) {
@@ -1082,7 +1092,8 @@ export class WebRTCTransport {
    * @returns {{ messagesSent: number, messagesReceived: number, bytesIn: number, bytesOut: number, iceState: string }}
    */
   getStats() {
-    return { ...this.#stats };
+    // Read it here: ICE changes without a `connectionstatechange` too.
+    return { ...this.#stats, iceState: this.#pc?.iceConnectionState || this.#stats.iceState };
   }
 
   /**

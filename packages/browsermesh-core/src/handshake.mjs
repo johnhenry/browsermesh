@@ -1087,7 +1087,13 @@ export class DirectInputHandshake {
 const REPLACED = new Error('replaced by a newer offer')
 
 /** The time an answer gets before a newer offer of the same peer takes its place, and between two answers when the first failed. */
-const ANSWER_INTERVAL_MS = 1000
+const ANSWER_INTERVAL_MS = 250
+
+/** The same once ICE is connected: the peer has our answer, and only DTLS and the data channel are left. */
+const CONNECTING_ANSWER_MS = 1000
+
+/** The same for an offer whose sender the signalling server vouched for, when the newer one has no such word (the peer may have changed servers). */
+const VERIFIED_ANSWER_MS = 3000
 
 /** How long an offer (or a request for one) that came while connected is remembered, for a connection that turns out to be closing. */
 const REMEMBER_MS = 5000
@@ -1106,6 +1112,11 @@ function isUsableOffer(offer) {
 /** Whether a dial that waits should fail with this negotiation: not when it is about an offer that could not lead to a connection. */
 function isWorthJoining(entry) {
   return entry.connected || !('offer' in entry) || isUsableOffer(entry.offer) || isUsableOffer(entry.next?.offer)
+}
+
+/** Whether the peer's ICE checks have come through on a transport, as far as it tells. */
+function isIceConnected(transport) {
+  return ['connected', 'completed'].includes(transport?.getStats?.().iceState)
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -1370,14 +1381,15 @@ export class HandshakeCoordinator {
    *
    * One offer of a peer is answered at a time, on one transport. The same offer again joins the answer that is under way. A
    * different one means that the peer gave up on the first (our answer was lost): it takes the place of the first, but not before
-   * that has had a second to connect, and of several that come in that second only the newest counts. Everybody who waits gets the
-   * connection that comes up. An offer without a usable SDP is refused and changes nothing, one that was replaced before is not
-   * answered again, and one whose sender the signalling server vouched for is not replaced by one it did not vouch for. An answer
-   * that leads to no connection in 35 s is given up; the side that offered has given up by then, after 30 s, and can be asked for a
-   * new offer.
+   * that has had 250 ms (a second when its ICE is connected by then, 3 s when the signalling server vouched for the sender of the
+   * first one and not of the new one), and of several that wait only the newest counts. Everybody who waits gets the connection
+   * that comes up. An offer without a usable SDP is refused and changes nothing, and one that was replaced before is not answered
+   * again. An answer that leads to no connection in 35 s is given up; the side that offered has given up by then, after 30 s, and
+   * can be asked for a new offer.
    *
-   * Once connected, an offer changes nothing while the connection lives. If the connection closes within 5 s after the offer, the
-   * peer had closed it and dialled again, and the offer is accepted then; the new session is announced as `connected`.
+   * Once connected, an offer changes nothing while the connection lives. If the peer closes the connection, or it breaks, within
+   * 5 s after the offer, the peer had closed it and dialled again, and the offer is announced as `incoming` once more. After a
+   * close on this side it is not.
    *
    * @param {string} remotePodId - Initiating peer identifier
    * @param {object} offer - SDP offer, or the request as `incoming` delivered it
@@ -1427,6 +1439,8 @@ export class HandshakeCoordinator {
         const wait = from - Date.now()
         if (wait > 0) await sleep(wait)
         if (entry.next) {
+          // Closed in the meantime: an answer could not be sent.
+          if (this.#signalingClient.connected === false) throw new Error('The signalling client is not connected')
           entry.replaced.add(entry.offer?.sdp)
           if (entry.replaced.size > MAX_REPLACED) entry.replaced.delete(entry.replaced.values().next().value)
           ;({ offer: entry.offer, opts: entry.opts } = entry.next)
@@ -1462,17 +1476,22 @@ export class HandshakeCoordinator {
    */
   #takeNext(remotePodId, entry, next) {
     const verified = (offer) => this.#verifiedOffers.has(offer)
-    if (!verified(next.offer) && ((!entry.connected && verified(entry.offer)) || (entry.next && verified(entry.next.offer)))) {
+    if (entry.next && Date.now() - entry.next.at <= REMEMBER_MS && verified(entry.next.offer) && !verified(next.offer)) {
       this.#onLog(1, `Ignoring an offer from ${remotePodId}: the signalling server does not vouch for its sender, as it did before`)
       return
     }
     entry.next = next
-    if (entry.connected || entry.startedAt === null || entry.replaceTimer) return
+    if (entry.connected || entry.startedAt === null) return
     this.#onLog(2, `New offer from ${remotePodId}: it replaces the one that is being answered`)
-    const replace = () => entry.abort(REPLACED)
-    const wait = entry.startedAt + ANSWER_INTERVAL_MS - Date.now()
-    if (wait > 0) entry.replaceTimer = setTimeout(replace, wait)
-    else replace()
+    clearTimeout(entry.replaceTimer)
+    const time = verified(entry.offer) && !verified(next.offer) ? VERIFIED_ANSWER_MS : ANSWER_INTERVAL_MS
+    const replaceAfter = (ms) => {
+      const wait = entry.startedAt + ms - Date.now()
+      if (wait > 0) entry.replaceTimer = setTimeout(replaceAfter, wait, ms)
+      else if (ms < CONNECTING_ANSWER_MS && isIceConnected(entry.transport)) replaceAfter(CONNECTING_ANSWER_MS)
+      else entry.abort(REPLACED)
+    }
+    replaceAfter(time)
   }
 
   /** Do not answer a peer again before `time`. Entries that have passed are dropped here. */
@@ -1813,20 +1832,18 @@ export class HandshakeCoordinator {
    * @param {object} transport
    */
   #forgetWhenClosed(remotePodId, entry, transport) {
-    const forget = () => {
+    const forget = (info) => {
       // A WebSocketTransport that lost its connection says so and then connects again by itself.
       if (transport.reconnectEnabled && transport.state !== 'closed') return
       if (entry.transport !== transport || this.#peerConnections.get(remotePodId) !== entry) return
       const { next } = entry
       if (next && 'offer' in entry && !entry.connected) return // the next offer takes over in this entry
       this.#peerConnections.delete(remotePodId)
-      if (!next || Date.now() - next.at > REMEMBER_MS) return
+      // Only when the transport says that the close came from the other side: a peer must not undo a close of ours.
+      if (!next || info?.local !== false || Date.now() - next.at > REMEMBER_MS || this.#signalingClient.connected === false) return
       // The peer closed this connection and dialled again, and that message was here before the close (#566).
       this.#onLog(2, `${remotePodId} dialled again before its close arrived`)
-      if (next.offer.type === REQUEST_OFFER) return this.#fire('incoming', { remotePodId, offer: next.offer })
-      this.acceptConnection(remotePodId, next.offer, next.opts).catch((e) => {
-        this.#onLog(1, `Could not accept the new offer of ${remotePodId}: ${e?.message ?? e}`)
-      })
+      this.#fire('incoming', { remotePodId, offer: next.offer })
     }
     if (typeof transport.onClose === 'function') transport.onClose(forget)
     else if (typeof transport.on === 'function') transport.on('close', forget)

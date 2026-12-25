@@ -61,32 +61,37 @@ function world({ drop = () => false, twice = false } = {}) {
         deliver(this.me, this.other, 'answer', { answer: { type: 'answer', to: offer.sdp, accept: opened } })
       })
     }
-    async close() {
+    async close() { this.over(true) }
+    /** The other side closed. */
+    async gone() { this.over(false) }
+    over(local) {
       this.state = 'closed'
       clearTimeout(this.timer)
       this.abort?.(new Error('closed before the data channel opened'))
-      for (const cb of this.#close) cb()
+      for (const cb of this.#close) cb({ local })
     }
   }
 
   const pod = (me) => {
     pods[me] = { on: { offer: new Set(), answer: new Set(), ask: new Set() }, made: [] }
     const on = (kind) => (cb) => { pods[me].on[kind].add(cb); return () => pods[me].on[kind].delete(cb) }
-    const signalingClient = { onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to) => deliver(me, to, 'ask', {}) }
+    const signalingClient = { connected: true, onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to) => deliver(me, to, 'ask', {}) }
     const transportFactory = {
       async negotiate(_me, other) { return new Transport(me, other) },
       async create(_type, { remotePodId }) { return new Transport(me, remotePodId) },
     }
     const coord = new HandshakeCoordinator({ localPodId: me, signalingClient, transportFactory })
     const accepted = []
+    const self = { refuse: () => false }
     coord.onIncomingConnection(({ remotePodId, offer }) => {
+      if (self.refuse()) return
       const p = coord.acceptConnection(remotePodId, offer)
       accepted.push(p.then(() => 'connected', (e) => e.message))
       return p
     })
     const connected = []
     coord.on('connected', ({ transport }) => connected.push(transport))
-    return { coord, accepted, connected, made: pods[me].made, live: () => pods[me].made.filter((t) => t.state === 'connecting' || t.state === 'connected') }
+    return Object.assign(self, { coord, signalingClient, accepted, connected, made: pods[me].made, live: () => pods[me].made.filter((t) => t.state === 'connecting' || t.state === 'connected') })
   }
   return { lo: pod(LO), hi: pod(HI), sent, deliver }
 }
@@ -240,7 +245,7 @@ describe('HandshakeCoordinator: a lost answer (#559)', () => {
     assert.equal(w.hi.made[0].state, 'connected')
   })
 
-  it('of many offers one per second is answered, on one connection at a time, and the last offer counts', async () => {
+  it('of many offers four per second are answered, on one connection at a time, and the last offer counts', async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     const w = world({ drop: (kind) => kind === 'answer' })
     let most = 0
@@ -255,7 +260,7 @@ describe('HandshakeCoordinator: a lost answer (#559)', () => {
     await flush()
     assert.equal(most, 1)
     assert.equal(w.hi.live().length, 1)
-    assert.equal(w.hi.made.length, 5, 'the first one, and one more in each of the 4 seconds')
+    assert.ok(w.hi.made.length >= 14 && w.hi.made.length <= 18, `${w.hi.made.length} connections for 200 offers in 4 s`)
     assert.equal(answers(w).at(-1), sdpOf('flood-199'))
   })
 
@@ -286,7 +291,7 @@ describe('HandshakeCoordinator: a redial that is faster than the close (#566)', 
       const dial = w[closer].coord.connectToPeer(other)
       await flush()
       assert.equal(w[stays].made.length, 1, 'it counts as connected')
-      await w[stays].made[0].close()
+      await w[stays].made[0].gone()
       assert.equal((await dial).transport.state, 'connected')
       await flush()
       assert.deepEqual([w.lo.live().length, w.hi.live().length, w.lo.made.length, w.hi.made.length], [1, 1, 2, 2])
@@ -303,7 +308,7 @@ describe('HandshakeCoordinator: a redial that is faster than the close (#566)', 
     await flush()
     let again
     w.lo.made[0].on('close', () => { again = w.lo.coord.connectToPeer(HI) })
-    await w.lo.made[0].close()
+    await w.lo.made[0].gone()
     await Promise.all([dial, again])
     assert.deepEqual([w.lo.made.length, w.hi.made.length], [2, 2])
   })
@@ -318,7 +323,7 @@ describe('HandshakeCoordinator: a redial that is faster than the close (#566)', 
       offerTo(w, 'newest')
       await flush()
       mock.timers.tick(ms)
-      await w.hi.made[0].close()
+      await w.hi.made[0].gone()
       await flush()
       assert.equal(w.hi.made.length, made)
       if (made === 2) assert.equal(answers(w).at(-1), sdpOf('newest'))
@@ -331,9 +336,51 @@ describe('HandshakeCoordinator: a redial that is faster than the close (#566)', 
     await Promise.all([w.lo.coord.connectToPeer(HI), w.hi.coord.connectToPeer(LO)])
     assert.ok(w.sent.some((m) => m.kind === 'ask'))
     await w.hi.made[0].close()
-    await w.lo.made[0].close()
+    await w.lo.made[0].gone()
     await flush()
     assert.deepEqual([w.lo.made.length, w.hi.made.length], [1, 1])
+  })
+
+  it('it is announced as incoming, so that the application can refuse it', async () => {
+    const w = world()
+    await w.lo.coord.connectToPeer(HI)
+    await flush()
+    offerTo(w, 'redial')
+    await flush()
+    let asked = 0
+    w.hi.refuse = () => { asked++; return true }
+    await w.hi.made[0].gone()
+    await flush()
+    assert.equal(asked, 1)
+    assert.equal(w.hi.made.length, 1)
+  })
+
+  for (const [closer, peer, message] of [['hi', LO, 'an offer'], ['lo', HI, 'a request']]) {
+    it(`${message} that was remembered does not undo a close of our own`, async () => {
+      const w = world()
+      await w.lo.coord.connectToPeer(HI)
+      await flush()
+      if (closer === 'hi') offerTo(w, 'another')
+      else w.deliver(HI, LO, 'ask', {})
+      await flush()
+      const n = w[closer].accepted.length
+      await w[closer].made[0].close()
+      await flush()
+      assert.equal(w[closer].accepted.length, n, `nothing from ${peer} is announced`)
+      assert.equal(w[closer].made.length, 1)
+    })
+  }
+
+  it('no connection is made for it once signalling is closed', async () => {
+    const w = world()
+    await w.lo.coord.connectToPeer(HI)
+    await flush()
+    offerTo(w, 'another')
+    await flush()
+    w.hi.signalingClient.connected = false
+    await w.hi.made[0].gone()
+    await flush()
+    assert.equal(w.hi.made.length, 1)
   })
 })
 
@@ -379,7 +426,7 @@ describe('HandshakeCoordinator: which offer replaces another (#566)', () => {
     assert.equal(w.hi.made[1].state, 'connecting')
   })
 
-  it('the handshake under way has a second to connect', async () => {
+  it('the handshake under way has a quarter of a second to connect', async () => {
     const w = world({ drop: (kind) => kind === 'answer' })
     offerTo(w, 'good')
     await flush()
@@ -390,21 +437,53 @@ describe('HandshakeCoordinator: which offer replaces another (#566)', () => {
     assert.equal(w.hi.made.length, 1)
   })
 
-  it('one that the signalling server does not vouch for does not replace one that it does', async () => {
+  it('a handshake whose ICE is connected has a second', async () => {
     const w = await pending()
-    offerTo(w, 'unverified')
-    offerTo(w, 'false', { sourceVerified: false })
+    offerTo(w, 'next', { sourceVerified: true })
     await flush()
-    await later()
+    w.hi.made[0].getStats = () => ({ iceState: 'connected' })
+    mock.timers.tick(250)
+    await flush()
+    mock.timers.tick(749)
+    await flush()
     assert.equal(w.hi.made.length, 1)
-    offerTo(w, 'verified', { sourceVerified: true })
-    offerTo(w, 'unverified again')
+    mock.timers.tick(1)
     await flush()
-    await later()
-    assert.deepEqual(answers(w), [sdpOf('good'), sdpOf('verified')])
+    assert.deepEqual(answers(w), [sdpOf('good'), sdpOf('next')])
   })
 
-  it('offers that fail at once are answered once per second too, and a good one still gets through', async () => {
+  it('one that the signalling server does not vouch for waits 3 s for one that it does, and does not push one out', async () => {
+    const w = await pending()
+    offerTo(w, 'unverified')
+    await flush()
+    mock.timers.tick(2999)
+    await flush()
+    assert.equal(w.hi.made.length, 1)
+    mock.timers.tick(1)
+    await flush()
+    assert.deepEqual(answers(w), [sdpOf('good'), sdpOf('unverified')], 'the first one has had its chance')
+
+    const v = world({ drop: (kind) => kind === 'answer' })
+    offerTo(v, 'good', { sourceVerified: true })
+    offerTo(v, 'verified', { sourceVerified: true })
+    offerTo(v, 'unverified', { sourceVerified: false })
+    await flush()
+    await later()
+    assert.deepEqual(answers(v), [sdpOf('good'), sdpOf('verified')])
+  })
+
+  it('nothing is answered any more once signalling is closed', async () => {
+    const w = await pending()
+    offerTo(w, 'next', { sourceVerified: true })
+    await flush()
+    w.hi.signalingClient.connected = false
+    await later()
+    assert.equal(w.hi.made.length, 1)
+    assert.equal(w.hi.live().length, 0)
+    assert.match((await Promise.all(w.hi.accepted))[0], /not connected/)
+  })
+
+  it('offers that fail at once are limited in the same way, and a good one still gets through', async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     const w = world({ drop: (kind) => kind === 'answer' })
     for (let i = 0; i < 50; i++) {
@@ -417,7 +496,7 @@ describe('HandshakeCoordinator: which offer replaces another (#566)', () => {
       mock.timers.tick(100)
       await flush()
     }
-    assert.ok(w.hi.made.length <= 6, `${w.hi.made.length} connections in 5 s`)
+    assert.ok(w.hi.made.length <= 21, `${w.hi.made.length} connections in 5 s`)
     offerTo(w, 'good')
     await flush()
     await later()
