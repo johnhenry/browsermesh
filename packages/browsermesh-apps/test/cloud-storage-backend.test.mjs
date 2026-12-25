@@ -451,6 +451,136 @@ describe('CloudStorageBackend', () => {
     for (const b of [one, two, later]) await b.close()
   })
 
+  describe('two instances on one storage (two tabs), both open before either writes', () => {
+    /** Two instances that have read the empty storage, and how to read what is stored afterwards. */
+    const open = async (opts = {}) => {
+      const bucket = freshBucket()
+      const instance = async () => {
+        const backend = createCloudStorageBackend({ bucket, ...opts })
+        const socket = await backend.connect()
+        const ask = (cmd) => send(socket, cmd)
+        return {
+          backend, ask,
+          put: (key, text) => ask({ op: 'put', key, data: toBase64(new TextEncoder().encode(text)) }),
+          text: async (key) => { const r = await ask({ op: 'get', key }); return r.error ?? new TextDecoder().decode(fromBase64(r.data)) },
+          keys: async () => (await ask({ op: 'list' })).keys.map((k) => k.key),
+        }
+      }
+      const [a, b] = [await instance(), await instance()]
+      assert.deepEqual([await a.keys(), await b.keys()], [[], []])
+      return { a, b, reload: instance }
+    }
+
+    it('what one stored is still there, and readable, after the other stores', async () => {
+      const { a, b, reload } = await open()
+      assert.equal((await a.put('one', 'first')).stored, true)
+      assert.equal((await b.put('two', 'second')).stored, true)
+      assert.equal((await a.put('three', 'third')).stored, true)
+      for (const x of [a, await reload()]) {
+        assert.deepEqual(await x.keys(), ['one', 'three', 'two'])
+        assert.deepEqual([await x.text('one'), await x.text('two'), await x.text('three')], ['first', 'second', 'third'])
+      }
+    })
+
+    it('also when both store at the same moment', async () => {
+      const { a, b, reload } = await open()
+      await Promise.all(Array.from({ length: 10 }, (_, i) => (i % 2 ? a : b).put(`k${i}`, `value ${i}`)))
+      const after = await reload()
+      assert.equal((await after.keys()).length, 10)
+      for (let i = 0; i < 10; i++) assert.equal(await after.text(`k${i}`), `value ${i}`)
+    })
+
+    it('a key one deleted does not come back when the other stores, and a merge keeps what the other stored', async () => {
+      const { a, b, reload } = await open()
+      await a.put('gone', 'x')
+      await b.put('kept', 'y')
+      await b.ask({ op: 'delete', key: 'gone' })
+      await a.put('new', 'z')
+      assert.deepEqual(await (await reload()).keys(), ['kept', 'new'])
+      await b.backend.mergeManifestEntries({ entries: { remote: { value: { chunks: [], size: 0 }, timestamp: 5, nodeId: 'elsewhere' } } })
+      assert.deepEqual(await (await reload()).keys(), ['kept', 'new', 'remote'])
+    })
+
+    it('a second instance that may not create a key uses the one the first created', async () => {
+      const { a, b } = await open()
+      b.backend.setKeyCreationGuard(() => false)
+      await a.put('one', 'first')
+      assert.equal((await b.put('two', 'second')).stored, true)
+      assert.equal(await b.text('one'), 'first')
+    })
+  })
+
+  describe('the key in use is always the stored one', () => {
+    const newKey = () => crypto.getRandomValues(new Uint8Array(32))
+    const put = async (backend, key, text = 'x') => send(await backend.connect(), { op: 'put', key, data: toBase64(new TextEncoder().encode(text)) })
+    const text = async (backend, key) => { const r = await send(await backend.connect(), { op: 'get', key }); return r.error ?? new TextDecoder().decode(fromBase64(r.data)) }
+    /** Make the next save of the key storage fail, as a full disk does. Every IndexedDB write goes through `transaction()`. */
+    function failKeySaves(bucket) {
+      const proto = globalThis.IDBDatabase.prototype
+      const real = proto.transaction
+      proto.transaction = function (store, mode) {
+        if (mode === 'readwrite' && this.name.startsWith(`cloud-storage-${bucket}`) && this.name.includes('key')) throw new Error('disk full')
+        return real.call(this, store, mode)
+      }
+      return () => { proto.transaction = real }
+    }
+
+    it('importKeyRaw() racing another instance: a different key is refused, and the stored one is used', async () => {
+      for (let round = 0; round < 5; round++) {
+        const bucket = freshBucket()
+        const [a, b] = [createCloudStorageBackend({ bucket }), createCloudStorageBackend({ bucket })]
+        const [first, imported] = await Promise.allSettled([put(a, 'one', 'first'), b.importKeyRaw(newKey())])
+        const stored = await createCloudStorageBackend({ bucket }).peekKeyRaw()
+        assert.equal(first.value?.stored, true)
+        assert.deepEqual(await a.peekKeyRaw(), stored, 'a uses the stored key')
+        assert.deepEqual(await b.peekKeyRaw(), stored, `b uses the stored key (its import: ${imported.status})`)
+        assert.equal((await put(b, 'two', 'second')).stored, true)
+        const later = createCloudStorageBackend({ bucket })
+        assert.deepEqual([await text(later, 'one'), await text(later, 'two')], ['first', 'second'])
+      }
+    })
+
+    it('two imports of different keys at the same moment: one is refused', async () => {
+      const bucket = freshBucket()
+      const [a, b] = [createCloudStorageBackend({ bucket }), createCloudStorageBackend({ bucket })]
+      const done = await Promise.allSettled([a.importKeyRaw(newKey()), b.importKeyRaw(newKey())])
+      assert.deepEqual(done.map((d) => d.status).sort(), ['fulfilled', 'rejected'])
+      assert.match(done.find((d) => d.reason).reason.message, /a different bucket key is already stored/)
+      assert.deepEqual(await a.peekKeyRaw(), await b.peekKeyRaw())
+    })
+
+    it('a key whose save failed is not used: no put answers stored', async () => {
+      for (const how of ['put', 'import']) {
+        const bucket = freshBucket()
+        const backend = createCloudStorageBackend({ bucket })
+        assert.equal(await backend.peekKeyRaw(), null)
+        const works = failKeySaves(bucket)
+        try {
+          if (how === 'import') await assert.rejects(backend.importKeyRaw(newKey()), /disk full/)
+          for (let i = 0; i < 2; i++) assert.notEqual((await put(backend, 'k')).stored, true, how)
+          assert.equal(await backend.peekKeyRaw(), null)
+        } finally { works() }
+        assert.equal((await put(backend, 'k', 'after')).stored, true)
+        assert.equal(await text(createCloudStorageBackend({ bucket }), 'k'), 'after')
+      }
+    })
+
+    it('storage cleared while a backend is open: what it stores next can be read after a reload', async () => {
+      const bucket = freshBucket()
+      const backend = createCloudStorageBackend({ bucket })
+      await put(backend, 'old')
+      for (const { name } of await indexedDB.databases()) {
+        if (!name.startsWith(`cloud-storage-${bucket}`)) continue
+        const db = await new Promise((resolve, reject) => { const r = indexedDB.open(name); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error) })
+        const stores = [...db.objectStoreNames]
+        await new Promise((resolve, reject) => { const tx = db.transaction(stores, 'readwrite'); for (const x of stores) tx.objectStore(x).clear(); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error) })
+        db.close()
+      }
+      assert.equal((await put(backend, 'new', 'kept')).stored, true)
+      assert.equal(await text(createCloudStorageBackend({ bucket }), 'new'), 'kept')
+    })
+  })
+
   it('saveFounder keeps a founder that is already stored, unless told to replace it', async () => {
     const bucket = freshBucket()
     const [one, two] = [createCloudStorageBackend({ bucket }), createCloudStorageBackend({ bucket })]
