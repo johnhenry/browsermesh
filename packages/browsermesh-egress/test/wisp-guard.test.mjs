@@ -61,7 +61,7 @@ describe('where a stream may go', () => {
     ['a.test', 9999, 'tcp', 'port-refused 0x48'], ['a.test', 9999, 'udp', 'port-refused 0x48'],
     ...[0, -1, 65536, 1.5, NaN, '443', null].map((p) => ['a.test', p, 'tcp', 'port-refused 0x48']),
   ]
-  it('each of a hundred destinations is let through or refused with this reason and code', async () => {
+  it('each destination is let through or refused with this reason and code', async () => {
     const { open, dials } = make({ rules: { ports: ['1-600', 4444], udp: true, caps: { perHost: 1000, streamsPerConnection: 1000, perClient: 1000 } } })
     const conn = open()
     for (const [host, port, type, expected] of CASES) {
