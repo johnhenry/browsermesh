@@ -76,7 +76,7 @@
   "devDependencies": {
     "@johnhenry/browsermesh-apps": "^0.31.0",
     "@johnhenry/browsermesh-netway": "^0.4.1",
-    "@johnhenry/wsh": "^0.68.0",
+    "@johnhenry/wsh": "^0.69.0",
     "@mercuryworkshop/wisp-js": "0.5.4",
     "ws": "^8.23.2"
   }
