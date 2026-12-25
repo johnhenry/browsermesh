@@ -875,13 +875,23 @@ export class WebRTCTransport {
 
     // Listen before the offer is sent: the answer may be here before sendOffer() returns.
     let offAnswer;
+    let first = null;
     const answered = new Promise((resolve) => {
       offAnswer = this.#signaler.onAnswer((data, fromPodId) => {
         // Not ours: another negotiation's answer on the shared signaler.
         if (!this.#isFromRemote(fromPodId)) return;
+        if (!first) {
+          first = data;
+          resolve(data.answer);
+          return;
+        }
         // An offer gets one answer; a repeat must not re-apply to a stable pc.
-        if (typeof offAnswer === 'function') offAnswer();
-        resolve(data.answer);
+        if (!this.#isCurrent(pc) || this.#state !== 'connecting' || channel.readyState === 'open') return;
+        if (typeof data.answer?.sdp !== 'string' || data.answer.sdp === first.answer?.sdp) return;
+        // The signalling server vouched for the sender of the first one and not of this one.
+        if (first.sourceVerified === true && data.sourceVerified !== true) return;
+        // One of the two answers an earlier offer, and the first is in use already: do not wait for a connection that cannot come up.
+        this.#shutDown('got a second, different answer');
       });
       this.#track(offAnswer);
     });
@@ -897,6 +907,7 @@ export class WebRTCTransport {
     if (channel.readyState !== 'open') {
       await new Promise((resolve) => { channel.addEventListener('open', resolve); });
     }
+    if (typeof offAnswer === 'function') offAnswer();
     if (this.#pc === pc) this.#opened();
   }
 

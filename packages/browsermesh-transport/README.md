@@ -97,7 +97,7 @@ parses it (`@johnhenry/browsermesh-apps`' `ctx.onIncomingData()` does). A custom
 
 ### One transport, one connection
 
-`connect()` and `handleOffer()` resolve when the data channel is open. When a step fails (the signaler throws, the answer cannot be used
+`connect()` and `handleOffer()` resolve when the data channel is open. When a step fails (the signaler throws, the answer cannot be used, a second and different answer comes before the channel is open
 or does not come, the connection closes), they reject, the connection is closed and `close` fires; `connect()` can then be called again,
 also in the `close` handler.
 

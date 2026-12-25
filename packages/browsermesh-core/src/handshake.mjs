@@ -1086,6 +1086,25 @@ export class DirectInputHandshake {
 /** Ends an attempt to answer an offer when a newer offer of the same peer has come. */
 const REPLACED = new Error('replaced by a newer offer')
 
+/** The time an answer gets before a newer offer of the same peer takes its place, and between two answers when the first failed. */
+const ANSWER_INTERVAL_MS = 1000
+
+/** How long an offer (or a request for one) that came while connected is remembered, for a connection that turns out to be closing. */
+const REMEMBER_MS = 5000
+
+/** How many replaced offers of a negotiation are remembered, so that a late copy of one is not answered again. */
+const MAX_REPLACED = 32
+
+/** What every offer for a data channel contains (RFC 8839, 8841 and 8842). */
+const DATA_CHANNEL_SDP = [/^v=0\r?$/m, /^m=application /m, /^a=ice-ufrag:/m, /^a=ice-pwd:/m, /^a=fingerprint:/m]
+
+/** Whether an offer can lead to a connection at all, as far as one can see without trying. */
+function isUsableOffer(offer) {
+  return typeof offer?.sdp === 'string' && DATA_CHANNEL_SDP.every((line) => line.test(offer.sdp))
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
 /** `promise`, or a rejection after `ms`. */
 function within(promise, ms) {
   let timer
@@ -1143,6 +1162,12 @@ export class HandshakeCoordinator {
    * @property {boolean} connected
    * @property {object} [offer] - Answering side: the offer that is being answered.
    * @property {object} [opts] - Answering side: the options of that acceptConnection().
+   * @property {{ offer: object, opts?: object, at: number }|null} [next] - The newest offer, or request for one, that has not been acted
+   *   on. While an offer is being answered it takes over after ANSWER_INTERVAL_MS; once connected it counts if the connection closes soon.
+   * @property {Set<string>} [replaced] - Answering side: the SDP of the offers that were replaced.
+   * @property {number|null} [startedAt] - Answering side: when the attempt that is under way began, null between two attempts.
+   * @property {object} [replaceTimer] - Answering side: runs until `next` takes over.
+   * @property {boolean} [answered] - Offering side: an answer has come.
    * @property {(err: Error) => void} [abort] - Answering side: end the attempt that is under way.
    */
   #peerConnections = new Map()
@@ -1156,6 +1181,12 @@ export class HandshakeCoordinator {
    * @type {Map<string, Array<{ resolve: Function, reject: Function }>>}
    */
   #glareWaiters = new Map()
+
+  /** When a peer whose offer was answered in vain may be answered again. @type {Map<string, number>} */
+  #answerFrom = new Map()
+
+  /** Offers whose sender the signalling server vouched for (`sourceVerified`). @type {WeakSet<object>} */
+  #verifiedOffers = new WeakSet()
 
   /** @type {object[]|null} Default ICE servers for every WebRTC transport */
   #iceServers
@@ -1191,9 +1222,14 @@ export class HandshakeCoordinator {
     // Wire incoming offer events from signaling client
     if (this.#signalingClient) {
       this.#signalingClient.onOffer((data, fromPodId) => {
+        if (data.sourceVerified === true && data.offer && typeof data.offer === 'object') this.#verifiedOffers.add(data.offer)
         this.#fire('incoming', { remotePodId: fromPodId, offer: data.offer })
       })
       this.#signalingClient.onRequestOffer?.((_data, fromPodId) => this.#handleOfferRequest(fromPodId))
+      this.#signalingClient.onAnswer?.((_data, fromPodId) => {
+        const entry = this.#peerConnections.get(fromPodId)
+        if (entry) entry.answered = true
+      })
     }
   }
 
@@ -1328,9 +1364,15 @@ export class HandshakeCoordinator {
    * means sending our own offer.
    *
    * One offer of a peer is answered at a time, on one transport. The same offer again joins the answer that is under way. A
-   * different one means that the peer gave up on the first (our answer was lost): that attempt is closed and the new offer is
-   * answered instead, and everybody who waits gets the connection that comes up. An answer that leads to no connection in 35 s is
-   * given up; the side that offered has given up by then, after 30 s, and can be asked for a new offer. Once connected, an offer changes nothing until the transport has closed.
+   * different one means that the peer gave up on the first (our answer was lost): it takes the place of the first, but not before
+   * that has had a second to connect, and of several that come in that second only the newest counts. Everybody who waits gets the
+   * connection that comes up. An offer without a usable SDP is refused and changes nothing, one that was replaced before is not
+   * answered again, and one whose sender the signalling server vouched for is not replaced by one it did not vouch for. An answer
+   * that leads to no connection in 35 s is given up; the side that offered has given up by then, after 30 s, and can be asked for a
+   * new offer.
+   *
+   * Once connected, an offer changes nothing while the connection lives. If the connection closes within 5 s after the offer, the
+   * peer had closed it and dialled again, and the offer is accepted then; the new session is announced as `connected`.
    *
    * @param {string} remotePodId - Initiating peer identifier
    * @param {object} offer - SDP offer, or the request as `incoming` delivered it
@@ -1354,34 +1396,50 @@ export class HandshakeCoordinator {
     // Glare handling (#202): mirror connectToPeer()'s dedup.
     const existing = this.#current(remotePodId)
     if (existing) {
-      if (!existing.offer) {
+      if (!('offer' in existing)) {
         // We are the designated offerer for this pair and already have our
         // own negotiation with remotePodId in flight or established. This
         // incoming offer is a late/duplicate glare offer from the side
         // that should have deferred to ours -- ignore it instead of
         // starting a second, competing negotiation.
         this.#onLog(1, `Ignoring incoming offer from ${remotePodId}: already the designated offerer (glare tie-break)`)
-      } else if (existing.connected || existing.offer.sdp === offer?.sdp) {
+      } else if (existing.offer?.sdp === offer?.sdp || existing.replaced.has(offer?.sdp)) {
         this.#onLog(2, `Reusing existing negotiation with ${remotePodId}`)
+      } else if (!isUsableOffer(offer)) {
+        throw new Error(`The offer from ${remotePodId} has no usable SDP`)
       } else {
-        this.#onLog(2, `New offer from ${remotePodId}: it replaces the one that was being answered`)
-        existing.offer = offer
-        existing.opts = opts
-        existing.transport = null // its close is not the end of this entry
-        existing.abort(REPLACED)
+        this.#takeNext(remotePodId, existing, { offer, opts, at: Date.now() })
       }
       return existing.promise
     }
 
     this.#onLog(2, `Accepting connection from ${remotePodId}`)
 
-    const entry = { transport: null, connected: false, offer, opts }
+    const entry = { transport: null, connected: false, offer, opts, next: null, replaced: new Set(), startedAt: null }
     entry.promise = (async () => {
+      let from = this.#answerFrom.get(remotePodId) ?? 0
       while (true) {
+        const wait = from - Date.now()
+        if (wait > 0) await sleep(wait)
+        if (entry.next) {
+          entry.replaced.add(entry.offer?.sdp)
+          if (entry.replaced.size > MAX_REPLACED) entry.replaced.delete(entry.replaced.values().next().value)
+          ;({ offer: entry.offer, opts: entry.opts } = entry.next)
+          entry.next = null
+        }
+        entry.startedAt = Date.now()
+        from = entry.startedAt + ANSWER_INTERVAL_MS
         try {
           return await this.#answer(remotePodId, entry)
         } catch (err) {
-          if (err !== REPLACED) throw err
+          if (!entry.next) {
+            this.#answerAgainFrom(remotePodId, from)
+            throw err
+          }
+        } finally {
+          entry.startedAt = null
+          clearTimeout(entry.replaceTimer)
+          entry.replaceTimer = null
         }
       }
     })()
@@ -1391,11 +1449,43 @@ export class HandshakeCoordinator {
   }
 
   /**
+   * Another offer of a peer whose offer is being answered or was accepted: keep it if it is to be preferred to the ones before it,
+   * and let it take over when the attempt under way has had its time.
+   * @param {string} remotePodId
+   * @param {PeerEntry} entry
+   * @param {{ offer: object, opts?: object, at: number }} next
+   */
+  #takeNext(remotePodId, entry, next) {
+    const verified = (offer) => this.#verifiedOffers.has(offer)
+    if (!verified(next.offer) && ((!entry.connected && verified(entry.offer)) || (entry.next && verified(entry.next.offer)))) {
+      this.#onLog(1, `Ignoring an offer from ${remotePodId}: the signalling server does not vouch for its sender, as it did before`)
+      return
+    }
+    entry.next = next
+    if (entry.connected || entry.startedAt === null || entry.replaceTimer) return
+    this.#onLog(2, `New offer from ${remotePodId}: it replaces the one that is being answered`)
+    const replace = () => entry.abort(REPLACED)
+    const wait = entry.startedAt + ANSWER_INTERVAL_MS - Date.now()
+    if (wait > 0) entry.replaceTimer = setTimeout(replace, wait)
+    else replace()
+  }
+
+  /** Do not answer a peer again before `time`. Entries that have passed are dropped here. */
+  #answerAgainFrom(remotePodId, time) {
+    this.#answerFrom.delete(remotePodId) // so that the oldest stay in front
+    this.#answerFrom.set(remotePodId, time)
+    for (const [podId, from] of this.#answerFrom) {
+      if (from > Date.now()) break
+      this.#answerFrom.delete(podId)
+    }
+  }
+
+  /**
    * Answer `entry.offer` on a transport of its own.
    * @param {string} remotePodId
    * @param {PeerEntry} entry
    * @returns {Promise<{ transport: object, sessionInfo: object }>}
-   * @throws `REPLACED` when `entry.offer` is another one by now. The transport is closed whenever this throws.
+   * @throws `REPLACED` when `entry.next` takes over. The transport is closed whenever this throws.
    */
   async #answer(remotePodId, entry) {
     const { offer, opts } = entry
@@ -1410,19 +1500,20 @@ export class HandshakeCoordinator {
         signaler: this.#signalingClient,
         ...this.#iceOpts(opts),
       })
-      if (over || entry.offer !== offer) return closeQuietly(created)
+      if (over) return closeQuietly(created)
       transport = entry.transport = created
       this.#forgetWhenClosed(remotePodId, entry, transport)
       if (typeof transport.handleOffer === 'function') await transport.handleOffer(offer)
     })()
     try {
       await Promise.race([answered, aborted])
-      if (entry.offer !== offer) throw REPLACED
+      if (entry.next && transport.state === 'closed') throw REPLACED // opened and closed at once: the peer has dialled again
       return this.#connected(remotePodId, entry, transport, `Accepted connection from ${remotePodId}`)
     } catch (err) {
       over = true
+      if (entry.next) entry.transport = null // its close is not the end of this entry
       if (transport) closeQuietly(transport)
-      throw entry.offer === offer ? err : REPLACED
+      throw err
     } finally {
       clearTimeout(timer)
       answered.catch(() => {})
@@ -1601,8 +1692,11 @@ export class HandshakeCoordinator {
   #handleOfferRequest(remotePodId) {
     // Not ours to send: honouring it would bring glare back.
     if (!remotePodId || !this.#isDesignatedOfferer(remotePodId)) return
-    if (this.#current(remotePodId)) {
+    const existing = this.#current(remotePodId)
+    if (existing) {
       this.#onLog(2, `Ignoring offer request from ${remotePodId}: already negotiating or connected`)
+      // Before its answer, the peer asks for the offer that is on its way (glare). After it, it has closed and dials again.
+      if (existing.connected || existing.answered) existing.next = { offer: { type: REQUEST_OFFER }, at: Date.now() }
       return
     }
     this.#fire('incoming', { remotePodId, offer: { type: REQUEST_OFFER } })
@@ -1716,7 +1810,17 @@ export class HandshakeCoordinator {
     const forget = () => {
       // A WebSocketTransport that lost its connection says so and then connects again by itself.
       if (transport.reconnectEnabled && transport.state !== 'closed') return
-      if (entry.transport === transport && this.#peerConnections.get(remotePodId) === entry) this.#peerConnections.delete(remotePodId)
+      if (entry.transport !== transport || this.#peerConnections.get(remotePodId) !== entry) return
+      const { next } = entry
+      if (next && 'offer' in entry && !entry.connected) return // the next offer takes over in this entry
+      this.#peerConnections.delete(remotePodId)
+      if (!next || Date.now() - next.at > REMEMBER_MS) return
+      // The peer closed this connection and dialled again, and that message was here before the close (#566).
+      this.#onLog(2, `${remotePodId} dialled again before its close arrived`)
+      if (next.offer.type === REQUEST_OFFER) return this.#fire('incoming', { remotePodId, offer: next.offer })
+      this.acceptConnection(remotePodId, next.offer, next.opts).catch((e) => {
+        this.#onLog(1, `Could not accept the new offer of ${remotePodId}: ${e?.message ?? e}`)
+      })
     }
     if (typeof transport.onClose === 'function') transport.onClose(forget)
     else if (typeof transport.on === 'function') transport.on('close', forget)

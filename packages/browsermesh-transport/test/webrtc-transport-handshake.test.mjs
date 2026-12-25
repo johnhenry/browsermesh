@@ -285,6 +285,29 @@ describe('WebRTCTransport: a handshake step that fails (#552)', () => {
     await connectsNow(made)
   })
 
+  it('a second, different answer before the channel is open: the same, at once (#566)', async () => {
+    const made = pair()
+    const connecting = made.alice.connect()
+    connecting.catch(() => {})
+    await settle()
+    const hear = made.heard.alice.answer
+    hear({ answer, sourceVerified: true }, 'bob')
+    // None of these says that the first answer was for another offer.
+    hear({ answer, sourceVerified: true }, 'bob')
+    hear({ answer: null, sourceVerified: true }, 'bob')
+    hear({ answer: { type: 'answer', sdp: 'other' }, sourceVerified: true }, 'carol')
+    hear({ answer: { type: 'answer', sdp: 'other' } }, 'bob')
+    assert.equal(await outcome(connecting), 'pending')
+    hear({ answer: { type: 'answer', sdp: 'other' }, sourceVerified: true }, 'bob')
+    assert.match((await outcome(connecting)).message, /second, different answer before the data channel opened/)
+    assert.equal(made.pcs.alice.closed, true)
+    await connectsNow(made)
+    hear({ answer: { type: 'answer', sdp: 'other' }, sourceVerified: true }, 'bob')
+    made.heard.alice.answer({ answer: { type: 'answer', sdp: 'other' } }, 'bob')
+    await settle()
+    assert.equal(made.alice.connected, true, 'nothing after it is open')
+  })
+
   it('an answer that cannot be used: the same', async () => {
     const made = pair()
     const connecting = made.alice.connect()
