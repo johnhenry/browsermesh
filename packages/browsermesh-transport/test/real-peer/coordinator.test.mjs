@@ -219,6 +219,28 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     await talk(p)
   })
 
+  it('the only answer belongs to the offer of another tab: the dial ends at its timeout, and the next one connects (#579)', async () => {
+    const other = new ndc.RTCPeerConnection({ iceServers: [] })
+    const far = new ndc.RTCPeerConnection({ iceServers: [] })
+    cleanups.push(() => { other.close(); far.close() })
+    other.createDataChannel('mesh')
+    await other.setLocalDescription(await other.createOffer())
+    await far.setRemoteDescription(other.localDescription)
+    await far.setLocalDescription(await far.createAnswer())
+    const answer = { type: 'answer', sdp: far.localDescription.sdp }
+    const p = pair({ route: (kind, n, deliver) => {
+      if (kind === 'offer' && n === 1) p.toLo('answer', { answer })
+      else deliver()
+    } })
+    const from = Date.now()
+    await assert.rejects(p.lo.coord.connectToPeer(HI, { timeout: 1500 }), { code: 'CONNECTION_TIMEOUT' })
+    assert.ok(Date.now() - from < 3000, `${Date.now() - from} ms`)
+    assert.deepEqual([p.lo.open(), p.lo.sessions.length], [0, 0])
+    await p.lo.coord.connectToPeer(HI)
+    await talk(p)
+    assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1])
+  })
+
   it('the first answer is lost: the first dial times out, the next one connects, from either side (#559)', { timeout: 60_000 }, async () => {
     const run = async (dialler, other) => {
       const p = pair({ route: (kind, n, deliver) => { if (kind !== 'answer' || n > 1) deliver() } })

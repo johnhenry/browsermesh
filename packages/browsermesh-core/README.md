@@ -191,6 +191,8 @@ The answering side does not let every offer end the answer under way. An offer w
 
 A side that closes and dials again at once can be faster than its own close. The other side then still counts as connected; it remembers the newest offer, or request for one. If the other side turns out to have closed the connection within the next 5 s, or the connection breaks, it is announced to `onIncomingConnection()` like a new one, so an offer can be announced twice. Accept it to connect again. When this side closes the connection, what was remembered is dropped. For this the transport has to say who closed: `WebRTCTransport` passes `{ local }` to its `close` callbacks.
 
+`connectToPeer(id, { timeout })` ends at `timeout` ms (30 s without the option), whatever it is waiting for. It then rejects with `code: 'CONNECTION_TIMEOUT'`, and its attempt is closed, so the next call starts a new one. Two tabs with the same id are one case where that matters: a tab that got the answer to the other tab's offer has an answer, but no connection can come from it. Calls for the same peer share one attempt. Each has its own time, and the attempt is closed when the last one is over.
+
 ## Padding group-key envelopes
 
 `GroupKeyManager.encrypt()` leaks the exact plaintext length to anything that

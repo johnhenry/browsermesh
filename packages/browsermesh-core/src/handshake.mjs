@@ -1132,12 +1132,17 @@ function turnOf(transport) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** A dial (or an answer) took too long. `code` is for applications. */
+function timeoutError(message = 'Connection timeout') {
+  return Object.assign(new Error(message), { code: 'CONNECTION_TIMEOUT' })
+}
+
 /** `promise`, or a rejection after `ms`. */
 function within(promise, ms) {
   let timer
   return Promise.race([
     promise,
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Connection timeout')), ms) }),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError()), ms) }),
   ]).finally(() => clearTimeout(timer))
 }
 
@@ -1187,6 +1192,9 @@ export class HandshakeCoordinator {
    * @property {Promise<{transport: object, sessionInfo: object}>} promise - The session, for everybody who asks for it.
    * @property {object|null} transport - The transport it is (being) set up on: one at a time.
    * @property {boolean} connected
+   * @property {number} [callers] - Offering side: how many connectToPeer() calls still wait for it.
+   * @property {() => void} [end] - Offering side: give it up.
+   * @property {boolean} [over] - Offering side: it was given up.
    * @property {object} [offer] - Answering side: the offer that is being answered.
    * @property {object} [opts] - Answering side: the options of that acceptConnection().
    * @property {{ offer: object, opts?: object, at: number }|null} [next] - The newest offer, or request for one, that has not been acted
@@ -1298,7 +1306,8 @@ export class HandshakeCoordinator {
    * @param {object} [opts.endpoints] - Map of transport type -> constructor opts
    * @param {object[]} [opts.iceServers] - ICE server configs (overrides the constructor default)
    * @param {'all'|'relay'} [opts.iceTransportPolicy] - Overrides the constructor default
-   * @param {number} [opts.timeout] - Connection timeout in ms
+   * @param {number} [opts.timeout=30000] - The time for the whole dial in ms. Then the call rejects with `code: 'CONNECTION_TIMEOUT'`,
+   *   and the attempt is closed, unless another call for the same peer has more time.
    * @returns {Promise<{ transport: object, sessionInfo: object }>}
    */
   async connectToPeer(remotePodId, opts = {}) {
@@ -1318,7 +1327,8 @@ export class HandshakeCoordinator {
     const existing = this.#current(remotePodId)
     if (existing && isWorthJoining(existing)) {
       this.#onLog(2, `Reusing existing connection/negotiation with ${remotePodId}`)
-      if (existing.connected || this.#isDesignatedOfferer(remotePodId)) return existing.promise
+      if (existing.connected) return existing.promise
+      if (this.#isDesignatedOfferer(remotePodId)) return this.#upTo(existing, timeout)
       // An offer that is being answered. It may be one that remotePodId has given up on (our answer was lost): if it comes to
       // nothing, ask for a new one in the time that is left (#559).
       try {
@@ -1378,8 +1388,9 @@ export class HandshakeCoordinator {
       return this.#connected(remotePodId, entry, transport, `Connected to ${remotePodId} via ${transport.type}`)
     })()
 
+    this.#endable(remotePodId, entry)
     this.#settlePeerConnection(remotePodId, entry)
-    return entry.promise
+    return this.#upTo(entry, timeout)
   }
 
   /**
@@ -1527,7 +1538,7 @@ export class HandshakeCoordinator {
     let over = false
     let transport = null
     const aborted = new Promise((_, reject) => { entry.abort = reject })
-    const timer = setTimeout(() => entry.abort(new Error('Connection timeout')), ANSWER_TIMEOUT_MS)
+    const timer = setTimeout(() => entry.abort(timeoutError()), ANSWER_TIMEOUT_MS)
     const answered = (async () => {
       const created = await this.#transportFactory.create('webrtc', {
         localPodId: this.#localPodId,
@@ -1762,7 +1773,7 @@ export class HandshakeCoordinator {
           if (idx !== -1) list.splice(idx, 1)
           if (list.length === 0) this.#glareWaiters.delete(remotePodId)
         }
-        reject(new Error(`Timed out waiting for ${remotePodId}'s offer (lost glare tie-break)`))
+        reject(timeoutError(`Timed out waiting for ${remotePodId}'s offer (lost glare tie-break)`))
       }, timeoutMs)
       entry.resolve = (value) => { clearTimeout(timeoutHandle); resolve(value) }
       entry.reject = (err) => { clearTimeout(timeoutHandle); reject(err) }
@@ -1783,6 +1794,42 @@ export class HandshakeCoordinator {
   }
 
   /**
+   * Let a dial end before its transport does: `entry.end()` rejects it, closes the transport, and makes room for the next dial.
+   * @param {string} remotePodId
+   * @param {PeerEntry} entry
+   */
+  #endable(remotePodId, entry) {
+    entry.callers = 0
+    const ended = new Promise((_, reject) => {
+      entry.end = () => {
+        entry.over = true
+        reject(timeoutError())
+        if (this.#peerConnections.get(remotePodId) === entry) this.#peerConnections.delete(remotePodId)
+        if (entry.transport) closeQuietly(entry.transport)
+      }
+    })
+    entry.promise = Promise.race([entry.promise, ended])
+  }
+
+  /**
+   * Wait for a dial, at most `ms`. Several callers can share one dial; it ends when the time of the last one is over.
+   * @param {PeerEntry} entry
+   * @param {number} ms
+   * @returns {Promise<{ transport: object, sessionInfo: object }>}
+   */
+  #upTo(entry, ms) {
+    entry.callers += 1
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(timeoutError())
+        entry.callers -= 1
+        if (entry.callers === 0) entry.end()
+      }, ms)
+      entry.promise.then(resolve, reject).finally(() => clearTimeout(timer))
+    })
+  }
+
+  /**
    * The handshake is done: make the session and announce it.
    * @param {string} remotePodId
    * @param {PeerEntry} entry
@@ -1790,6 +1837,10 @@ export class HandshakeCoordinator {
    * @param {string} message
    */
   #connected(remotePodId, entry, transport, message) {
+    if (entry.over) { // given up, and the transport did not notice
+      closeQuietly(transport)
+      throw timeoutError()
+    }
     const sessionInfo = {
       localPodId: this.#localPodId,
       remotePodId,
