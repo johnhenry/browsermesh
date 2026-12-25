@@ -169,10 +169,12 @@
  *    While a call waits, it asks the admins for the key again every
  *    `KEY_REQUEST_INTERVAL_MS`: the request sent when the grant arrived, or its
  *    answer, may have been lost.
- *    A peer that an earlier release let make a key of its own still has it.
- *    The key the founder sends replaces it if the founder is confirmed (stored
- *    beside the key, point 9) and no object here was encrypted with the old
- *    one. Otherwise the stored key stays and the delivered one is refused.
+ *    A stored key is never replaced by a delivered one, not even one that
+ *    seems unused: another tab may be writing with it, and objects whose
+ *    chunks are not held here cannot be tried. So a peer that an earlier
+ *    release let make a key of its own keeps it and refuses the bucket's key
+ *    (sent when it is granted or restarts; its calls do not wait for a key,
+ *    so they do not ask); it joins again with a new `dbName`.
  *    A peer that knows of no founder for the bucket still creates a key on
  *    its first `put()`: that is a bucket of its own, used locally (and the
  *    unauthorized peer below), and that peer is its founder from then on. So
@@ -565,12 +567,10 @@ export class CloudStorage {
         this.#onLog('cloud-storage:key-withheld', { bucket, reason: 'the founder of this bucket is not confirmed: pass `founder`' })
         return null
       },
-      setReceivedKey: async (bytes, { signedBy }) => {
+      setReceivedKey: async (bytes) => {
         const stored = await this.#backend.loadFounder()
         if (stored && stored !== grantLogApi.founder()) throw founderMismatch(bucket, stored, grantLogApi.founder())
-        // A different key stored here gives way only to the confirmed founder's,
-        // and only while nothing is encrypted with it (point 8).
-        await this.#backend.importKeyRaw(bytes, { replaceUnused: signedBy === stored && signedBy !== node.podId })
+        await this.#backend.importKeyRaw(bytes)
       },
       onLog: this.#onLog,
     }))

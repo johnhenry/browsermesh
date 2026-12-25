@@ -1163,50 +1163,59 @@ describe('CloudStorage: the founder of a bucket', () => {
       })
     }
 
-    /** alice's bucket with one object, and bob, granted, holding a key of his own. */
-    async function peerWithOwnKey({ founder, use = false } = {}) {
+    const ALL = ['read', 'write', 'list', 'delete']
+
+    it('a key of its own is not replaced by the delivered one, so what another tab writes with it stays readable', async () => {
+      const bus = createBus()
+      const [alice, bob] = [await createPeer('alice'), await createPeer('bob')]
+      const [dbName, keyStorage] = [freshDbName('bob'), oldKeyStorage()]
+      const refused = []
+      const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice') })
+      const tab = (onLog) => new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName, keyStorage, founder: alice.podId, manifestWaitMs: 300, onLog })
+      const logRefused = (event, data) => { if (event === 'key-distribution:deliver-handler-error') refused.push(data.error) }
+      const tabs = [tab(logRefused), tab(logRefused)]
+      markConnected(bob, alice)
+      try {
+        for (const t of tabs) await t.list()
+        await storeA.becomeAdmin()
+        await storeA.put('from-alice.txt', 'alice')
+        await tabs[1].put('before.txt', 'before')
+        await storeA.grant(bob.podId, ALL)
+        await waitFor(() => refused.length > 0, 2000, 'the delivered key to be refused')
+        assert.match(refused[0], /different bucket key is already stored/)
+        await tabs[1].put('after.txt', 'after')
+        tabs.push(tab())
+        for (const name of ['before', 'after']) assert.equal(dec.decode(await tabs[2].get(`${name}.txt`)), name)
+        await assert.rejects(() => tabs[2].get('from-alice.txt'))
+      } finally {
+        for (const t of [storeA, ...tabs]) await t.close()
+      }
+    })
+
+    it('a key that no object uses is not replaced either', async () => {
       const bus = createBus()
       const [alice, bob] = [await createPeer('alice'), await createPeer('bob')]
       const refused = []
       const received = []
       const storeA = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice') })
       const storeB = new CloudStorage({
-        bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), manifestWaitMs: 1500, keyStorage: oldKeyStorage(),
-        ...(founder ? { founder: alice.podId } : {}),
+        bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('bob'), keyStorage: oldKeyStorage(), founder: alice.podId, manifestWaitMs: 300,
         onLog: (event, data) => {
           if (event === 'key-distribution:deliver-handler-error') refused.push(data.error)
           if (event === 'key-distribution:received') received.push(data)
         },
       })
       markConnected(bob, alice)
-      await storeA.becomeAdmin()
-      await storeA.put('a.txt', 'alice')
-      if (use) await storeB.put('b.txt', 'bob')
-      await storeA.grant(bob.podId, ['read', 'write', 'list'])
-      await waitFor(() => refused.length + received.length > 0, 2000, 'the key to be delivered')
-      return { storeA, storeB, refused, close: async () => { await storeA.close(); await storeB.close() } }
-    }
-
-    it('a key of its own that a granted peer never used is replaced by the one from the confirmed founder', async () => {
-      const { storeB, refused, close } = await peerWithOwnKey({ founder: true })
       try {
-        assert.deepEqual(refused, [])
-        assert.equal(dec.decode(await storeB.get('a.txt')), 'alice')
+        await storeA.becomeAdmin()
+        await storeA.put('a.txt', 'alice')
+        await storeA.grant(bob.podId, ALL)
+        await waitFor(() => refused.length + received.length > 0, 2000, 'the key to be delivered')
+        assert.deepEqual(received, [])
+        assert.match(refused[0], /different bucket key is already stored/)
       } finally {
-        await close()
-      }
-    })
-
-    it('a key that something was encrypted with is kept, and so is any key while the founder is not confirmed', async () => {
-      for (const opts of [{ founder: true, use: true }, { founder: false }]) {
-        const { storeB, refused, close } = await peerWithOwnKey(opts)
-        try {
-          assert.match(refused[0], /different bucket key is already stored/)
-          if (opts.use) assert.equal(dec.decode(await storeB.get('b.txt')), 'bob')
-          await assert.rejects(() => storeB.get('a.txt'))
-        } finally {
-          await close()
-        }
+        await storeA.close()
+        await storeB.close()
       }
     })
 

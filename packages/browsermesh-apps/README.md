@@ -931,11 +931,13 @@ key under the old one join again with a new `dbName`.
 A bucket key stored by a release that did not keep the founder has none beside
 it. That peer goes on reading and writing, but sends the key to nobody until it
 is given `founder`, or `becomeAdmin()` is called on the peer that created the
-bucket. A granted peer that such a release let make a key of its own cannot read
-the bucket. Pass `founder` there: the founder's key then replaces the stored one,
-unless an object was already encrypted with it, in which case the stored key is
-kept (join again with a new `dbName`). `MeshKv` and `createGrantLogService()` take `founder` too; a `MeshKv`
+bucket. `MeshKv` and `createGrantLogService()` take `founder` too; a `MeshKv`
 store lives in memory, so there pass it on every start.
+
+A granted peer that an earlier release let make a key of its own cannot read the
+bucket, and the key it is sent is refused: a stored key is never replaced, because
+objects may need it. Such a peer joins again with a new `dbName`. What it wrote
+under its own key stays readable under the old one.
 
 Revoking `admin` ends an admin's authority from that point in the log, but the
 order of the log is the signers' own clocks and grants already made stay. To cut

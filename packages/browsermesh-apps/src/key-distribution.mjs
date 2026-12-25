@@ -53,9 +53,8 @@
  *       (a) by a peer that just gained its OWN first capability on this
  *           resource (`onGrantChange` fired with `pubKey === localPodId`),
  *           addressed to every currently-known admin, so they can push the
- *           key back; and
- *           The same message is sent again by `api.requestKey()`, for a peer
- *           that is still waiting: the first one, or its answer, may be lost; and
+ *           key back (`api.requestKey()` sends it again, for a peer that is
+ *           still waiting: the first one, or its answer, may be lost); and
  *       (b) implicitly answered by the RECEIVING side re-checking the
  *           GrantLog's current effective state on every inbound `announce`
  *           (see `#maybeDeliverTo`) -- covers the reverse ordering, where a
@@ -291,9 +290,8 @@ function fromBase64(str) {
  *   addition) -- must NOT auto-create a key as a side effect, or every peer
  *   that merely attaches this service would spontaneously mint its own,
  *   never-to-be-reconciled bucket key.
- * @param {(rawKeyBytes: Uint8Array, info: {signedBy: string}) => Promise<void>} opts.setReceivedKey -
- *   Typically `(bytes) => backend.importKeyRaw(bytes)`. `signedBy` is the
- *   podId that signed the delivery, already verified.
+ * @param {(rawKeyBytes: Uint8Array) => Promise<void>} opts.setReceivedKey -
+ *   Typically `(bytes) => backend.importKeyRaw(bytes)`.
  * @param {string} [opts.envelopeType='bucket-key']
  * @param {Function} [opts.onLog]
  * @returns {import('./mesh-service.mjs').MeshService}
@@ -498,7 +496,7 @@ export function createKeyDistributionService({
           return
         }
 
-        await setReceivedKey(rawKeyBytes, { signedBy })
+        await setReceivedKey(rawKeyBytes)
         log('key-distribution:received', { from: fromPubKey, resource })
         ctx.emit('key-distribution:key-received', { resource, from: fromPubKey })
       }
