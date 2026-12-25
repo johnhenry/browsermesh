@@ -9,6 +9,6 @@ Larger objects that an earlier release stored do not have to be stored again if 
 Also:
 
 - When a piece cannot be sent, `put()` and `get()` no longer wait for a timeout. `get()` says why it failed.
-- At most 8 pieces are on the way to a replica at a time. A large object could overflow the send queue of a wsh link (4 MiB). If `put()` has answered after its 2 seconds, the rest is still sent while the store is open.
+- At most 8 pieces are on the way to a replica at a time, of all `put()` calls together. A large object could overflow the send queue of a wsh link (4 MiB). If `put()` has answered after its 2 seconds, the rest is still sent while the store is open and the link holds.
 - `put()` refuses a key, content type and metadata that are over the limit without any data too, with `code: 'CLOUD_STORAGE_TOO_LARGE'`.
 - After a `get()` of an object that is too large to read, the next call on the store works. Before, it failed.

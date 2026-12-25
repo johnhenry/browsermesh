@@ -887,7 +887,7 @@ import { CloudStorage as s3 } from '@johnhenry/browsermesh-apps'
 const store = new s3({ bucket: 'my-bucket', node: peerNode, founder: peerNode.podId })
 await store.becomeAdmin()                      // bootstrap: this peer owns the bucket
 await store.grant(otherPubKey, ['read', 'write'])
-const { durability, replicatedTo } = await store.put('key', data)
+const { durability, replicatedTo, reason } = await store.put('key', data) // reason: why 'local-only'
 const bytes = await store.get('key')            // falls back to a remote peer request if not held locally
 ```
 
@@ -920,8 +920,14 @@ founder for it.
   on the origin, or against somebody who has a copy of the browser profile.
 - **The storage can be cleared**, by the user or by the browser when space is short, and then the key and the data are gone together. An
   object whose `durability` was `'local-only'` is lost. Ask for `navigator.storage.persist()`, and have a replica (`replicaPeers`) for what
-  must not be lost. A replica works for objects of every allowed size since the release after 0.31.0. `put()` waits 2 s for it: a large
-  object on a slow link can answer `'local-only'`, and the rest is still sent while the store is open.
+  must not be lost.
+- **`durability: 'replicated'`** means that a replica has confirmed the data and has the object in its list, so it can find it. This works
+  for objects of every allowed size since the release after 0.31.0, on both peers: a replica with 0.31.0 or earlier does not confirm the
+  list, so the answer is `'local-only'`, also if it got everything. A replica also needs `read` access for objects that
+  another peer than the one that designated it stores. `reason` says why an answer is `'local-only'`.
+- **`put()` waits 2 s for a replica.** On a slow link it can answer `'local-only'` before all is sent. The rest is still sent while the
+  store is open and the link holds, and the event `cloud-storage:replicated` (`{ bucket, key, to }`) tells when a replica has the object:
+  `store.on('cloud-storage:replicated', …)`. If the link breaks before that, the data is not sent again by itself; `put()` the object again.
 - **Keep the pod identity.** `createMeshNode()` makes a new one at each call unless you pass one, and after a reload `becomeAdmin()` then
   fails with "is not a current admin". Store it, and pass it to the node:
 
@@ -945,6 +951,10 @@ founder for it.
 - **Objects over 196,000 bytes that 0.31.0 or earlier stored** are in pieces that do not fit one message between peers over WebRTC. Both
   the peer that has the object and the peer that reads it need a later release; then `get()` works and the object need not be stored
   again. A peer that still has an earlier release can read it only after a later release has stored it again.
+- **The list of objects** goes to the other peers in pages, so a bucket can have many objects. A key, content type and metadata that take
+  more than about 260,000 bytes together do not fit one message over WebRTC: that one object stays unknown to the other peer (logged as
+  `manifest-sync:entry-not-sent`), and all others arrive. A peer that still has 0.31.0 gets the pages too, but cannot send a list of its
+  own that is larger than one message.
 
 ### Joining a bucket: pass the founder
 

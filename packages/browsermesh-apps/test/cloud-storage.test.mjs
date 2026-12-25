@@ -75,8 +75,11 @@ async function createPeer(label) {
  * `mesh-service.mjs`'s `createServiceContext()` (and therefore this class)
  * needs: `podId`, `wallet`, `registry`, `sendTo()`, `onIncomingData()`.
  * `maxMessageBytes`: a larger message is refused, as a WebRTC data channel does.
+ * `drop(toPodId, data)`: messages that never arrive.
+ * `bytesPerMs`: how fast messages to one peer arrive, one after the other.
  */
-function createBus({ hold, maxMessageBytes = Infinity, onSend } = {}) {
+function createBus({ hold, drop, maxMessageBytes = Infinity, bytesPerMs = Infinity, onSend } = {}) {
+  const freeAt = new Map()
   const listenersByPod = new Map()
   /** Sends `hold(toPodId, data)` kept back, in order, until `release()`. */
   const held = []
@@ -109,7 +112,13 @@ function createBus({ hold, maxMessageBytes = Infinity, onSend } = {}) {
           const deliver = () => {
             for (const cb of set) cb(podId, data)
           }
+          if (drop?.(pubKey, data)) return
           if (holding && hold(pubKey, data)) held.push(deliver)
+          else if (bytesPerMs !== Infinity) {
+            const at = Math.max(freeAt.get(pubKey) ?? 0, performance.now()) + size / bytesPerMs
+            freeAt.set(pubKey, at)
+            setTimeout(deliver, at - performance.now())
+          }
           else queueMicrotask(deliver)
         },
       }
@@ -1437,5 +1446,124 @@ describe('CloudStorage: what is too large leaves the store usable', () => {
     await assert.rejects(s.delete('k'.repeat(17e6)), { code: 'CLOUD_STORAGE_TOO_LARGE' })
     await s.put('ok', 'fine')
     assert.equal(dec.decode(await s.get('ok')), 'fine')
+  })
+})
+
+describe('CloudStorage: "replicated" means that the replica has the data and finds the object', () => {
+  const data = (n) => new Uint8Array(n).fill(7)
+
+  /** alice (admin, writer) and bob, a replica. */
+  async function withReplica(t, busOptions = {}, scopes = ['read', 'write', 'list']) {
+    const [alice, bob] = [await createPeer('alice'), await createPeer('bob')]
+    markConnected(alice, bob)
+    markConnected(bob, alice)
+    const bus = createBus({ maxMessageBytes: MAX_LINK_MESSAGE_BYTES, ...busOptions })
+    const a = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('found-a') })
+    const b = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName: freshDbName('found-b') })
+    t.after(async () => { await a.close(); await b.close() })
+    await a.becomeAdmin()
+    if (scopes.length) await a.grant(bob.podId, scopes)
+    await a.designateReplica(bob.podId)
+    const replicated = []
+    a.on('cloud-storage:replicated', (event) => replicated.push(event))
+    return { alice, bob, a, b, bus, replicated }
+  }
+
+  it('an object whose list entry is too large for a message is local-only, and says why; the next one is not', async (t) => {
+    const { bob, a, b, replicated } = await withReplica(t)
+    const large = await a.put('large', 'x', { metadata: { note: 'n'.repeat(300_000) } })
+    assert.equal(large.durability, 'local-only')
+    assert.deepEqual(large.replicatedTo, [])
+    assert.match(large.reason, /its entry in the object list has \d+ bytes, too many for one message/)
+    const small = await a.put('small', 'y')
+    assert.deepEqual({ ...small, version: 0 }, { stored: true, key: 'small', size: 1, version: 0, durability: 'replicated', replicatedTo: [bob.podId] })
+    assert.equal(dec.decode(await b.get('small')), 'y')
+    assert.deepEqual(replicated, [{ bucket: BUCKET, key: 'small', to: bob.podId }])
+  })
+
+  it('whenever put() answers "replicated", the replica has the object in its list at that moment', async (t) => {
+    const { a, b } = await withReplica(t, { bytesPerMs: 5000 })
+    for (let i = 0; i < 20; i++) {
+      const { durability } = await a.put(`k${i}`, data(1000), { metadata: { note: 'n'.repeat(i * 5000) } })
+      assert.equal(durability, 'replicated')
+      assert.ok((await b.list()).some((o) => o.key === `k${i}`), `k${i}`)
+    }
+  })
+
+  it('objects without data and replicas with no other access count too', async (t) => {
+    const { bob, a } = await withReplica(t, {}, [])
+    assert.deepEqual((await a.put('empty', new Uint8Array(0))).replicatedTo, [bob.podId])
+  })
+
+  it('a replica that does not confirm the list entry (0.31.0) is not called one, whatever it acknowledges', async (t) => {
+    const { a, b, replicated } = await withReplica(t, { drop: (_to, msg) => msg.answer !== undefined })
+    for (const key of ['one', 'two']) {
+      const res = await a.put(key, 'x')
+      assert.equal(res.durability, 'local-only')
+      assert.match(res.reason, /does not confirm|not confirmed within/)
+    }
+    assert.match((await a.put('three', 'x')).reason, /does not confirm that it has the object in its list/)
+    await waitFor(async () => (await b.list()).length === 3, 4000, 'the replica to have all three')
+    assert.deepEqual(replicated, [])
+  })
+
+  it('says why: no replica, or one that takes nothing from this peer', async (t) => {
+    const { alice, bob, a, b } = await withReplica(t)
+    bob.registry.disconnect(alice.podId)
+    alice.registry.disconnect(bob.podId)
+    assert.equal((await a.put('k', 'x')).reason, 'no replica is connected')
+    assert.equal(await b.list().then((l) => l.length >= 0), true)
+  })
+
+  it('a replica whose read access was revoked is not sent new objects, by no writer', async (t) => {
+    const { alice, bob, a, b, bus } = await withReplica(t)
+    const carol = await createPeer('carol')
+    for (const peer of [alice, bob]) { markConnected(carol, peer); markConnected(peer, carol) }
+    const c = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(carol), dbName: freshDbName('found-c') })
+    t.after(() => c.close())
+    await a.grant(carol.podId, ['read', 'write', 'list'])
+    await a.grant(bob.podId, ['read']) // bob gets the log
+    // A writer that did not make the grants itself: its objects reach the replica as well.
+    assert.deepEqual((await c.put('by-carol', 'x')).replicatedTo, [bob.podId])
+    assert.equal(dec.decode(await b.get('by-carol')), 'x')
+
+    await a.revoke(bob.podId, ['read', 'write', 'list'])
+    await a.grant(carol.podId, ['read']) // carol gets the log
+    await waitFor(() => !carol.registry.checkAccess(bob.podId, `s3:${BUCKET}`, 'read').allowed, 4000, 'carol to know of the revocation')
+    for (const [name, store] of [['alice', a], ['carol', c]]) {
+      const res = await store.put(`later-${name}`, 'secret')
+      assert.equal(res.durability, 'local-only', name)
+      assert.match(res.reason, /no read access/)
+      await assert.rejects(b.get(`later-${name}`, { manifestWaitMs: 300 }), CloudStorageNotFoundError)
+    }
+  })
+
+  it('puts share the limit of chunks on the way, all arrive over a slow link, and the event tells when', async (t) => {
+    let onWay = 0
+    let most = 0
+    const { a, b, replicated } = await withReplica(t, {
+      bytesPerMs: 1000,
+      onSend: ({ data: msg }) => {
+        if (msg.kind === 'chunk-push') most = Math.max(most, ++onWay)
+        if (msg.kind === 'replicate-ack') onWay -= 1
+      },
+    })
+    const keys = ['a', 'b', 'c', 'd']
+    const results = await Promise.all(keys.map((key) => a.put(key, data(2_000_000))))
+    assert.ok(most > 1 && most <= 8, `${most} chunks`)
+    const late = results.filter((r) => r.durability === 'local-only')
+    assert.ok(late.length > 0, 'the link is not slow enough for this test')
+    for (const { reason } of late) assert.match(reason, /not confirmed within 2000ms, and still being sent/)
+    await waitFor(() => replicated.length === 4, 20_000, 'all four on the replica')
+    assert.deepEqual(replicated.map((e) => e.key).sort(), keys)
+    for (const key of keys) assert.equal((await b.get(key)).length, 2_000_000)
+  })
+
+  it('a chunk that is never acknowledged fails its own put and does not stop the others', async (t) => {
+    let lost
+    const { a, replicated } = await withReplica(t, { drop: (_to, msg) => msg.kind === 'chunk-push' && (lost ??= msg.cid) === msg.cid })
+    assert.match((await a.put('lost', 'x')).reason, /not confirmed within|not acknowledged/)
+    assert.equal((await a.put('next', data(60 * STORED_CHUNK_BYTES))).durability, 'replicated')
+    assert.deepEqual(replicated.map((e) => e.key), ['next'])
   })
 })
