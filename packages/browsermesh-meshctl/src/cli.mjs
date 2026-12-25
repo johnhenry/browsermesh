@@ -19,7 +19,7 @@
 
 import {
   EXIT_CODE, UsageError, resolveFormat, formatDocument, okEnvelope, errorEnvelope, exitCodeForError, exitCodeForHosts,
-  createLogger,
+  hostsError, createLogger,
 } from './output.mjs'
 import { parseCommand } from './args.mjs'
 import { DEFAULT_IDENTITY_PATH, loadOrCreateIdentity } from './identity.mjs'
@@ -262,7 +262,11 @@ export async function main(argv, io = {}) {
     })
     stdout.write(`${formatDocument(okEnvelope(result), format)}\n`)
     // `hosts` prints every host's entry, a failed one with its own `error`; the exit code still says whether ANYTHING worked.
-    return parsed.group === 'hosts' ? exitCodeForHosts(result) : EXIT_CODE.OK
+    if (parsed.group !== 'hosts') return EXIT_CODE.OK
+    // A failure says why on stderr, as for every other command.
+    const failure = hostsError(result)
+    if (failure) stderr.write(`${formatDocument(errorEnvelope(failure), format)}\n`)
+    return exitCodeForHosts(result)
   } catch (err) {
     stderr.write(`${formatDocument(errorEnvelope(err), format)}\n`)
     return exitCodeForError(err && err.code)
