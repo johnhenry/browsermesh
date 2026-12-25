@@ -18,7 +18,7 @@ import { checkHost, setsCovering, compileSets, EGRESS_SCOPES } from './destinati
 import { BUDGET_NAMES, EgressError, REFUSAL_CODES, refusalAnswer } from './errors.mjs'
 import { CONSUMER_HEADER, DEFAULT_FETCH_METHODS, FETCH_USER_AGENT, KNOWN_METHODS, MAX_HEADERS, NO_BODY_STATUSES, REDIRECT_STATUSES, headerBytes, originOf, parseTarget, requestHeaders, responseHeaders } from './http-policy.mjs'
 import { createByteBudget, createInflight, createRateLimiter, resolveLimits } from './limits.mjs'
-import { createWispRules, isWispCore } from './wisp-core.mjs'
+import { createCoreWispGuard, createWispRules, isWispCore } from './wisp-core.mjs'
 import { createWispGuard } from './wisp-guard.mjs'
 import { framedStreamTransport, serveWispSession } from './wisp-session.mjs'
 import {
@@ -287,8 +287,9 @@ export function createMeshEgress({
   const wispEnd = (reason) => ({ 'cap-bytes-per-connection': 'byte-budget', 'grant-exceeded': 'stream-abuse' })[reason]
     ?? (['closed', 'revoked', 'shutdown', 'killed', 'bad-frame', 'byte-budget', 'consumer-budget', 'idle', 'time-budget', 'stream-abuse', 'origin-error', 'consumer-left', 'up-timeout'].includes(reason) ? reason : 'closed')
 
-  const wispGuard = wispCeiling && createWispGuard({
+  const wispGuard = wispCeiling && (wispCore ? (options) => createCoreWispGuard(wispCore, options) : createWispGuard)({
     rules: wispCeiling,
+    policies: wispRules,
     // Every Wisp stream is dialled as a wildcard grant's destination is: PUBLIC addresses only, whatever `allowPrivate` admits for a named `connect`.
     dial: (r) => dial({ ...r, wide: true }),
     dialUdp: dialUdp ? (r) => dialUdp({ ...r, wide: true }) : undefined,
