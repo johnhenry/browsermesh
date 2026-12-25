@@ -159,13 +159,23 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
     }
   }
 
+  /** Whether the grant `mayReach` found has gone since. A recheck asks about open streams only, so it is asked around the dial. */
+  const gone = (req) => { try { return !(req.grant?.still?.() ?? true) } catch { return true } }
+  const noGrant = () => new core.RelayRefusal('no-grant', WISP_CLOSE.HostBlocked)
+
   const dialler = (reach) => async ({ host, port, signal, timeoutMs, context: req }) => {
+    if (gone(req)) throw noGrant()
     let dialed
     try { dialed = await reach({ host, port, wide: true, signal, timeoutMs }) } catch (e) {
+      if (gone(req)) throw noGrant()
       if (DIAL_CODES.has(e?.code)) throw e
       throw new core.RelayRefusal('connect-failed', WISP_CLOSE.NetworkError)
     }
     if (!dialed?.socket) throw new core.RelayRefusal('connect-failed', WISP_CLOSE.NetworkError)
+    if (gone(req)) {
+      try { (dialed.socket.destroy ?? dialed.socket.close).call(dialed.socket) } catch { /* closed */ }
+      throw noGrant()
+    }
     req.address = typeof dialed.address === 'string' ? dialed.address.slice(0, 64) : undefined
     // The core judges the address itself. A dial that names no class is refused, and an embedder's classifier can only narrow.
     let cls = dialed.class ?? 'unknown'
@@ -229,6 +239,7 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
     const req = { conn, type, host, port }
     let lease
     try { lease = await conn.core.openStream({ type, host, port, context: req }) } catch (e) { refused(req, e); throw e }
+    if (gone(req)) lease.end('revoked', WISP_CLOSE.HostBlocked) // it went between the dial and the stream's listing
     if (onEnd) lease.onEnd(({ reason, closeCode }) => onEnd(reason, closeCode))
     return { ...lease, account: (direction, n) => { count(req.stream, direction, n); return lease.account(direction, n) } }
   }
