@@ -852,6 +852,22 @@ decisions to every peer independently enforcing them (each peer replays the
 merged log into its own, unmodified `PeerRegistry.grantCapabilities()`/
 `revokeCapabilities()`).
 
+A revocation takes effect at once where it is made, and then every peer that
+the log names is told, not only the one that lost access. `revoke()` of
+`CloudStorage` and `MeshKv` resolves with
+`{ confirmed, unconfirmed: [{ peer, reason, hasAccess }] }`. A peer in
+`unconfirmed` may still serve what it holds to the one that lost access. It is
+told again until it confirms, and whenever it connects, as long as a store of an
+admin that knows of the revocation is open: the log is in memory. Peers with
+0.31.0 or earlier apply a revocation but cannot confirm it, so they stay in
+`unconfirmed`. With `createGrantLogService()` directly, await
+`revocationsConfirmed()` after `revoke()` for the same result.
+
+```js
+const { unconfirmed } = await store.revoke(peer, ['read', 'write', 'list'])
+if (unconfirmed.length > 0) console.warn('not told yet:', unconfirmed)
+```
+
 `key-distribution.mjs`'s `createKeyDistributionService()` builds on top of
 `GrantLog`'s change notifications: whenever a peer's merged, effective grants
 on a bucket go from none to some, a peer that already holds that bucket's

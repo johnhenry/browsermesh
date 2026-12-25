@@ -375,8 +375,7 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
 
         /** Stop broadcasting to `pubKey`. */
         unwatch(pubKey) {
-          watchTargets.delete(pubKey)
-          ctx.emit('mesh-kv:unwatching', { storeId, pubKey })
+          if (watchTargets.delete(pubKey)) ctx.emit('mesh-kv:unwatching', { storeId, pubKey })
         },
 
         syncWith,
@@ -482,6 +481,10 @@ export class MeshKv {
     const grantLogHandle = attachService(node, network, createGrantLogService({
       resource: this.#resource,
       founder,
+      onGrantChange: ({ pubKey, after, removed }) => {
+        // Stop sending it the store, also if another admin took it away. It may keep `read` and lose something else.
+        if (removed.length > 0 && !after.has(`${this.#resource}:read`)) this.#kvApi?.unwatch(pubKey)
+      },
       onReady: (api) => { grantLogApi = api },
       onLog: this.#onLog,
     }))
@@ -618,6 +621,9 @@ export class MeshKv {
     const list = Array.isArray(scopes) ? scopes : [scopes]
     await this.#grantLogApi.grant(pubKey, list)
     await this.#grantLogApi.syncWith(pubKey)
+    // It may have been revoked meanwhile, here or by another admin.
+    const isGranted = () => this.#grantLogApi.effective().grants[pubKey] !== undefined
+    if (!isGranted()) return
     this.#kvApi.watch(pubKey)
     // Same known race/workaround as CloudStorage.grant() -- see that
     // file's module doc comment, point 4: the recipient's
@@ -629,6 +635,7 @@ export class MeshKv {
     // self-heal.
     for (const delayMs of [0, 20, 150]) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+      if (!isGranted()) return
       await this.#kvApi.syncWith(pubKey)
     }
   }
@@ -637,13 +644,18 @@ export class MeshKv {
    * Revoke `pubKey`'s one or more bare capability actions on this store.
    * @param {string} pubKey
    * @param {string|string[]} scopes
-   * @returns {Promise<void>}
+   * @returns {Promise<{confirmed: string[], unconfirmed: Array<{peer: string, reason: string, hasAccess: boolean}>}>}
+   *   Which peers have confirmed that they know every revocation so far, and
+   *   which have not, with the reason. A peer in `unconfirmed` may still serve
+   *   `pubKey` what it holds. It is told again until it confirms, and when it
+   *   connects, as long as this instance is open. Resolves when each connected
+   *   peer has answered, after 10 seconds at the latest.
+   * @throws {Error} Only if nothing was revoked.
    */
   async revoke(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]
-    await this.#grantLogApi.revoke(pubKey, list)
-    await this.#grantLogApi.syncWith(pubKey)
-    this.#kvApi.unwatch(pubKey)
+    await this.#grantLogApi.revoke(pubKey, list) // `onGrantChange` above stops the updates
+    return this.#grantLogApi.revocationsConfirmed()
   }
 
   /**

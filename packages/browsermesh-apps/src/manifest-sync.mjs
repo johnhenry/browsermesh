@@ -683,7 +683,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
           const target = targets.get(pubKey)
           targets.delete(pubKey)
           if (target) drop(target, 'the peer has no access any more')
-          ctx.emit('manifest-sync:unwatching', { bucketId, pubKey })
+          if (target?.watched) ctx.emit('manifest-sync:unwatching', { bucketId, pubKey })
         },
         /**
          * Send this bucket's current manifest state to one peer. Safe to call
