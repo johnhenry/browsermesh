@@ -454,6 +454,32 @@ describeIfReal('CloudStorage: real WebRTC peers (Phase K capstone)', () => {
   //    calls his own `grant()` on alice -- a legitimate multi-admin bucket
   //    setup, not a test-only shortcut.
   // ---------------------------------------------------------------------
+  it('a revocation of a large log is confirmed, and a peer that starts again and connects is told of it', async () => {
+    const bucket = freshBucket('told-again')
+    const storeA = new CloudStorage({ bucket, node: nodeA, dbName: freshDbName('alice-told'), manifestWaitMs: 1000 })
+    const open = () => new CloudStorage({ bucket, node: nodeB, founder: nodeA.podId, dbName: freshDbName('bob-told'), manifestWaitMs: 5000 })
+    let storeB = open()
+    try {
+      await storeA.becomeAdmin()
+      // About 400,000 bytes of grants, more than one message can have.
+      await storeA.grant(nodeB.podId, ['read', 'write', 'list', ...Array.from({ length: 900 }, (_, i) => `extra-${i}`)])
+      await waitFor(() => storeB.effectiveGrants().grants[nodeB.podId]?.length === 903, 10_000, "bob's whole grant")
+      const { confirmed, unconfirmed } = await storeA.revoke(nodeB.podId, ['read', 'write', 'list'])
+      assert.deepEqual({ confirmed, unconfirmed }, { confirmed: [nodeB.podId], unconfirmed: [] })
+      assert.equal(storeB.effectiveGrants().grants[nodeB.podId].length, 900)
+
+      await storeB.close()
+      storeB = open()
+      assert.deepEqual(storeB.effectiveGrants().admins, [])
+      nodeA.registry.disconnect(nodeB.podId)
+      nodeA.registry.connect(nodeB.podId)
+      await waitFor(() => storeB.effectiveGrants().admins.includes(nodeA.podId), 10_000, 'bob to be told again')
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
   it('two peers writing the same key at "the same time" converge on ONE silent winner, never a merge of both', async () => {
     const bucket = freshBucket('lww-race')
     const storeA = new CloudStorage({ bucket, node: nodeA, dbName: freshDbName('alice-lww'), manifestWaitMs: 3000 })

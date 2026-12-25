@@ -852,6 +852,48 @@ decisions to every peer independently enforcing them (each peer replays the
 merged log into its own, unmodified `PeerRegistry.grantCapabilities()`/
 `revokeCapabilities()`).
 
+A revocation takes effect at once where it is made, and then every peer that
+the log names is told, not only the one that lost access. `revoke()` of
+`CloudStorage` and `MeshKv` resolves with
+`{ confirmed, unconfirmed: [{ peer, reason, hasAccess }] }`. A peer in
+`unconfirmed` may still serve what it holds to the one that lost access. It is
+told again until it confirms, and whenever it connects, as long as a store of an
+admin that knows of the revocation is open: the log is in memory. Peers with
+0.31.0 or earlier apply a revocation but cannot confirm it, so they stay in
+`unconfirmed`. With `createGrantLogService()` directly, await
+`revocationsConfirmed()` after `revoke()` for the same result.
+
+`syncWith()` of that service sends one log at a time to each peer; a revocation
+does not wait for it. It rejects with `code: 'GRANT_LOG_NOT_CONFIRMED'` if a peer
+that answered before does not confirm the log, for example because its store is
+closed, and so do `grant()` of `CloudStorage` and `MeshKv`. The grant is made
+here: call `grant()` again when the store is open. A store that was closed and
+opened again asks the founder, and the admins that it had the log from, for it.
+An admin identity need not be the pod id of a node (`signedByPodId`): the node
+shows its peers a statement signed by that identity. The statement never
+expires; only revoking `admin` from the identity ends it. Peers after 0.31.0 take
+grants from such a node only if it is newer than 0.31.0 too. `unconfirmed` lists
+such an identity as well, with `signsOn`, the node that signs with it: the
+identity can also be the pod id of a second device, which was then not told. If it
+is no pod id anywhere, you can ignore that entry.
+
+Revoking `admin` stops what that admin signs from then on. The time in a record
+is the signer's own claim, so a removed admin can still write a grant with a
+time from before its removal, and it counts if somebody else passes it on. To cut
+off an admin that you no longer trust, make a new bucket.
+
+```js
+const { unconfirmed } = await store.revoke(peer, ['read', 'write', 'list'])
+if (unconfirmed.length > 0) console.warn('not told yet:', unconfirmed)
+```
+
+A revocation does not change the bucket's key. The peer that lost access keeps
+the key, the entries of the list and the objects that it has. It can also read
+another object, a later one too, if it gets both the object's entry and its
+data from anywhere: a peer in `unconfirmed`, a member that passes them on, or a
+copy of somebody's storage. For data that must stay secret from it whatever the
+others do, make a new bucket and grant the remaining peers access to that.
+
 `key-distribution.mjs`'s `createKeyDistributionService()` builds on top of
 `GrantLog`'s change notifications: whenever a peer's merged, effective grants
 on a bucket go from none to some, a peer that already holds that bucket's

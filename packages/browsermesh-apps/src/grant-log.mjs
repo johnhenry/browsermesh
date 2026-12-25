@@ -58,8 +58,8 @@
  * Authorization-chain replay algorithm (point 3 of the plan's "Testing"
  * section, and the "who is even allowed to grant" question):
  *
- * The underlying `ORSet` (`browsermesh-primitives/src/crdt.mjs`) is used
- * PURELY ADDITIVELY -- `.remove()` is never called. A "revoke" is not a
+ * The log only ever grows (on the wire it has the form of an `ORSet`,
+ * `browsermesh-primitives/src/crdt.mjs`, without tombstones). A "revoke" is not a
  * CRDT-level removal of a previous "grant" element; it is a new, independently
  * signed record with `action: 'revoke'`. This matches the plan's own framing
  * ("signed append-log") literally: nothing is ever retracted from the log,
@@ -94,10 +94,9 @@
  *     the time its position in the order is reached) never affects
  *     anything -- exactly the "a non-admin claiming to grant is rejected"
  *     requirement, enforced at replay time rather than at merge time (a
- *     signature-valid-but-unauthorized record IS still accepted into the
- *     underlying `ORSet` -- the log records "this really was sent by this
- *     real peer" -- it just never becomes an effective grant, and
- *     therefore never reaches `PeerRegistry`).
+ *     signature-valid-but-unauthorized record that `mergeRemote()` is given is
+ *     kept, but never becomes an effective grant, and therefore never
+ *     reaches `PeerRegistry`; `mergeFrom()` does not keep it).
  *
  * For each (pubKey, scope) pair, the LAST record reached in this order
  * (that was actually authorized) determines the current effective action
@@ -212,6 +211,59 @@
  * introducing a new event-emitter dependency.
  *
  * ---------------------------------------------------------------------------
+ * Pages: a link takes 262,144 bytes in one message, which is about 580
+ * records. So a log is sent in pages, each one a message
+ * `{resource, orSet, page: {id, i, n}}`, and the peer answers each with
+ * `{resource, answer: {id, i, epoch}}`, with `taken: false` if it did not keep
+ * it. `mergeFrom()` takes them:
+ *
+ *   - A record that takes access away (a revocation signed by someone who was
+ *     an admin) counts as soon as it is here, whoever sent it and whichever
+ *     pages are missing. The records about admins come first, then the
+ *     revocations, then the grants.
+ *   - A record that adds access counts only when all pages are here and their
+ *     sender is an admin. A part of a log can show a grant without its
+ *     revocation, or an admin without its removal, and so can the log of any
+ *     peer that leaves one out. An admin could grant it anyway. (An admin that
+ *     was removed can still pass for one with a peer that has not been told.
+ *     And it can sign a record with a time from before its removal, for a
+ *     friend: sent by that friend, it counts. See "revocation is not
+ *     retroactive" above.)
+ *   - A node may sign with an admin identity of its wallet that is not its pod
+ *     id (`signedByPodId`). Then the sender is not the admin, and the
+ *     signatures of the records do not show that nothing was left out. So the
+ *     message has `speaksFor`: a statement, signed by that identity, that this
+ *     pod id sends the log for it. It holds for that pod id, which the
+ *     connection has proved, and that resource and founder only. It does not
+ *     expire: what ends it is that the identity is no longer an admin.
+ *     Releases up to 0.31.0 do not send it: with a newer peer, such a node must
+ *     be updated as well.
+ *   - Pages may come in any order, twice, with gaps or without end: what is
+ *     kept of unfinished transfers is limited per sender, and so are the
+ *     senders. A sender may have a few at once, as each store that it has open
+ *     sends its own. If they are too much together, the last one is refused
+ *     (`busy`) and sent again later. A store sends a peer one complete log at a
+ *     time, but a revocation does not wait for it.
+ *   - Who has nothing to do with the resource gets no answer.
+ *
+ * Releases up to 0.31.0 take each page as a log of its own, which works with
+ * this order, and do not answer. They send their own log in one message, or
+ * not at all if it is over the limit of the link.
+ *
+ * Telling others: `revoke()` counts here at once. Then every peer that the log
+ * names, or that was sent it, is told, not only the one that lost access: any
+ * of them may be the one that serves it. Each is sent the revocations until it
+ * has confirmed them, and all of them again when it connects (it may have been
+ * restarted). An admin that learns of a revocation passes it on in the same
+ * way. `revocationsConfirmed()` says who has not confirmed yet. An answer says
+ * which opening of the store it is from (`epoch`): one that was opened later has
+ * nothing of what was confirmed before, and is sent everything again. It also
+ * asks for the log itself (`{resource, ask}`), the founder and the admins that
+ * sent it to this node before; who has access gets the whole log. The log is in
+ * memory: if every admin that holds a revocation is closed before a peer was
+ * told, that peer is not told.
+ *
+ * ---------------------------------------------------------------------------
  * Observability events (`ctx.emit()`, Phase 1 of the mesh-KV-and-
  * observability plan -- see `mesh-service.mjs`'s module doc comment for the
  * full convention this follows): `createGrantLogService()`'s `attach()`
@@ -229,14 +281,19 @@
  *     materially more significant transition than an ordinary capability
  *     grant and is worth a dashboard being able to distinguish.
  *
- * These three are a deliberately small, curated set -- not a mechanical
+ *   - `grant-log:revocations-confirmed` `{resource, by}` -- the peer `by` has
+ *     confirmed every revocation held here.
+ *
+ * These are a deliberately small, curated set -- not a mechanical
  * conversion of this file's `onLog` calls (which stay exactly what they are:
  * reject/error-path debug logging for malformed or forged remote records).
  *
  * No browser-only imports at module level.
  */
 
-import { ORSet, encodeBase64url, decodeBase64url } from '@johnhenry/browsermesh-primitives'
+import { encodeBase64url, decodeBase64url } from '@johnhenry/browsermesh-primitives'
+import { LIST_PAGE_BYTES } from './internal/link-limits.mjs'
+import { randomRequestId } from './internal/secure-id.mjs'
 import { guardVerifyMethod, isVerifyOrderError } from './internal/verify-order.mjs'
 import { isGrantableScope } from './peer-registry.mjs'
 
@@ -245,6 +302,64 @@ const DEFAULT_ENVELOPE_TYPE = 'grant-log'
 
 /** The action-scope segment reserved for admin authority (`<resource>:admin`). */
 const ADMIN_ACTION = 'admin'
+
+/** A larger record is neither made nor taken from a peer: it has to fit a page. */
+const MAX_RECORD_BYTES = 64 * 1024
+
+/** An `at` above this cannot be counted up from. */
+const MAX_AT = Number.MAX_SAFE_INTEGER - 1
+
+/** Most pages one transfer may have. */
+const MAX_PAGES = 4096
+/** What is kept of unfinished transfers: per sender, before and after its pages show that it is an admin. */
+const MAX_STAGED_BYTES = 1024 * 1024
+const MAX_STAGED_ADMIN_BYTES = 32 * 1024 * 1024
+/** Senders with an unfinished transfer, and transfers of one sender: each store that it has open on the resource sends its own. */
+const MAX_STAGED_SENDERS = 8
+const MAX_STAGED_TRANSFERS = 4
+const MAX_STAGED_ADMIN_TRANSFERS = 64
+/** An unfinished transfer without a new page for this long makes room for others: its sender does not wait longer. */
+const STALE_MS = 30_000
+/** Admin identities that one sender may speak for in one message. */
+const MAX_SPEAKS_FOR = 4
+/** What is kept of records that no admin's complete log has vouched for. Beyond it, only one that takes away something in effect is. */
+const MAX_UNVOUCHED_BYTES = 1024 * 1024
+/** What may wait to be checked, per sender. */
+const MAX_QUEUED_BYTES = 4 * 1024 * 1024
+
+/** How long to wait for the answer to a page: from a peer that has answered before, that never has, and that is known not to. */
+const ANSWER_MS = 10_000
+const MAX_ANSWER_MS = 30_000
+const FIRST_ANSWER_MS = 2_000
+const NO_ANSWER_MS = 500
+/** Between two pages to a peer that does not answer. */
+const NO_ANSWER_PAUSE_MS = 100
+/** A revocation that is not confirmed is sent again after this, then after twice as long, and so on. */
+const RETRY_MS = 1_000
+const MAX_RETRY_MS = 60_000
+/** ... but only this often to a peer that takes it and says nothing, until it connects again. */
+const MAX_SILENT_TRIES = 6
+/** The longest `revocationsConfirmed()` waits. */
+const CONFIRM_MS = 10_000
+/** How often `syncWith()` sends a log that the peer does not take, or that a new connection interrupts; and one that it cannot take now. */
+const MAX_SYNC_TRIES = 3
+const MAX_BUSY_TRIES = 9
+const BUSY_MS = 250
+const MAX_BUSY_MS = 5_000
+/** One peer is answered at most once in this time when it asks for the log. */
+const ASK_MS = 1_000
+/** What is kept per peer: its open stores, and the transfers whose answer may still come. */
+const MAX_PEER_STORES = 64
+const MAX_SENT = 16
+/** The least time between two transfers of new revocations to a peer that has not answered the last one. */
+const NEWS_MS = 100
+
+/**
+ * The peers that sent a node the log of a resource as an admin: a store that
+ * is opened again on that node has no log yet, and asks them for it.
+ * @type {WeakMap<object, Map<string, Set<string>>>}
+ */
+const sources = new WeakMap()
 
 // ---------------------------------------------------------------------------
 // Canonical JSON (mirrors audit.mjs's canonicalJSON: sorted keys, so the
@@ -301,6 +416,31 @@ async function podIdFromRawPublicKey(rawPublicKeyBytes) {
   return encodeBase64url(new Uint8Array(hash))
 }
 
+/**
+ * What an admin identity signs so that the node `sender` may send the log for
+ * it (see "Pages" in the module doc comment). No record has this form.
+ */
+function speaksForPayload(resource, founder, sender, signedBy) {
+  return new TextEncoder().encode(canonicalJSON({ purpose: 'grant-log:speaks-for', resource, founder, sender, signedBy }))
+}
+
+/** @returns {number} From 0 to 1. */
+function randomFraction() {
+  return globalThis.crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32
+}
+
+const encoder = new TextEncoder()
+
+/** @param {string} element @returns {number} The bytes it takes inside a message, as a JSON string. */
+function jsonBytes(element) {
+  return encoder.encode(JSON.stringify(element)).length
+}
+
+/** What a record is about: one scope of one peer. */
+function keyOf({ pubKey, scope }) {
+  return JSON.stringify([pubKey, scope])
+}
+
 /** @param {string} resource @param {string} action @returns {string} */
 function scopeFor(resource, action) {
   return `${resource}:${action}`
@@ -340,11 +480,42 @@ export class GrantLog {
   /** @type {Function|null} See the module doc comment's "Change notification" section. */
   #onGrantChange
 
-  /** @type {ORSet} Element type: canonical-JSON-stringified signed records. */
-  #orSet = new ORSet()
+  /**
+   * Every record held, by its canonical JSON. `seq` counts up in the order in
+   * which they came. `vouched`: made here, or from the complete log of an
+   * admin. Only such a record can add access; any record can take it away.
+   * @type {Map<string, {record: object, seq: number, vouched: boolean}>}
+   */
+  #records = new Map()
 
-  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null}} Last replayed snapshot. */
-  #effective = { admins: new Set(), grants: new Map(), founder: null }
+  /** `seq` of the newest record. */
+  #seq = 0
+
+  /** `seq` of the newest record that others must be told of: a revocation, or a grant of what was revoked before. */
+  #newsSeq = 0
+
+  /** @type {Set<string>} `keyOf()` of every revocation held. */
+  #revoked = new Set()
+
+  /** Counts the replays, for a caller that keeps something made from the log. */
+  #version = 0
+
+  #unvouchedBytes = 0
+
+  /** @type {Map<string, boolean>} Whether the wallet can sign as this identity; asked once for each admin. */
+  #own = new Map()
+
+  /** @type {Map<string, object>} What `speaksFor()` made, by identity. */
+  #statements = new Map()
+
+  /** @type {Map<string, Map<string, {n: number, seen: Set<number>, records: Map<string, object>, bytes: number, admin: boolean, touched: number}>>} Unfinished transfers, by sender and id, the oldest first. */
+  #staged = new Map()
+
+  /** @type {Set<string>} The last transfers that were given up for others, `sender id`: what still comes of them is refused. */
+  #givenUp = new Set()
+
+  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>}} Last replayed snapshot. */
+  #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set() }
 
   /** @type {string|null} The only identity whose bootstrap counts, once known -- see "Founder" in the module doc comment. */
   #founder = null
@@ -386,7 +557,7 @@ export class GrantLog {
    * @param {string} opts.resource - e.g. `s3:my-bucket`. Every scope this
    *   log will ever grant/revoke/authorize is `${resource}:${action}`.
    * @param {string} opts.localPodId - This peer's own identity, used as the
-   *   CRDT node id for `ORSet.add()` and as the default admin identity for
+   *   default admin identity for
    *   `grant()`/`revoke()`/`bootstrapAdmin()` when no `signedByPodId` is given.
    * @param {import('@johnhenry/browsermesh-core').IdentityWallet} opts.wallet
    *   Real signing/verification -- see module doc comment.
@@ -431,6 +602,7 @@ export class GrantLog {
     this.#verifyWallet = guardVerifyMethod(wallet, 'GrantLog wallet.verify')
     this.#resource = resource
     this.#localPodId = localPodId
+    this.#own.set(localPodId, true)
     this.#wallet = wallet
     this.#registry = registry
     this.#onLog = onLog || (() => {})
@@ -511,11 +683,16 @@ export class GrantLog {
    */
   async #buildRecord({ pubKey, scope, action, signedByPodId }) {
     const signedByPubKeyBytes = await this.#wallet.getPublicKeyBytes(signedByPodId)
-    const at = Math.max(Date.now(), this.#lastIssuedAt + 1)
+    // After every record held here too: a peer whose clock is ahead may have
+    // made the grant that this record revokes, or the one that made its signer an admin.
+    let last = this.#lastIssuedAt
+    for (const { record } of this.#records.values()) if (record.at > last && record.at < MAX_AT) last = record.at
+    const at = Math.max(Date.now(), last + 1)
     this.#lastIssuedAt = at
     const unsigned = { pubKey, scope, action, at, signedBy: signedByPodId }
     const payload = new TextEncoder().encode(signedPayloadOf(unsigned))
     const signature = await this.#wallet.sign(signedByPodId, payload)
+    this.#own.set(signedByPodId, true)
     return {
       ...unsigned,
       signedByPubKeyBytes: encodeBase64url(signedByPubKeyBytes),
@@ -525,7 +702,20 @@ export class GrantLog {
 
   /** @param {object} record */
   #addLocal(record) {
-    this.#orSet.add(canonicalJSON(record), this.#localPodId)
+    this.#add(canonicalJSON(record), record, true)
+  }
+
+  #add(element, record, vouched) {
+    const held = this.#records.get(element)
+    if (held) {
+      if (vouched && !held.vouched) this.#unvouchedBytes -= element.length
+      held.vouched ||= vouched
+      return
+    }
+    this.#records.set(element, { record, seq: ++this.#seq, vouched })
+    if (!vouched) this.#unvouchedBytes += element.length
+    if (record.action === 'revoke') this.#revoked.add(keyOf(record))
+    if (this.#revoked.has(keyOf(record))) this.#newsSeq = this.#seq
   }
 
   /**
@@ -567,7 +757,8 @@ export class GrantLog {
 
   /**
    * Revoke one or more capability actions on this resource from `pubKey`.
-   * See `grant()` for parameters.
+   * See `grant()` for parameters. Resolves once `pubKey` does not have them
+   * here any more, and rejects if they could not be taken away.
    *
    * @param {string} pubKey
    * @param {string|string[]} actions
@@ -576,6 +767,9 @@ export class GrantLog {
    */
   async revoke(pubKey, actions, opts = {}) {
     await this.#mutate(pubKey, actions, 'revoke', opts)
+    const left = this.#effective.grants.get(pubKey)
+    const kept = [actions].flat().map((action) => scopeFor(this.#resource, action)).filter((scope) => left?.has(scope))
+    if (kept.length > 0) throw new Error(`GrantLog: '${pubKey}' still has ${kept.join(', ')}: a grant with a later time than can be written overrides the revocation`)
   }
 
   /**
@@ -595,11 +789,14 @@ export class GrantLog {
     const adminPodId = signedByPodId || this.#localPodId
     this.#assertCanAdminister(adminPodId, false)
 
+    const records = []
     for (const capAction of list) {
       const scope = scopeFor(this.#resource, capAction)
       const record = await this.#buildRecord({ pubKey, scope, action, signedByPodId: adminPodId })
-      this.#addLocal(record)
+      if (jsonBytes(canonicalJSON(record)) > MAX_RECORD_BYTES) throw new Error(`GrantLog: a record can have at most ${MAX_RECORD_BYTES} bytes; the scope or pubKey is too long`)
+      records.push(record)
     }
+    for (const record of records) this.#addLocal(record)
     await this.#replay()
   }
 
@@ -638,21 +835,22 @@ export class GrantLog {
   /**
    * Verify a record's signature AND that its claimed `signedBy` identity is
    * actually bound to the embedded public key bytes. Never throws --
-   * returns false for anything malformed, forged, or tampered.
+   * returns `null` for anything malformed, forged, or tampered.
    *
    * @param {*} record
-   * @returns {Promise<boolean>}
+   * @returns {Promise<object|null>} The record with its known fields only, in
+   *   the one way to write them: nobody can make a second record out of it.
    */
   async #verifyRecord(record) {
     try {
-      if (!record || typeof record !== 'object') return false
+      if (!record || typeof record !== 'object') return null
       const { pubKey, scope, action, at, signedBy, signedByPubKeyBytes, signature } = record
-      if (typeof pubKey !== 'string' || !pubKey) return false
-      if (typeof scope !== 'string' || !scope.startsWith(`${this.#resource}:`)) return false
-      if (action !== 'grant' && action !== 'revoke') return false
-      if (typeof at !== 'number' || !Number.isFinite(at)) return false
-      if (typeof signedBy !== 'string' || !signedBy) return false
-      if (typeof signedByPubKeyBytes !== 'string' || typeof signature !== 'string') return false
+      if (typeof pubKey !== 'string' || !pubKey) return null
+      if (typeof scope !== 'string' || !scope.startsWith(`${this.#resource}:`)) return null
+      if (action !== 'grant' && action !== 'revoke') return null
+      if (typeof at !== 'number' || !Number.isFinite(at)) return null
+      if (typeof signedBy !== 'string' || !signedBy) return null
+      if (typeof signedByPubKeyBytes !== 'string' || typeof signature !== 'string') return null
 
       const rawPubKeyBytes = decodeBase64url(signedByPubKeyBytes)
       const sigBytes = decodeBase64url(signature)
@@ -661,15 +859,16 @@ export class GrantLog {
       // derived from the embedded public key bytes -- otherwise anyone
       // could claim to be any podId while signing with their own key.
       const derivedPodId = await podIdFromRawPublicKey(rawPubKeyBytes)
-      if (derivedPodId !== signedBy) return false
+      if (derivedPodId !== signedBy) return null
 
       const payload = new TextEncoder().encode(signedPayloadOf({ pubKey, scope, action, at, signedBy }))
-      return await this.#verifyWallet(rawPubKeyBytes, sigBytes, payload)
+      if (!(await this.#verifyWallet(rawPubKeyBytes, sigBytes, payload))) return null
+      return { pubKey, scope, action, at, signedBy, signedByPubKeyBytes: encodeBase64url(rawPubKeyBytes), signature: encodeBase64url(sigBytes) }
     } catch (err) {
       if (isVerifyOrderError(err)) throw err
       // Malformed base64url, wrong-length keys/signatures, etc. are all
       // "reject", never a thrown error the caller has to remember to catch.
-      return false
+      return null
     }
   }
 
@@ -683,26 +882,41 @@ export class GrantLog {
    * `toJSON()`/exchanged over the wire) into this log. Every element is
    * independently parsed and verified BEFORE being admitted -- a record
    * that fails verification (bad signature, tampered field, forged
-   * identity binding) is discarded here and never reaches the underlying
-   * `ORSet`, let alone `PeerRegistry`.
+   * identity binding) is discarded here and never reaches `PeerRegistry`.
    *
-   * Tombstones are never honoured: this log never calls `ORSet.remove()`
-   * (see module doc comment), so a remote tombstone claim can only ever be
-   * meaningless noise, not a byte-for-byte trustworthy directive -- it is
-   * always ignored rather than blindly merged in.
+   * The caller vouches that this is a complete log: one that leaves out a
+   * revocation grants what was revoked. For what a peer sent, use `mergeFrom()`.
+   *
+   * Tombstones are always ignored: this log only ever grows (see module doc
+   * comment).
    *
    * @param {{elements: Array<{element: string, tags: string[]}>, tombstones?: string[]}} remoteOrSetJSON
    * @returns {Promise<void>}
    */
   async mergeRemote(remoteOrSetJSON) {
     if (!remoteOrSetJSON || !Array.isArray(remoteOrSetJSON.elements)) return
+    const records = await this.#checkElements(remoteOrSetJSON.elements)
+    await this.ready()
+    for (const [element, record] of records) this.#add(element, record, true)
+    await this.#replay()
+  }
 
-    const acceptedElements = []
-    for (const entry of remoteOrSetJSON.elements) {
-      if (!entry || typeof entry.element !== 'string' || !Array.isArray(entry.tags)) continue
+  /**
+   * @param {Array<{element: string}>} elements
+   * @returns {Promise<Map<string, object>>} The valid records, by their canonical JSON.
+   */
+  async #checkElements(elements) {
+    const records = new Map()
+    for (const entry of elements) {
+      if (typeof entry?.element !== 'string') continue
+      const held = this.#records.get(entry.element)
+      if (held) {
+        records.set(entry.element, held.record)
+        continue
+      }
       let record
       try {
-        record = JSON.parse(entry.element)
+        record = entry.element.length <= MAX_RECORD_BYTES ? JSON.parse(entry.element) : null
       } catch {
         this.#onLog('grant-log:reject-malformed', { resource: this.#resource })
         continue
@@ -712,13 +926,233 @@ export class GrantLog {
         this.#onLog('grant-log:reject-invalid-signature', { resource: this.#resource, record })
         continue
       }
-      acceptedElements.push(entry)
+      records.set(canonicalJSON(valid), valid)
+    }
+    return records
+  }
+
+  /** @returns {boolean} Whether this node can sign as `podId`: its own pod id, or an admin identity in its wallet. */
+  isOwn(podId) {
+    return this.#own.get(podId) === true
+  }
+
+  /** Which of the admins are identities of this wallet. */
+  async #findOwn() {
+    for (const podId of this.#effective.everAdmins) {
+      if (this.#own.has(podId)) continue
+      this.#own.set(podId, false)
+      try {
+        if ((await this.#wallet.getPublicKeyBytes(podId))?.length > 0) this.#own.set(podId, true)
+      } catch { /* not an identity of this wallet */ }
+    }
+  }
+
+  /**
+   * What goes with a log that this node sends: if its pod id is no admin but
+   * other identities of its wallet are, a statement signed by each of them.
+   * It does not expire: it counts for as long as the identity is an admin.
+   * @returns {Promise<Array<{signedBy: string, founder: string, signedByPubKeyBytes: string, signature: string}>>}
+   */
+  async speaksFor() {
+    const { admins } = this.#effective
+    if (admins.has(this.#localPodId)) return []
+    const out = []
+    for (const signedBy of [...admins].filter((podId) => this.isOwn(podId)).slice(0, MAX_SPEAKS_FOR)) {
+      const founder = this.#founder
+      if (this.#statements.get(signedBy)?.founder !== founder) {
+        this.#statements.set(signedBy, {
+          signedBy,
+          founder,
+          signedByPubKeyBytes: encodeBase64url(await this.#wallet.getPublicKeyBytes(signedBy)),
+          signature: encodeBase64url(await this.#wallet.sign(signedBy, speaksForPayload(this.#resource, founder, this.#localPodId, signedBy))),
+        })
+      }
+      out.push(this.#statements.get(signedBy))
+    }
+    return out
+  }
+
+  /**
+   * @param {string} from - The peer at the other end of the connection.
+   * @param {*} statements - What it sent of its `speaksFor()`.
+   * @returns {Promise<string[]>} `from`, and the identities that have signed that it speaks for them on this resource.
+   */
+  async speakersOf(from, statements) {
+    const speakers = [from]
+    for (const statement of Array.isArray(statements) ? statements.slice(0, MAX_SPEAKS_FOR) : []) {
+      try {
+        const { signedBy, founder, signedByPubKeyBytes, signature } = statement
+        if (typeof signedBy !== 'string' || typeof founder !== 'string' || speakers.includes(signedBy)) continue
+        if (this.#founder !== null && founder !== this.#founder) continue // another resource of the same name
+        const key = decodeBase64url(signedByPubKeyBytes)
+        if (await podIdFromRawPublicKey(key) !== signedBy) continue
+        if (await this.#verifyWallet(key, decodeBase64url(signature), speaksForPayload(this.#resource, founder, from, signedBy))) speakers.push(signedBy)
+      } catch (err) {
+        if (isVerifyOrderError(err)) throw err
+      }
+    }
+    return speakers
+  }
+
+  /**
+   * Merge what the connected peer `from` sent: a whole log, or one page of a
+   * transfer (see "Pages" in the module doc comment). What it takes away
+   * counts at once. What it adds counts when all pages are here, and only if
+   * the result says that `from`, or an identity that it speaks for, is an
+   * admin: any peer can leave a revocation out of what it sends.
+   *
+   * @param {string} from - The peer at the other end of the connection.
+   * @param {{elements: Array<{element: string, tags: string[]}>}} log
+   * @param {{id: string, i: number, n: number}|null} [page]
+   * @param {string[]} [speakers] - What `speakersOf()` returned for the message.
+   * @returns {Promise<boolean|null>} Whether the page was taken; for the last one, whether every revocation of the transfer is now held.
+   *   `null`: not now, as other transfers of this sender are under way. Send the log again later.
+   */
+  async mergeFrom(from, log, page = null, speakers = [from]) {
+    if (!Array.isArray(log?.elements)) return false
+    const records = await this.#checkElements(log.elements)
+    await this.ready()
+    // No await from here to the replay.
+    if (records.size === 0) return log.elements.length === 0 && (page === null || page.n === 1)
+
+    const known = this.#compute([...this.#recordsWith(records, false)])
+    let all = records
+    let complete = true
+    let staged = true
+    let busy = false
+    if (page !== null && page.n > 1) {
+      const transfer = this.#stage(from, records, page, speakers, speakers.some((podId) => known.admins.has(podId)))
+      staged = typeof transfer === 'object'
+      busy = transfer === 'busy'
+      complete = staged && transfer.seen.size === transfer.n
+      if (complete) {
+        all = transfer.records
+        this.#unstage(from, page.id)
+      }
     }
 
-    await this.ready()
-    const remoteSet = ORSet.fromJSON({ elements: acceptedElements, tombstones: [] })
-    this.#orSet = this.#orSet.merge(remoteSet)
+    if (complete && speakers.some((podId) => this.#vouches(podId, all, known))) {
+      const { everAdmins } = this.#compute([...this.#recordsWith(all, true)])
+      for (const [element, record] of all) if (everAdmins.has(record.signedBy)) this.#add(element, record, true)
+    } else if (this.#founder !== null) {
+      // Without the signer's authority a record has no effect, and is not kept: anyone can sign any number of them.
+      for (const [element, record] of records) {
+        if (record.action !== 'revoke' && record.scope !== this.adminScope) continue
+        if (!known.everAdmins.has(record.signedBy)) continue
+        const takesAway = record.action === 'revoke' && this.#effective.grants.get(record.pubKey)?.has(record.scope)
+        if (takesAway || this.#unvouchedBytes + element.length <= MAX_UNVOUCHED_BYTES) this.#add(element, record, false)
+      }
+    }
     await this.#replay()
+    if (busy) return null
+    if (!complete) return staged && page.i < page.n - 1 // the last page of a transfer with a gap is not confirmed
+    return [...all].every(([element, record]) => record.action !== 'revoke' || this.#records.has(element))
+  }
+
+  /** Whether `podId` is an admin according to the complete log that was sent for it, and nothing held here says that it no longer is. */
+  #vouches(podId, all, known) {
+    if (this.#records.size > 0 && !known.admins.has(podId) && known.everAdmins.has(podId)) return false
+    return this.#compute([...this.#recordsWith(all, true)]).admins.has(podId)
+  }
+
+  #unstage(from, id) {
+    const transfers = this.#staged.get(from)
+    transfers?.delete(id)
+    if (transfers?.size === 0) this.#staged.delete(from)
+  }
+
+  /**
+   * Keep a page until its transfer is complete. If there is no room, the
+   * transfer that began last gives way, so that the others can finish.
+   * @returns {object|'busy'|'too large'}
+   */
+  #stage(from, records, { id, i, n }, speakers, admin) {
+    const name = JSON.stringify([from, id])
+    if (this.#givenUp.has(name)) return 'busy'
+    if (!this.#staged.has(from) && this.#staged.size >= MAX_STAGED_SENDERS) {
+      const isAdmin = ([, transfers]) => [...transfers.values()].some((transfer) => transfer.admin)
+      const [other] = [...this.#staged].find((entry) => !isAdmin(entry)) ?? [...this.#staged][0]
+      this.#staged.delete(other)
+    }
+    const transfers = this.#staged.get(from) ?? new Map()
+    this.#staged.set(from, transfers)
+    let transfer = transfers.get(id)
+    if (transfer?.n !== n) {
+      transfers.delete(id)
+      transfers.set(id, transfer = { n, seen: new Set(), records: new Map(), bytes: 0, admin, touched: 0 })
+    }
+    transfer.touched = Date.now()
+    // The removal of an admin can come while its transfers are under way.
+    if ([...transfers.values()].some((other) => other.admin) && this.#removed(speakers, () => [...transfer.records, ...records]).length > 0) {
+      for (const other of transfers.values()) other.admin = false
+    }
+    transfer.admin ||= admin
+    if (transfer.seen.has(i)) return transfer
+    let bytes = 64
+    for (const element of records.keys()) if (!transfer.records.has(element)) bytes += 2 * element.length
+    const isTooMuch = () => {
+      const all = [...transfers.values()]
+      const byAdmin = all.some((other) => other.admin)
+      return all.length > (byAdmin ? MAX_STAGED_ADMIN_TRANSFERS : MAX_STAGED_TRANSFERS) ||
+        all.reduce((sum, other) => sum + other.bytes, bytes) > (byAdmin ? MAX_STAGED_ADMIN_BYTES : MAX_STAGED_BYTES)
+    }
+    if (isTooMuch() && !transfer.admin) transfer.admin = this.#showsAdmin(speakers, new Map([...transfer.records, ...records]))
+    if (isTooMuch()) {
+      for (const [other, { touched }] of transfers) if (transfer.touched - touched > STALE_MS) transfers.delete(other)
+    }
+    while (isTooMuch()) {
+      if (transfers.size === 1) {
+        this.#unstage(from, id)
+        this.#onLog('grant-log:transfer-dropped', { resource: this.#resource, from, reason: 'too large' })
+        return 'too large'
+      }
+      const last = [...transfers.keys()].at(-1)
+      transfers.delete(last)
+      this.#givenUp.add(JSON.stringify([from, last]))
+      if (this.#givenUp.size > 256) this.#givenUp.delete(this.#givenUp.values().next().value)
+      if (last === id) return 'busy'
+    }
+    transfer.seen.add(i)
+    transfer.bytes += bytes
+    for (const [element, record] of records) transfer.records.set(element, record)
+    return transfer
+  }
+
+  /** Whether these records, with those held, show that one of the speakers is an admin or was one. Not one that is known here to be removed. */
+  #showsAdmin(speakers, records) {
+    const { everAdmins } = this.#compute([...this.#recordsWith(records, true)])
+    const removed = this.#removed(speakers, () => records)
+    return speakers.some((podId) => everAdmins.has(podId) && !removed.includes(podId))
+  }
+
+  /** The speakers that the records held here show as removed admins, and that `more()` does not make an admin again. */
+  #removed(speakers, more) {
+    const held = this.#compute([...this.#recordsWith(new Map(), false)])
+    const removed = speakers.filter((podId) => held.everAdmins.has(podId) && !held.admins.has(podId))
+    if (removed.length === 0) return removed
+    const { admins } = this.#compute([...this.#recordsWith(new Map(more()), false)])
+    return removed.filter((podId) => !admins.has(podId))
+  }
+
+  /**
+   * Whether this peer has nothing to do with the resource, as far as is known
+   * here: it is not the founder, no record names it, and what it has sent of an
+   * unfinished transfer does not show that it is an admin. Nobody is a
+   * stranger while the founder is not known.
+   * @param {string[]} speakers - What `speakersOf()` returned.
+   * @returns {boolean}
+   */
+  isStranger(speakers) {
+    if (this.#founder === null || speakers.includes(this.#founder)) return false
+    const named = this.peers()
+    if (speakers.some((podId) => named.has(podId))) return false
+    return ![...this.#staged.get(speakers[0])?.values() ?? []].some(({ records }) => this.#showsAdmin(speakers, records))
+  }
+
+  /** The records held (only the vouched ones, if `vouched`), and `more`. */
+  * #recordsWith(more, vouched) {
+    for (const [element, held] of this.#records) if ((held.vouched || !vouched) && !more.has(element)) yield held.record
+    yield* more.values()
   }
 
   // -----------------------------------------------------------------------
@@ -744,19 +1178,39 @@ export class GrantLog {
   }
 
   /**
-   * Replay every currently-held record (already merge-time verified -- see
-   * `mergeRemote()`/local construction, both of which only ever produce/admit
-   * verified records) in deterministic order, computing the current
-   * authorized admin set and per-pubKey effective grants.
-   *
-   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null}}
+   * What is in effect: what the vouched records grant, without what the
+   * records held altogether take away (see "Pages" in the module doc comment).
+   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>}}
    */
   #computeEffective() {
-    const records = [...this.#orSet.value].map((str) => JSON.parse(str))
+    const none = new Map()
+    const granted = this.#compute([...this.#recordsWith(none, true)])
+    if (![...this.#records.values()].some(({ vouched }) => !vouched)) return granted
+    const known = this.#compute([...this.#recordsWith(none, false)])
+    const grants = new Map()
+    for (const [pubKey, scopes] of granted.grants) {
+      const both = new Set([...scopes].filter((scope) => known.grants.get(pubKey)?.has(scope)))
+      if (both.size > 0) grants.set(pubKey, both)
+    }
+    const admins = new Set([...granted.admins].filter((admin) => known.admins.has(admin)))
+    return { admins, grants, founder: granted.founder, everAdmins: known.everAdmins }
+  }
+
+  /**
+   * Replay `records` (already verified, see `mergeRemote()`/local
+   * construction) in deterministic order, computing the authorized admin set
+   * and per-pubKey effective grants. `everAdmins`: every identity that was an
+   * admin at some point of the order.
+   *
+   * @param {object[]} records
+   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>}}
+   */
+  #compute(records) {
     records.sort(GrantLog.#compareRecords)
 
     const adminScope = this.adminScope
     const adminSet = new Set()
+    const everAdmins = new Set()
     let founder = null
     /** @type {Map<string, Map<string, 'grant'|'revoke'>>} pubKey -> scope -> last action */
     const perPubKeyScope = new Map()
@@ -778,8 +1232,10 @@ export class GrantLog {
       byScope.set(scope, action)
 
       if (isAdminScope) {
-        if (action === 'grant') adminSet.add(pubKey)
-        else adminSet.delete(pubKey)
+        if (action === 'grant') {
+          adminSet.add(pubKey)
+          everAdmins.add(pubKey)
+        } else adminSet.delete(pubKey)
       }
     }
 
@@ -792,7 +1248,7 @@ export class GrantLog {
       if (active.size > 0) grants.set(pubKey, active)
     }
 
-    return { admins: adminSet, grants, founder }
+    return { admins: adminSet, grants, founder, everAdmins }
   }
 
   /**
@@ -832,6 +1288,8 @@ export class GrantLog {
     }
 
     this.#effective = next
+    this.#version += 1
+    await this.#findOwn()
   }
 
   // -----------------------------------------------------------------------
@@ -857,17 +1315,112 @@ export class GrantLog {
   }
 
   /**
-   * @returns {object} The underlying `ORSet`'s serialized state, for wire
-   *   transmission, without the bootstrap records of anyone but the founder
-   *   (they have no effect on any replay that has this founder).
+   * @returns {{elements: Array<{element: string, tags: string[]}>, tombstones: string[]}}
+   *   The whole log, in the form of an `ORSet`, as `mergeRemote()` takes it.
+   *   Without the bootstrap records of anyone but the founder (they have no
+   *   effect on any replay that has this founder), and without the grants that
+   *   no admin's complete log has vouched for.
    */
   toJSON() {
-    const json = this.#orSet.toJSON()
-    if (this.#founder === null) return json
-    const isOthersBootstrap = ({ pubKey, scope, action, signedBy }) =>
-      scope === this.adminScope && action === 'grant' && signedBy === pubKey && pubKey !== this.#founder
-    return { ...json, elements: json.elements.filter(({ element }) => !isOthersBootstrap(JSON.parse(element))) }
+    const elements = [...this.#records].filter(([, { record, vouched }]) => (vouched || record.action === 'revoke') && !this.#isOthersBootstrap(record)).map(([element]) => asElement(element))
+    return { elements, tombstones: [] }
   }
+
+  #isOthersBootstrap({ pubKey, scope, action, signedBy }) {
+    return this.#founder !== null && scope === this.adminScope && action === 'grant' && signedBy === pubKey && pubKey !== this.#founder
+  }
+
+  /** `seq` of the newest record. */
+  get seq() {
+    return this.#seq
+  }
+
+  /** `seq` of the newest record that others must be told of: a revocation, or a grant of what was revoked before. */
+  get newsSeq() {
+    return this.#newsSeq
+  }
+
+  /** Changes whenever `outgoing()` may. */
+  get version() {
+    return this.#version
+  }
+
+  /** @returns {boolean} Whether this node is an admin, or was one, under any identity of its wallet: then it tells others of revocations. */
+  tellsOthers() {
+    return [...this.#effective.everAdmins].some((podId) => this.isOwn(podId))
+  }
+
+  /** @returns {boolean} Whether one of these identities is an admin. */
+  hasAdmin(podIds) {
+    return podIds.some((podId) => this.#effective.admins.has(podId))
+  }
+
+  /** @returns {Set<string>} Every peer that a record names, this one too. */
+  peers() {
+    const peers = new Set()
+    for (const { record } of this.#records.values()) peers.add(record.pubKey).add(record.signedBy)
+    return peers
+  }
+
+  /**
+   * What to send another peer, in the order in which it is safest to have:
+   * the records about admins, which show who may revoke, then the
+   * revocations, then the grants. A grant that is not in effect here is left out.
+   * @param {object} [opts]
+   * @param {number} [opts.since] - Only what others must be told of and is newer than this `seq`: the revocations, and the grants that came after one.
+   * @returns {string[]} elements
+   */
+  outgoing({ since } = {}) {
+    const { everAdmins, grants: effective } = this.#effective
+    const isNew = ({ seq }) => since === undefined || seq > since
+    const newlyRevoked = new Set()
+    for (const held of this.#records.values()) if (held.record.action === 'revoke' && isNew(held)) newlyRevoked.add(keyOf(held.record))
+    const admin = []
+    const revocations = []
+    const grants = []
+    for (const [element, held] of this.#records) {
+      const { record, vouched } = held
+      if (!everAdmins.has(record.signedBy)) continue
+      if (record.action === 'grant' && (!vouched || this.#isOthersBootstrap(record))) continue
+      if (record.scope === this.adminScope) admin.push([element, record])
+      else if (record.action === 'revoke') {
+        if (isNew(held)) revocations.push([element, record])
+      } else if (effective.get(record.pubKey)?.has(record.scope)) {
+        const key = keyOf(record)
+        if (since === undefined || newlyRevoked.has(key) || (this.#revoked.has(key) && isNew(held))) grants.push([element, record])
+      }
+    }
+    return [admin, revocations, grants].flatMap((part) => part.sort(([, a], [, b]) => GrantLog.#compareRecords(a, b)).map(([element]) => element))
+  }
+}
+
+/** The form of a record in a message. Releases up to 0.31.0 want a tag, and do nothing with it. */
+function asElement(element) {
+  return { element, tags: ['r'] }
+}
+
+/** @returns {{id: string, i: number, n: number}|null|undefined} `null`: a whole log in one message. `undefined`: not a page. */
+function readPage(page) {
+  if (page === undefined || page === null) return null
+  const { id, i, n } = page
+  const ok = typeof id === 'string' && id.length <= 64 && Number.isInteger(n) && n >= 1 && n <= MAX_PAGES && Number.isInteger(i) && i >= 0 && i < n
+  return ok ? { id, i, n } : undefined
+}
+
+/** @param {string[]} elements @returns {string[][]} At most `LIST_PAGE_BYTES` in each, and at least one page. */
+function paginate(elements) {
+  const pages = [[]]
+  let bytes = 0
+  for (const element of elements) {
+    const size = jsonBytes(element) + 32
+    if (bytes > 0 && bytes + size > LIST_PAGE_BYTES - 4096) {
+      pages.push([])
+      bytes = 0
+    }
+    pages.at(-1).push(element)
+    bytes += size
+  }
+  return pages
 }
 
 // ---------------------------------------------------------------------------
@@ -904,7 +1457,7 @@ export class GrantLog {
  * @param {string} opts.resource - e.g. `s3:my-bucket`. See `GrantLog`.
  * @param {string} [opts.envelopeType='grant-log']
  * @param {(api: {resource: string, grant: Function, revoke: Function,
- *   bootstrapAdmin: Function, syncWith: Function, effective: Function,
+ *   bootstrapAdmin: Function, syncWith: Function, revocationsConfirmed: Function, effective: Function,
  *   founder: Function, claimFounder: Function, ready: Function,
  *   toJSON: Function}) => void} [opts.onReady] - Invoked synchronously
  *   inside `attach()` with the service's public API. This is the only way
@@ -960,21 +1513,415 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         },
       })
 
+      const log = onLog || (() => {})
+      let closed = false
+      /** This `attach()`: the log is in memory, so another one does not have it. */
+      const epoch = randomRequestId()
+
+      // -- Incoming: one message of a sender after the other ---------------
+
+      /** @type {Map<string, {bytes: number, tail: Promise<void>}>} */
+      const queues = new Map()
+
       const unsubscribe = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
-        if (!data || data.resource !== resource || !data.orSet) return
-        grantLog.mergeRemote(data.orSet).catch((err) => {
-          if (onLog) onLog('grant-log-service:merge-error', { from: fromPubKey, resource, error: err?.message || String(err) })
+        if (!data || data.resource !== resource) return
+        if (data.answer) return handleAnswer(fromPubKey, data.answer)
+        if (data.ask) return handleAsk(fromPubKey)
+        if (!Array.isArray(data.orSet?.elements)) return
+        const page = readPage(data.page)
+        if (page === undefined) return
+        const bytes = data.orSet.elements.reduce((sum, entry) => sum + (typeof entry?.element === 'string' ? entry.element.length : 0), 0)
+        let queue = queues.get(fromPubKey)
+        if (!queue) queues.set(fromPubKey, queue = { bytes: 0, tail: Promise.resolve() })
+        if (queue.bytes > 0 && queue.bytes + bytes > MAX_QUEUED_BYTES) {
+          log('grant-log-service:message-dropped', { from: fromPubKey, resource, reason: 'too much is waiting to be checked' })
+          if (knownPeers().has(fromPubKey)) answer(fromPubKey, page, null)
+          return
+        }
+        queue.bytes += bytes
+        queue.tail = queue.tail.then(() => receive(fromPubKey, data, page)).catch((err) => {
+          log('grant-log-service:merge-error', { from: fromPubKey, resource, error: err?.message || String(err) })
+          if (knownPeers().has(fromPubKey)) answer(fromPubKey, page, false)
+        }).then(() => {
+          queue.bytes -= bytes
+          if (queue.bytes === 0 && queues.get(fromPubKey) === queue) queues.delete(fromPubKey)
         })
       })
 
-      async function syncWith(pubKey) {
-        await ctx.sendTo(pubKey, envelopeType, { resource, orSet: grantLog.toJSON() })
+      async function receive(from, { orSet, speaksFor }, page) {
+        if (closed) return
+        const before = grantLog.newsSeq
+        const speakers = await grantLog.speakersOf(from, speaksFor)
+        const taken = await grantLog.mergeFrom(from, orSet, page, speakers)
+        if (!grantLog.isStranger(speakers)) answer(from, page, taken)
+        if (grantLog.hasAdmin(speakers)) {
+          mySources().add(from)
+          peerFor(from) // the log may name only the identity that it speaks for
+          for (const podId of speakers.slice(1)) if (grantLog.hasAdmin([podId])) spokenFor.set(podId, from)
+        }
+        if (grantLog.newsSeq > before) tellAll()
+      }
+
+      /** @param {boolean|null} taken - See `GrantLog.mergeFrom()`. */
+      function answer(to, page, taken) {
+        if (page === null || closed) return
+        ctx.sendTo(to, envelopeType, { resource, answer: { id: page.id, i: page.i, epoch, ...(taken ? {} : { taken: false }), ...(taken === null ? { busy: true } : {}) } }).catch((err) => {
+          log('grant-log-service:answer-failed', { to, resource, error: err?.message || String(err) })
+        })
+      }
+
+      // -- Outgoing: pages, and their answers ------------------------------
+
+      /**
+       * `confirmed`: the peer has every revocation up to this `seq` of the log.
+       * `stores`: the same for each store that it had open, by its `epoch`.
+       * `answers`: whether it answers pages; `null` until known.
+       * `starts` counts its connections, and how often it opened a store: an answer from before the last one confirms nothing.
+       * `turn`: the end of the complete transfers that were asked for; `syncing`: the one among them that has not begun.
+       * `sent`: the last transfers, by id; `basis`: the one that `confirmed` is from.
+       * @type {Map<string, {confirmed: number, stores: Map<string, number>, starts: number, answers: boolean|null, answeredAt: number, waiting: Map<string, (answer: boolean|'refused'|'busy'|null) => void>,
+       *   turn: Promise<void>, syncing: Promise<void>|null, sent: Map<string, {since: number, seq: number, last: number, at: number, starts: number, order: number}>, basis: object|null,
+       *   telling: Promise<void>|null, again: boolean, told: number, toldAt: number, newsTimer: any, timer: any, askTimer: any, askedAt: number, retryMs: number, silentTries: number, reason: string|null}>}
+       */
+      const peers = new Map()
+
+      /** Admin identities that a node with another pod id speaks for: identity -> node. */
+      const spokenFor = new Map()
+
+      let transfers = 0
+
+      function peerFor(pubKey) {
+        let peer = peers.get(pubKey)
+        if (!peer) {
+          peer = {
+            confirmed: 0, stores: new Map(), starts: 0, answers: null, answeredAt: 0, waiting: new Map(), turn: Promise.resolve(), syncing: null, sent: new Map(), basis: null,
+            telling: null, again: false, told: 0, toldAt: 0, newsTimer: null, timer: null, askTimer: null, askedAt: -Infinity, retryMs: RETRY_MS, silentTries: 0, reason: null,
+          }
+          peers.set(pubKey, peer)
+        }
+        return peer
+      }
+
+      function isBehind(pubKey) {
+        return grantLog.newsSeq > (peers.get(pubKey)?.confirmed ?? 0)
+      }
+
+      function handleAnswer(from, { id, i, epoch: store, taken, busy }) {
+        const peer = peers.get(from)
+        if (!peer) return
+        peer.answers = true // also if it is too late: the next page waits longer
+        peer.answeredAt = Date.now()
+        const transfer = peer.sent.get(id)
+        // The last page is confirmed only by a store that has them all.
+        if (taken !== false && transfer && i === transfer.last && transfer.at === i && transfer.starts === peer.starts) {
+          confirm(from, id, typeof store === 'string' ? store.slice(0, 64) : '')
+        }
+        peer.waiting.get(`${id}/${i}`)?.(taken !== false ? true : busy === true ? 'busy' : 'refused')
+      }
+
+      /**
+       * One complete log at a time to each peer. What `tell()` sends is not in
+       * turn: a revocation must not wait for a grant that is being sent.
+       */
+      function inTurn(peer, send) {
+        const result = peer.turn.then(send)
+        peer.turn = result.then(() => {}, () => {})
+        return result
+      }
+
+      /**
+       * Send the pages of one transfer, the next one when the last one is
+       * answered. A peer that does not answer (0.31.0 and earlier) gets them
+       * all, with a pause between them.
+       * @param {string} pubKey
+       * @param {number} [since] - See `GrantLog.outgoing()`.
+       * @returns {Promise<boolean>} Whether the peer has confirmed that it has them all; `false` if it does not answer.
+       */
+      async function sendPages(pubKey, since) {
+        const peer = peerFor(pubKey)
+        const speaksFor = await grantLog.speaksFor()
+        const id = randomRequestId()
+        const pages = pagesFor(since)
+        const transfer = { since: since ?? 0, seq: grantLog.seq, last: pages.length - 1, at: 0, starts: peer.starts, order: ++transfers }
+        peer.sent.set(id, transfer)
+        if (peer.sent.size > MAX_SENT) peer.sent.delete(peer.sent.keys().next().value)
+        for (const [i, some] of pages.entries()) {
+          if (closed) throw new Error('grant-log: detached')
+          transfer.at = i
+          const key = `${id}/${i}`
+          const answered = new Promise((resolve) => {
+            const start = Date.now()
+            let timer = setTimeout(late, peer.answers === null ? FIRST_ANSWER_MS : peer.answers ? ANSWER_MS : NO_ANSWER_MS)
+            // While it answers other pages it is only busy, for example with those of other stores of this pod.
+            function late() {
+              const end = Math.min(Math.max(start, peer.answeredAt) + ANSWER_MS, start + MAX_ANSWER_MS)
+              if (peer.answers && end > Date.now()) timer = setTimeout(late, end - Date.now())
+              else done(false)
+            }
+            function done(answer) { // `null`: not known, it was not sent or the peer has started over
+              clearTimeout(timer)
+              peer.waiting.delete(key)
+              resolve(answer)
+            }
+            peer.waiting.set(key, done)
+          })
+          const message = { resource, orSet: { elements: some.map(asElement), tombstones: [] }, page: { id, i, n: pages.length } }
+          if (speaksFor.length > 0) message.speaksFor = speaksFor
+          try {
+            await ctx.sendTo(pubKey, envelopeType, message)
+          } catch (err) {
+            peer.waiting.get(key)?.(null)
+            throw err
+          }
+          const answer = await answered
+          if (closed) throw new Error('grant-log: detached')
+          if (answer === null) throw new Error('grant-log: the connection was closed, or the peer opened its store again')
+          if (answer === 'refused' || answer === 'busy') throw notConfirmed(pubKey, `page ${i + 1} of ${pages.length} was not taken`, { refused: true, busy: answer === 'busy' })
+          if (answer) {
+            if (i === transfer.last) return true
+            continue
+          }
+          if (peer.answers) throw notConfirmed(pubKey, `page ${i + 1} of ${pages.length} was not answered`)
+          peer.answers = false
+          if (i < transfer.last) await new Promise((resolve) => setTimeout(resolve, NO_ANSWER_PAUSE_MS))
+        }
+        return false
+      }
+
+      function notConfirmed(pubKey, detail, more) {
+        return Object.assign(new Error(`The grant is made here, but '${pubKey}' has not confirmed it (${detail}; is its store open?). Call grant() again`), { code: 'GRANT_LOG_NOT_CONFIRMED', detail, ...more })
+      }
+
+      let made = { version: -1, since: undefined, pages: [] }
+      /** The pages for a peer; kept, as most peers need the same. */
+      function pagesFor(since) {
+        if (made.version !== grantLog.version || made.since !== since) {
+          made = { version: grantLog.version, since, pages: paginate(grantLog.outgoing({ since })) }
+        }
+        return made.pages
+      }
+
+      /** `store` has all of the transfer `id`, and so all of the log if it had everything that the transfer left out. */
+      function confirm(pubKey, id, store) {
+        const peer = peerFor(pubKey)
+        if (closed) return
+        const transfer = peer.sent.get(id)
+        let has = peer.stores.get(store) ?? 0
+        if (transfer.since <= has) has = Math.max(has, transfer.seq)
+        peer.stores.delete(store)
+        peer.stores.set(store, has)
+        if (peer.stores.size > MAX_PEER_STORES) peer.stores.delete(peer.stores.keys().next().value)
+        if (peer.basis?.starts === transfer.starts && peer.basis.order > transfer.order) return
+        const wasBehind = isBehind(pubKey)
+        // A peer with two open stores answers twice: what counts is the one that has less.
+        peer.confirmed = peer.basis === transfer ? Math.min(peer.confirmed, has) : has
+        peer.basis = transfer
+        if (isBehind(pubKey)) {
+          if (!peer.telling) tell(pubKey)
+          return
+        }
+        peer.reason = null
+        peer.retryMs = RETRY_MS
+        peer.silentTries = 0
+        if (wasBehind) ctx.emit('grant-log:revocations-confirmed', { resource, by: pubKey })
+      }
+
+      /**
+       * Send `pubKey` the whole log. Calls that come while one is waiting for
+       * its turn share that one, as it sends the log as it is then.
+       * @returns {Promise<void>} Rejects if it could not be sent, or if a peer
+       *   that answers does not confirm it (`code: 'GRANT_LOG_NOT_CONFIRMED'`).
+       */
+      function syncWith(pubKey) {
+        const peer = peerFor(pubKey)
+        peer.syncing ??= inTurn(peer, async () => {
+          peer.syncing = null
+          for (let tries = 1; ; tries++) {
+            const { starts } = peer
+            try {
+              await sendPages(pubKey)
+              return
+            } catch (err) {
+              if (closed || tries >= (err?.busy ? MAX_BUSY_TRIES : MAX_SYNC_TRIES) || !(err?.refused || peer.starts !== starts)) throw err
+              // Several stores of this pod send to the peer at once: not all at the same time again.
+              if (err.busy) await new Promise((resolve) => setTimeout(resolve, Math.min(BUSY_MS * 2 ** (tries - 1), MAX_BUSY_MS) * (0.5 + randomFraction() / 2)))
+            }
+          }
+        })
+        return peer.syncing
+      }
+
+      // -- Revocations: every peer that is known is told until it confirms --
+
+      /** Send `pubKey` the revocations it has not confirmed. One attempt at a time. */
+      function tell(pubKey) {
+        const peer = peerFor(pubKey)
+        clearTimeout(peer.timer)
+        peer.timer = null
+        if (closed || !grantLog.tellsOthers() || !isBehind(pubKey)) return Promise.resolve()
+        if (peer.telling) {
+          peer.again = true
+          tellNews(pubKey)
+          return peer.telling
+        }
+        peer.telling = (async () => {
+          do {
+            peer.again = false
+            peer.told = grantLog.newsSeq
+            peer.toldAt = Date.now()
+            try {
+              if (await sendPages(pubKey, peer.confirmed)) continue
+              peer.silentTries += 1
+              peer.reason = 'it got the revocation but did not confirm it (0.31.0 and earlier cannot)'
+            } catch (err) {
+              peer.reason = err?.code === 'GRANT_LOG_NOT_CONFIRMED' ? `it has not confirmed it: ${err.detail}` : `it could not be sent: ${err?.message || String(err)}`
+            }
+            break
+          } while (isBehind(pubKey) && !closed)
+          peer.telling = null
+          if (peer.again) return tell(pubKey)
+          if (closed || !isBehind(pubKey) || peer.silentTries >= MAX_SILENT_TRIES) return
+          peer.timer = setTimeout(tell, peer.retryMs, pubKey)
+          peer.timer.unref?.()
+          peer.retryMs = Math.min(peer.retryMs * 2, MAX_RETRY_MS)
+        })()
+        return peer.telling
+      }
+
+      /**
+       * A revocation made while `tell()` waits for an answer does not wait for
+       * it: what is new is sent at once, `NEWS_MS` apart at least. `tell()`
+       * goes on until all of it is confirmed.
+       */
+      function tellNews(pubKey) {
+        const peer = peerFor(pubKey)
+        if (peer.newsTimer || grantLog.newsSeq <= peer.told) return
+        peer.newsTimer = setTimeout(() => {
+          peer.newsTimer = null
+          if (closed || !peer.telling || !isBehind(pubKey) || grantLog.newsSeq <= peer.told) return
+          const since = peer.told
+          peer.told = grantLog.newsSeq
+          peer.toldAt = Date.now()
+          sendPages(pubKey, since).catch(() => {})
+        }, Math.max(0, peer.toldAt + NEWS_MS - Date.now()))
+        peer.newsTimer.unref?.()
+      }
+
+      /** Every peer that the log names, or that was sent it. */
+      function knownPeers() {
+        const known = new Set([...grantLog.peers(), ...peers.keys()])
+        known.delete(peerNode.podId)
+        return known
+      }
+
+      function tellAll() {
+        for (const pubKey of knownPeers()) {
+          peerFor(pubKey).silentTries = 0
+          tell(pubKey)
+        }
+      }
+
+      /** The peer may have lost what it confirmed, as its log is in memory: it gets all revocations again. */
+      function startOver(peer) {
+        peer.confirmed = 0
+        peer.starts += 1
+        peer.answers ||= null
+        peer.retryMs = RETRY_MS
+        peer.silentTries = 0
+        for (const settle of [...peer.waiting.values()]) settle(null)
+      }
+
+      function handleConnect(info) {
+        const pubKey = info?.fingerprint
+        if (closed || !pubKey) return
+        if (grantLog.seq === 0 && whomToAsk().has(pubKey)) ask(pubKey)
+        if (!knownPeers().has(pubKey)) return
+        startOver(peerFor(pubKey))
+        tell(pubKey)
+      }
+
+      // -- A store that was just opened has no log: it asks for it ----------
+
+      /** The admins that have sent this node the log before. */
+      function mySources() {
+        if (!sources.has(peerNode)) sources.set(peerNode, new Map())
+        const key = JSON.stringify([envelopeType, resource])
+        const all = sources.get(peerNode)
+        if (!all.has(key)) all.set(key, new Set())
+        return all.get(key)
+      }
+
+      /** Only them and the founder: nobody else is told the name of the resource. */
+      function whomToAsk() {
+        const whom = new Set(mySources())
+        if (grantLog.founder() !== null) whom.add(grantLog.founder())
+        whom.delete(peerNode.podId)
+        return whom
+      }
+
+      /** Releases up to 0.31.0 ignore it. */
+      function ask(pubKey) {
+        ctx.sendTo(pubKey, envelopeType, { resource, ask: {} }).catch(() => {}) // not connected: `handleConnect()` asks
+      }
+
+      function handleAsk(pubKey) {
+        if (closed || !grantLog.tellsOthers() || !knownPeers().has(pubKey)) return
+        const peer = peerFor(pubKey)
+        if (peer.askTimer) return
+        peer.askTimer = setTimeout(() => {
+          peer.askTimer = null
+          peer.askedAt = Date.now()
+          if (closed) return
+          startOver(peer)
+          // Without access it gets the revocations only.
+          if (grantLog.effective().grants[pubKey] === undefined) tell(pubKey)
+          else syncWith(pubKey).catch(() => tell(pubKey))
+        }, Math.min(ASK_MS, Math.max(0, peer.askedAt + ASK_MS - Date.now())))
+        peer.askTimer.unref?.()
+      }
+
+      if (typeof peerNode.on === 'function') peerNode.on('peer:connect', handleConnect)
+      else ctx.registry.onPeerConnect?.(handleConnect)
+
+      /**
+       * Wait until every known peer has confirmed the revocations, or one
+       * attempt to tell it has failed. An admin identity that another node
+       * signs with (`signsOn`) stays in `unconfirmed` unless it is a peer too
+       * and confirms.
+       * @returns {Promise<{confirmed: string[], unconfirmed: Array<{peer: string, reason: string, hasAccess: boolean, signsOn?: string}>}>}
+       */
+      async function revocationsConfirmed() {
+        const known = [...knownPeers()]
+        let timer
+        await Promise.race([
+          Promise.all(known.map((pubKey) => tell(pubKey))),
+          new Promise((resolve) => { timer = setTimeout(resolve, CONFIRM_MS) }),
+        ])
+        clearTimeout(timer)
+        const { grants } = grantLog.effective()
+        const unconfirmed = known.filter(isBehind).map((peer) => {
+          const entry = { peer, reason: peers.get(peer)?.reason ?? 'it has not answered yet', hasAccess: grants[peer] !== undefined }
+          // Perhaps it is an identity only and no peer. That cannot be known here: it may be the pod id of a second device.
+          const signsOn = grantLog.isOwn(peer) ? peerNode.podId : spokenFor.get(peer)
+          if (signsOn === undefined || peers.get(peer)?.answers === true) return entry
+          return { ...entry, signsOn, reason: `'${signsOn}' signs with this identity. If it is the pod id of another node too, that one was not told` }
+        })
+        return { confirmed: known.filter((peer) => !isBehind(peer)), unconfirmed }
       }
 
       const api = {
         resource,
-        grant: (pubKey, actions, opts) => grantLog.grant(pubKey, actions, opts),
-        revoke: (pubKey, actions, opts) => grantLog.revoke(pubKey, actions, opts),
+        /** Sends nothing to `pubKey`: call `syncWith()`. Peers that know of an earlier revocation are told that it is over. */
+        grant: async (pubKey, actions, opts) => {
+          const before = grantLog.newsSeq
+          await grantLog.grant(pubKey, actions, opts)
+          if (grantLog.newsSeq > before) tellAll()
+        },
+        /** Resolves when it is in effect here. Every known peer is told in the background: see `revocationsConfirmed()`. */
+        revoke: async (pubKey, actions, opts) => {
+          try { await grantLog.revoke(pubKey, actions, opts) } finally { tellAll() }
+        },
+        revocationsConfirmed,
         bootstrapAdmin: (pubKey) => grantLog.bootstrapAdmin(pubKey),
         syncWith,
         effective: () => grantLog.effective(),
@@ -985,9 +1932,18 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
       }
 
       if (typeof onReady === 'function') onReady(api)
+      grantLog.ready().then(() => { if (!closed) for (const pubKey of whomToAsk()) ask(pubKey) }, () => {})
 
       return () => {
+        closed = true
         unsubscribe()
+        peerNode.off?.('peer:connect', handleConnect)
+        for (const peer of peers.values()) {
+          clearTimeout(peer.timer)
+          clearTimeout(peer.newsTimer)
+          clearTimeout(peer.askTimer)
+          for (const settle of [...peer.waiting.values()]) settle(null)
+        }
       }
     },
   }

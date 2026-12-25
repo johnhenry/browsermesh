@@ -118,9 +118,10 @@
  *      (d) immediately syncs the CURRENT manifest snapshot to them too, so
  *          pre-existing keys are visible immediately rather than only
  *          becoming visible on the NEXT write.
- *    `revoke()` mirrors this for the negative case (`unwatch()` after the
- *    revoke record propagates) -- though note this is a bandwidth/hygiene
- *    cleanup, not itself a security boundary: the actual content-access
+ *    `revoke()` counts here at once, and a peer that loses `read` (by any
+ *    admin's revocation) is sent no more of the manifest from then on. Every
+ *    peer the bucket knows is then told, and the result names those that have
+ *    not confirmed it. The content-access
  *    security boundary is `chunk-replication.mjs`'s own per-request
  *    `checkAccess()` gate on `read`/`write`, independent of whether a
  *    manifest broadcast is still being sent.
@@ -415,7 +416,7 @@ export class CloudStorage {
   /** Keeps `grant()`/`revoke()` in call order while a `grant()` waits for the key. */
   #grantOrder = createCallOrder()
 
-  /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, effective: Function, founder: Function, claimFounder: Function, ready: Function, toJSON: Function}} set synchronously during construction */
+  /** @type {{resource: string, grant: Function, revoke: Function, bootstrapAdmin: Function, syncWith: Function, revocationsConfirmed: Function, effective: Function, founder: Function, claimFounder: Function, ready: Function, toJSON: Function}} set synchronously during construction */
   #grantLogApi
 
   /** @type {{resource: string, handleGrantChange: Function, requestKey: Function, localEncryptionPublicKey: Function}} */
@@ -574,7 +575,11 @@ export class CloudStorage {
           return this.#backend.saveFounder(podId, { replace })
         },
       },
-      onGrantChange: keyDistHandle.api.handleGrantChange,
+      onGrantChange: (change) => {
+        // Stop sending it the list, also if another admin took it away. It may keep `read` and lose something else.
+        if (change.removed.length > 0 && !change.after.has(`${this.#resource}:read`)) this.#manifestSyncApi?.unwatch(change.pubKey)
+        keyDistHandle.api.handleGrantChange(change)
+      },
       onReady: (api) => { grantLogApi = api },
       onLog: this.#onLog,
     }))
@@ -1054,6 +1059,8 @@ export class CloudStorage {
    * @param {string|string[]} scopes
    * @returns {Promise<void>}
    * @throws {Error} `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` if the bucket key was not delivered in time.
+   * @throws {Error} `code: 'GRANT_LOG_NOT_CONFIRMED'` if the peer has answered before and does not confirm the grant, for
+   *   example because its store is closed. The grant is made here; call `grant()` again when the store is open.
    */
   async grant(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]
@@ -1071,6 +1078,9 @@ export class CloudStorage {
     // has no key yet, so create it now, before the grant leaves.
     await this.#backend.exportKeyRaw()
     await this.#grantLogApi.syncWith(pubKey)
+    // It may have been revoked meanwhile, here or by another admin.
+    const isGranted = () => this.#grantLogApi.effective().grants[pubKey] !== undefined
+    if (!isGranted()) return
     this.#manifestSyncApi.watch(pubKey)
     // KNOWN RACE, worked around here rather than ignored: the recipient's
     // GrantLog.mergeRemote() (crypto signature verification, genuinely
@@ -1090,6 +1100,7 @@ export class CloudStorage {
     // without needing an acknowledgement protocol this phase doesn't have.
     for (const delayMs of [0, 20, 150]) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+      if (!isGranted()) return
       try {
         await this.#manifestSyncApi.syncWith(pubKey, { missingOnly: delayMs > 0 })
       } catch (err) {
@@ -1108,13 +1119,18 @@ export class CloudStorage {
    * key (or plaintext) already delivered to them before the revoke.
    * @param {string} pubKey
    * @param {string|string[]} scopes
-   * @returns {Promise<void>}
+   * @returns {Promise<{confirmed: string[], unconfirmed: Array<{peer: string, reason: string, hasAccess: boolean, signsOn?: string}>}>}
+   *   Which peers have confirmed that they know every revocation so far, and
+   *   which have not, with the reason. A peer in `unconfirmed` may still serve
+   *   `pubKey` what it holds. It is told again until it confirms, and when it
+   *   connects, as long as this instance is open. Resolves when each connected
+   *   peer has answered, after 10 seconds at the latest.
+   * @throws {Error} Only if nothing was revoked.
    */
   async revoke(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]
-    await this.#grantOrder(() => this.#grantLogApi.revoke(pubKey, list), true)
-    await this.#grantLogApi.syncWith(pubKey)
-    this.#manifestSyncApi.unwatch(pubKey)
+    await this.#grantOrder(() => this.#grantLogApi.revoke(pubKey, list), true) // `onGrantChange` above stops the list
+    return this.#grantLogApi.revocationsConfirmed()
   }
 
   /**
