@@ -1434,7 +1434,7 @@ describe('CloudStorage: what is too large leaves the store usable', () => {
     const s = await store(t, dbName)
     await assert.rejects(s.get('huge'), /larger than/)
     assert.equal((await s.stat('huge')).size, 15e6)
-    await assert.rejects(s.delete('k'.repeat(17e6)))
+    await assert.rejects(s.delete('k'.repeat(17e6)), { code: 'CLOUD_STORAGE_TOO_LARGE' })
     await s.put('ok', 'fine')
     assert.equal(dec.decode(await s.get('ok')), 'fine')
   })

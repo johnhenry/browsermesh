@@ -670,9 +670,15 @@ export class CloudStorage {
    */
   #sendCommand(cmd) {
     const run = async () => {
+      const message = new TextEncoder().encode(JSON.stringify(cmd))
+      if (message.length > DEFAULT_MAX_MESSAGE_BYTES) {
+        // The backend would answer with an error and close the socket.
+        throw Object.assign(new Error(`CloudStorage.${cmd.op}: the key is too large (${message.length} bytes as JSON, and at most ${DEFAULT_MAX_MESSAGE_BYTES})`),
+          { code: 'CLOUD_STORAGE_TOO_LARGE' })
+      }
       const socket = await this.#ensureSocket()
       try {
-        await socket.write(new TextEncoder().encode(JSON.stringify(cmd)))
+        await socket.write(message)
         const msg = await readJsonMessage(socket)
         if (msg.eof) {
           throw new Error('CloudStorage: local backend socket closed unexpectedly')
