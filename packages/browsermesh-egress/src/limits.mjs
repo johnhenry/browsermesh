@@ -78,7 +78,7 @@ export const EGRESS_LIMIT_DEFAULTS = Object.freeze({
   /** Wisp: open sessions of one consumer (each is one stream pair carrying many Wisp streams). */
   maxWispSessionsPerConsumer: 2,
   /** Wisp: DATA frames granted to each TCP stream before the next CONTINUE (client to destination). */
-  wispBufferFrames: 32,
+  wispBufferFrames: 128,
   /** Wisp: bytes of one Wisp frame on the session's streams (the 4-byte length prefix not counted). */
   maxWispFrameBytes: 65536,
   /** Wisp: bytes queued for destinations, every stream of a session together, before the provider stops reading the session. */

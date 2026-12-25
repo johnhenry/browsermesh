@@ -190,7 +190,7 @@ describe('floods', () => {
   })
 
   it('the bound is the same on a stream that has carried a thousand frames when its destination stops', async () => {
-    const s = serve()
+    const s = serve({ session: { bufferFrames: 32 } })
     const socket = await s.open()
     for (let i = 0; i < 1000; i++) { s.send(encodeData(1, new Uint8Array(1))); await settle(1) }
     assert.equal(socket.written.length, 1000)
@@ -207,7 +207,7 @@ describe('floods', () => {
   })
 
   it('a client that follows CONTINUE is never closed for it: fast destination, frames on the way, then a pause', async (t) => {
-    for (const bufferFrames of [1, 2, 3, 32]) {
+    for (const bufferFrames of [1, 2, 3, 32, 128]) {
       for (const latency of [0, 1, 5, 40]) {
         const s = serve({ session: { bufferFrames } })
         t.after(() => s.leave())

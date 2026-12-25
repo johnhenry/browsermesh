@@ -114,7 +114,7 @@ From the top down, one direction at a time.
 
 **Client to provider (the page uploads).**
 
-1. **Wisp CONTINUE, per Wisp stream.** The provider grants each TCP stream `bufferFrames` DATA frames (32 by default, sent in
+1. **Wisp CONTINUE, per Wisp stream.** The provider grants each TCP stream `bufferFrames` DATA frames (128 by default, sent in
    the `wisp` answer and in the session's first CONTINUE). It counts a frame consumed when the destination socket's write
    completes, and sends the next CONTINUE once half the grant is consumed. A destination that stops reading therefore stops
    that one Wisp stream within one grant, without stalling the others. A client that sends past its grant gets the stream closed
@@ -214,7 +214,7 @@ operator's `deny`, the blocked ports, the address guard and the budgets apply. S
 - **With the existing limits:** each Wisp stream is also a connection for egress's budgets (`maxConnectionsPerConsumer`,
   `maxConnections`, `connectRate`, `maxBytesPerConsumer`, and `maxBytesPerConnection` and `maxDurationMs` per stream). So a peer's
   open Wisp streams are at most `min(perClient, maxConnectionsPerConsumer)`, and Wisp opens no hole in a budget. New limits:
-  `maxWispSessionsPerConsumer` (2), `wispBufferFrames` (32), `maxWispFrameBytes` (65536), `maxWispQueuedBytes` (8 MiB).
+  `maxWispSessionsPerConsumer` (2), `wispBufferFrames` (128), `maxWispFrameBytes` (65536), `maxWispQueuedBytes` (8 MiB).
 - **Validation:** a block that does not validate against #364's `streamRules` (an unknown field, a who-field, a zero cap, a bad
   range) refuses the file at start, as an unknown key does today. Egress's own parser says why, as it is
   what a page can load, and the core's parser reads the rules a session runs under; both run `spec/relay-policy.vectors.json`'s `streamRules` vectors from the `@johnhenry/wsh` dev dependency.
@@ -326,6 +326,6 @@ Settled by the approval on #488 and the implementation; the egress README has th
 4. **Wisp streams count against egress's existing budgets** (this design), or only against the Wisp caps?
 5. **`caps.total` in a grant block:** refused (this design) or ignored with a warning? (The same question is #364's open
    question 6.)
-6. **Defaults:** `maxWispSessionsPerConsumer` 2, `wispBufferFrames` 32, `maxWispFrameBytes` 64 KiB, `maxWispQueuedBytes` 8 MiB?
+6. **Defaults:** `maxWispSessionsPerConsumer` 2, `wispBufferFrames` 128, `maxWispFrameBytes` 64 KiB, `maxWispQueuedBytes` 8 MiB?
 7. **The older `wisp-client.mjs` / `wisp.mjs` in browsermesh-transport,** whose framing is not the Wisp protocol's: deprecate them,
    fix them to the protocol, or leave them and say so in that package's README?
