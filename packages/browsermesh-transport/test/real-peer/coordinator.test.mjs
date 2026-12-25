@@ -28,8 +28,9 @@ async function waitFor(fn, what, timeoutMs = 20_000) {
   }
 }
 
-/** Two pods. `route(kind, n, deliver)` decides what happens to the n-th message of a kind; by default it is delivered, after `delay` ms. */
-function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1 } = {}) {
+/** Two pods. `route(kind, n, deliver)` decides what happens to the n-th message of a kind; by default it is delivered, after `delay` ms.
+ * `described(me, n, pc)`: the n-th peer connection of a pod has its remote description. */
+function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1, described } = {}) {
   const listeners = { [LO]: {}, [HI]: {} }
   const counts = {}
   const pod = (me) => {
@@ -52,6 +53,10 @@ function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1 } = {}) {
     class PC extends ndc.RTCPeerConnection {
       constructor(config) { super(config); this.over = false; pcs.push(this) }
       close() { this.over = true; super.close() }
+      async setRemoteDescription(description) {
+        await super.setRemoteDescription(description)
+        described?.(me, pcs.indexOf(this) + 1, this)
+      }
     }
     const coord = new HandshakeCoordinator({
       localPodId: me, signalingClient, iceServers: [], transportFactory: new TransportFactory({ _RTCPeerConnection: PC }),
@@ -100,6 +105,31 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
       assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1])
     })
   }
+
+  for (const [dialler, other] of [['lo', HI], ['hi', LO]]) {
+    for (const both of [false, true]) {
+      it(`the first connection closes by itself after the answer (${both ? 'both sides notice' : 'the answering side does not notice'}): a dial from ${dialler} connects all the same (#570)`, async () => {
+        const p = pair({
+          described: (me, n, pc) => {
+            if (me !== LO || n !== 1) return
+            ndc.RTCPeerConnection.prototype.close.call(pc) // as if by itself: nothing in the transport has called it
+            if (both) ndc.RTCPeerConnection.prototype.close.call(p.hi.pcs[0])
+          },
+        })
+        await p[dialler].coord.connectToPeer(other, { timeout: 10_000 })
+        await talk(p)
+        assert.equal(p.lo.pcs.length, 2)
+        await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
+      })
+    }
+  }
+
+  it('only the answering side loses the first connection, and it dials: the dial connects all the same (#570)', async () => {
+    const p = pair({ described: (me, n, pc) => { if (me === HI && n === 1) setTimeout(() => ndc.RTCPeerConnection.prototype.close.call(pc), 0) } })
+    await p.hi.coord.connectToPeer(LO, { timeout: 15_000 })
+    await talk(p)
+    await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
+  })
 
   it('the side that answers knows how long ICE took (#572)', async () => {
     const p = pair()
