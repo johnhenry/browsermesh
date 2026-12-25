@@ -563,6 +563,9 @@ const BULK_CHANNEL_OPTIONS = Object.freeze({ ordered: false });
 /** How long a connection that got a second, different answer still has to open. */
 const SECOND_ANSWER_MS = 2000;
 
+/** A connection that ends within this time after the remote description was there did so by itself: without a route, ICE tries for longer. */
+const CLOSED_EARLY_MS = 3000;
+
 /**
  * WebRTC data channel transport.
  *
@@ -622,6 +625,9 @@ export class WebRTCTransport {
 
   /** Whether the remote description is set. */
   #remoteDescribed = false;
+
+  /** When the remote description came, for #closedEarly(). @type {number|null} */
+  #describedAt = null;
 
   /** Rejects the handshakes under way, see #unlessClosed(). @type {Set<Function>} */
   #abortHandshake = new Set();
@@ -746,8 +752,11 @@ export class WebRTCTransport {
         resolve();
       }, (err) => {
         this.#abortHandshake.delete(reject);
-        reject(err);
-        if (this.#isCurrent(pc)) this.#shutDown('failed');
+        if (!this.#isCurrent(pc)) return reject(err);
+        // An RTCPeerConnection that has just closed by itself may refuse the answer before it says so.
+        const code = this.#closedEarly();
+        reject(code ? Object.assign(new Error(`WebRTC connection to ${this.#remotePodId} closed before the data channel opened: ${err?.message ?? err}`, { cause: err }), { code }) : err);
+        this.#shutDown('failed');
       });
     });
   }
@@ -780,7 +789,13 @@ export class WebRTCTransport {
     const is = this.#pc.connectionState;
     if (is !== 'failed' && is !== 'closed') return;
     if (this.#state === 'closed' || this.#state === 'closing') return;
-    this.#shutDown(is);
+    this.#shutDown(is, false, this.#closedEarly());
+  }
+
+  /** The `code` for a connection that closed or failed by itself soon after the remote description was there, else `undefined`. */
+  #closedEarly() {
+    if (!['closed', 'failed'].includes(this.#pc.connectionState) || this.#describedAt === null) return undefined;
+    return Date.now() - this.#describedAt < CLOSED_EARLY_MS ? 'WEBRTC_CLOSED_EARLY' : undefined;
   }
 
   /**
@@ -823,6 +838,7 @@ export class WebRTCTransport {
   }
 
   async #setRemoteDescription(pc, description) {
+    this.#describedAt = Date.now();
     await pc.setRemoteDescription(description);
     if (this.#pc !== pc) return;
     this.#remoteDescribed = true;
@@ -847,6 +863,7 @@ export class WebRTCTransport {
   async #offer() {
     this.#heldCandidates = [];
     this.#remoteDescribed = false;
+    this.#describedAt = null;
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
     // Listen for local ICE candidates
@@ -944,6 +961,7 @@ export class WebRTCTransport {
   async #answer(offer) {
     this.#heldCandidates = [];
     this.#remoteDescribed = false;
+    this.#describedAt = null;
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
     // Mirror connect()'s wiring, which this answerer path was missing

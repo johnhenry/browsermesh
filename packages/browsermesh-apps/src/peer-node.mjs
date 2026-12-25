@@ -222,6 +222,7 @@ export class PeerNode {
       this.#registry.disconnectAll()
 
       // Clear all sessions
+      for (const session of this.#sessions.values()) session.state = 'removed'
       this.#sessions.clear()
 
       // Log shutdown to audit chain
@@ -313,6 +314,7 @@ export class PeerNode {
     // Remove any sessions associated with this peer
     for (const [sessionId, session] of this.#sessions) {
       if (session.pubKey === pubKey) {
+        session.state = 'removed' // the transport stays open
         this.#sessions.delete(sessionId)
       }
     }
@@ -437,9 +439,20 @@ export class PeerNode {
    * `webrtc-negotiator.mjs`'s `onIncomingConnection` hook), not directly by
    * application code.
    *
+   * **Who the peer is.** This method takes `pubKey` as given and proves
+   * nothing. To get a peer that has proven its key, use `createMeshNode()`:
+   * its WebRTC negotiator lets both sides sign for the connection, and closes
+   * it if the proof is missing or wrong (unless `webrtcAllowUnboundPeers` is
+   * set). A bare `WebRTCTransport` from
+   * `HandshakeCoordinator` has no such proof. `pubKey` is then only the id
+   * that the signalling server gives for the peer, and every message is
+   * delivered under it. Pass one in only if you trust that server to check
+   * ids, or check the peer yourself first.
+   *
    * @param {string} pubKey - Remote peer's fingerprint / public key hash
    * @param {object} transportInstance - An already-open MeshTransport-shaped
-   *   object: must implement `send(data)`, should implement `onMessage(cb)`.
+   *   object: must implement `send(data)`, should implement `onMessage(cb)`,
+   *   `onClose(cb)` and `onError(cb)`, or `on(event, cb)` as `WebRTCTransport` does.
    * @param {string} transportType - e.g. `'webrtc'`
    * @param {object} [opts]
    * @param {string} [opts.connectionId] - Which of possibly-several
@@ -523,14 +536,24 @@ export class PeerNode {
     }
     this.#sessions.set(sessionId, session)
 
-    if (transportInstance && typeof transportInstance.onMessage === 'function') {
-      transportInstance.onMessage((data) => {
-        for (const cb of this.#dataListeners) {
-          try { cb(pubKey, data, { sessionId, transport: transportType, connectionId }) }
-          catch (err) { this.#onLog('peer-node:data-listener-error', { error: err?.message || String(err) }) }
-        }
-      })
+    // A `WebRTCTransport` or `WebSocketTransport` used without an adapter (for example from `HandshakeCoordinator`) has `on(event, cb)`
+    // instead of `onMessage()`, `onClose()` and `onError()`.
+    const bare = typeof transportInstance?.on === 'function' && !['onMessage', 'onClose', 'onError'].some((m) => typeof transportInstance[m] === 'function')
+    const listen = (method, event, cb) => {
+      if (typeof transportInstance?.[method] === 'function') transportInstance[method](cb)
+      else if (bare) transportInstance.on(event, cb)
     }
+
+    // The listeners stay on the transport when the session ends, so each looks at the session first: the transport may still
+    // deliver something, or be adopted again as a new session with listeners of its own. A close is announced once also for a
+    // session that this node ended before its transport closed (`'removed'`): a channel link to the peer ends with it.
+    listen('onMessage', 'message', (data) => {
+      if (session.state !== 'active') return
+      for (const cb of this.#dataListeners) {
+        try { cb(pubKey, data, { sessionId, transport: transportType, connectionId }) }
+        catch (err) { this.#onLog('peer-node:data-listener-error', { error: err?.message || String(err) }) }
+      }
+    })
 
     // Bonus wiring for issue #110: surface a transport's own native
     // close/error signal (e.g. WebRTC's connectionState -- see
@@ -544,24 +567,22 @@ export class PeerNode {
     // transport reporting itself dead had no path to PeerNode at all.
     // mesh-keepalive.mjs (issue #110) listens for these as a stronger,
     // immediate complement to its own ping/pong liveness probing.
-    if (transportInstance && typeof transportInstance.onClose === 'function') {
-      transportInstance.onClose(() => {
-        // A session lives as long as its transport: once a transport that is finished (`state` is `'closed'`: a WebRTC
-        // connection that closed does not come back) says it closed, the session is no longer active (`hasActiveSession`
-        // and `sendTo` stop counting it). A transport that reports a drop and then redials itself (a wsh link) is not
-        // finished, and neither is one that does not say: its session stays, as before.
-        if (session.state === 'active' && transportInstance.state === 'closed') {
-          session.state = 'closed'
-          this.#sessions.delete(sessionId)
-        }
-        this.#emit('peer:transport-close', { pubKey, sessionId, transport: transportType })
-      })
-    }
-    if (transportInstance && typeof transportInstance.onError === 'function') {
-      transportInstance.onError((err) => {
-        this.#emit('peer:transport-error', { pubKey, sessionId, transport: transportType, error: err?.message || String(err) })
-      })
-    }
+    listen('onClose', 'close', () => {
+      if (session.state === 'closed') return
+      // A session lives as long as its transport: once a transport that is finished (`state` is `'closed'`: a WebRTC
+      // connection that closed does not come back) says it closed, the session is no longer active (`hasActiveSession`
+      // and `sendTo` stop counting it). A transport that reports a drop and then redials itself (a wsh link) is not
+      // finished, and neither is one that does not say: its session stays, as before.
+      if (transportInstance.state === 'closed') {
+        session.state = 'closed'
+        this.#sessions.delete(sessionId)
+      }
+      this.#emit('peer:transport-close', { pubKey, sessionId, transport: transportType })
+    })
+    listen('onError', 'error', (err) => {
+      if (session.state !== 'active') return
+      this.#emit('peer:transport-error', { pubKey, sessionId, transport: transportType, error: err?.message || String(err) })
+    })
 
     return session
   }
@@ -776,7 +797,7 @@ export class PeerNode {
             // Swallow close errors
           }
         }
-        session.state = 'closed'
+        if (session.state === 'active') session.state = 'removed' // it says later that it has closed
         this.#sessions.delete(sessionId)
         this.#onLog('peer-node:session:closed', { sessionId, pubKey })
       }
@@ -899,9 +920,9 @@ export class PeerNode {
    *     reports itself closed via its own onClose() (duck-typed against
    *     MeshTransport -- e.g. WebRTC's connectionState going
    *     failed/disconnected/closed). Payload: `{pubKey, sessionId, transport}`.
-   *     Only fires for transports that implement onClose(); a no-op for
-   *     those that don't. See issue #110.
-   *   - 'peer:transport-error' — same, for onError(). Payload:
+   *     Only fires for transports that implement onClose() or
+   *     on('close'); a no-op for those that don't. See issue #110.
+   *   - 'peer:transport-error' — same, for onError() or on('error'). Payload:
    *     `{pubKey, sessionId, transport, error}`.
    *   - 'peer:binding-failed' — a transport connection was closed because the
    *     peer did not prove the identity it claimed.
