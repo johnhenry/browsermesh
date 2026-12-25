@@ -1098,6 +1098,12 @@ const VERIFIED_ANSWER_MS = 3000
 /** `code` of the error with which a WebRTCTransport gives up because the answer it uses was probably not for its offer. */
 const TWO_ANSWERS = 'WEBRTC_TWO_ANSWERS'
 
+/** The longest pause before a dial offers again, from the second time on. Random, as two tabs with the same id would else offer in step and each get the other's answer. */
+const OFFER_AGAIN_PAUSE_MS = 3000
+
+/** How often a pause looks whether signalling is still there. A signalling client does not have to tell when it closes. */
+const PAUSE_CHECK_MS = 100
+
 /** How long an offer (or a request for one) that came while connected is remembered, for a connection that turns out to be closing. */
 const REMEMBER_MS = 5000
 
@@ -1213,6 +1219,9 @@ export class HandshakeCoordinator {
   /** @type {'all'|'relay'|undefined} Default iceTransportPolicy */
   #iceTransportPolicy
 
+  /** @type {() => number} */
+  #random
+
   /**
    * @param {object} opts
    * @param {string} opts.localPodId - Local pod identifier
@@ -1226,8 +1235,9 @@ export class HandshakeCoordinator {
    *   `iceTransportPolicy` for those transports ('relay' = TURN-only, which
    *   needs a `turn:`/`turns:` entry in `iceServers`). A per-call value
    *   overrides it.
+   * @param {() => number} [opts._random] - Injectable `Math.random`
    */
-  constructor({ localPodId, signalingClient, transportFactory, onLog, iceServers, iceTransportPolicy } = {}) {
+  constructor({ localPodId, signalingClient, transportFactory, onLog, iceServers, iceTransportPolicy, _random } = {}) {
     if (!localPodId || typeof localPodId !== 'string') {
       throw new Error('localPodId is required and must be a non-empty string')
     }
@@ -1237,6 +1247,7 @@ export class HandshakeCoordinator {
     this.#onLog = onLog || (() => {})
     this.#iceServers = iceServers || null
     this.#iceTransportPolicy = iceTransportPolicy
+    this.#random = _random || Math.random
 
     // Wire incoming offer events from signaling client
     if (this.#signalingClient) {
@@ -1370,7 +1381,7 @@ export class HandshakeCoordinator {
     }
     entry.promise = (async () => {
       let attempt = offerOnce(timeout)
-      while (true) {
+      for (let again = 0; ; again++) {
         try {
           const transport = await attempt
           return this.#connected(remotePodId, entry, transport, `Connected to ${remotePodId} via ${transport.type}`)
@@ -1380,11 +1391,19 @@ export class HandshakeCoordinator {
           const left = deadline - Date.now()
           if (err?.code !== TWO_ANSWERS || left <= 0 || this.#signalingClient.connected === false) throw err
           // The close of that transport has just taken this entry out. If somebody has dialled since, that dial goes on instead.
-          if (this.#peerConnections.has(remotePodId)) throw err
+          const newer = this.#peerConnections.get(remotePodId)
+          if (newer) return within(newer.promise, left)
           this.#onLog(2, `Offering to ${remotePodId} again: the answer was not for our offer`)
           Object.assign(entry, { transport: null, answered: false })
           this.#peerConnections.set(remotePodId, entry)
-          attempt = within(offerOnce(left), left).catch((e) => {
+          const pause = again === 0 ? 0 : Math.min(left, this.#random() * OFFER_AGAIN_PAUSE_MS)
+          for (const until = Date.now() + pause; Date.now() < until;) {
+            await sleep(Math.min(PAUSE_CHECK_MS, until - Date.now()))
+            if (this.#signalingClient.connected === false) throw err
+          }
+          const rest = deadline - Date.now()
+          if (rest <= 0) throw err
+          attempt = within(offerOnce(rest), rest).catch((e) => {
             if (entry.transport) closeQuietly(entry.transport)
             throw e
           })

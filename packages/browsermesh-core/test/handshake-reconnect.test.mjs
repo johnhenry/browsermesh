@@ -15,7 +15,7 @@ const flush = async () => { for (let i = 0; i < 50; i++) await null }
 afterEach(() => mock.timers.reset())
 
 /** Two pods, and signalling that delivers at once. `drop(kind, n)` loses the n-th message of a kind. */
-function world({ drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS' } = {}) {
+function world({ drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS', random } = {}) {
   const pods = {}
   const counts = {}
   const sent = []
@@ -89,7 +89,7 @@ function world({ drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS' 
       async negotiate(_me, other) { return new Transport(me, other) },
       async create(_type, { remotePodId }) { return new Transport(me, remotePodId) },
     }
-    const coord = new HandshakeCoordinator({ localPodId: me, signalingClient, transportFactory })
+    const coord = new HandshakeCoordinator({ localPodId: me, signalingClient, transportFactory, _random: random })
     const accepted = []
     const self = { refuse: () => false }
     coord.onIncomingConnection(({ remotePodId, offer }) => {
@@ -577,5 +577,66 @@ describe('HandshakeCoordinator: the first answer belongs to another offer (#574)
     await flush()
     await assert.rejects(dial, /timeout/)
     assert.deepEqual([w.lo.made.length, w.lo.live().length], [2, 0])
+  })
+
+  /** Every offer gets two wrong answers, so that each attempt ends 2 s after it began. */
+  const never = async (random, dialOpts) => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const w = world({ drop: (kind, n) => kind === 'answer' && n < 0, random })
+    w.hi.refuse = () => true
+    const offers = []
+    const from = Date.now()
+    const answerWrongly = () => { offers.push(Date.now() - from); queueMicrotask(() => { wrong(w); wrong(w) }) }
+    w.hi.signalingClient.onOffer(answerWrongly)
+    const dial = w.lo.coord.connectToPeer(HI, dialOpts)
+    let ended = null
+    dial.catch((e) => { ended = { at: Date.now() - from, message: e.message } })
+    await flush()
+    const run = async (ms) => { for (let i = 0; i < ms / 50; i++) { mock.timers.tick(50); await flush() } }
+    return { w, offers, run, ended: () => ended }
+  }
+
+  it('from the second new offer on there is a random pause of up to 3 s before it', async () => {
+    const values = [0.5, 0.1, 0]
+    const { offers, run } = await never(() => values.shift() ?? 0)
+    await run(9900)
+    assert.deepEqual(offers, [0, 2000, 5500, 7800, 9800])
+  })
+
+  it('two tabs that would offer in step do not, with different random values', async () => {
+    const a = await never(() => 0.9)
+    await a.run(6900)
+    mock.timers.reset()
+    const b = await never(() => 0.2)
+    await b.run(6900)
+    assert.deepEqual([a.offers, b.offers], [[0, 2000, 6700], [0, 2000, 4600]])
+  })
+
+  it('the pause ends with the timeout of the dial, and soon after signalling closes', async () => {
+    const a = await never(() => 0.99, { timeout: 5000 })
+    await a.run(6000)
+    assert.deepEqual([a.offers, a.ended().at], [[0, 2000], 5000])
+    assert.match(a.ended().message, /two different answers/)
+    mock.timers.reset()
+    const b = await never(() => 0.99)
+    await b.run(4500)
+    assert.equal(b.ended(), null)
+    b.w.lo.signalingClient.connected = false
+    await b.run(100)
+    assert.ok(b.ended().at <= 4600)
+    await b.run(5000)
+    assert.deepEqual([b.offers, b.w.lo.live().length], [[0, 2000], 0])
+  })
+
+  it('a newer dial that began when the first one gave up: both get its connection', async () => {
+    const { w, dial } = await held()
+    let newer
+    w.lo.made[0].on('close', () => { newer = w.lo.coord.connectToPeer(HI) })
+    mock.timers.tick(2000)
+    await flush()
+    mock.timers.tick(1000)
+    await flush()
+    assert.equal(await dial, await newer)
+    assert.deepEqual([w.lo.made.length, w.lo.connected.length, w.lo.live().length], [2, 1, 1])
   })
 })
