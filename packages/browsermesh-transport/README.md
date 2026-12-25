@@ -95,6 +95,16 @@ parses it (`@johnhenry/browsermesh-apps`' `ctx.onIncomingData()` does). A custom
 `WebRTCTransport.send(data, { channel })` takes `'control'` (default) or
 `'bulk'` and falls back to control when the bulk channel is not open.
 
+### One transport, one connection
+
+`connect()` and `handleOffer()` resolve when the data channel is open. When a step fails (the signaler throws, the answer cannot be used
+or does not come, the connection closes), they reject, the connection is closed and `close` fires; `connect()` can then be called again,
+also in the `close` handler.
+
+`handleOffer()` on a transport that is connecting or connected is refused, and the connection it has is left alone. When two pods offer to
+each other at the same time (glare), choosing one of the offers is not the transport's job: `HandshakeCoordinator` in
+`@johnhenry/browsermesh-core` does it, and gives each negotiation its own transport.
+
 ## Holding a stream peer to the rules (opt-in)
 
 `StreamMultiplexer` hands every inbound frame to its stream as it arrives and,

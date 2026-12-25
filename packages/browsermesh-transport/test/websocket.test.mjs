@@ -961,7 +961,7 @@ describe('WebRTCTransport', () => {
     assert.deepEqual(sentIce[0].candidate, { candidate: 'local-cand', sdpMid: '0' });
   });
 
-  it('handleOffer (answerer) does not double-register ICE listeners when the same transport is reused for a second offer', async () => {
+  it('a second handleOffer (answerer) on the same transport is refused and does not double-register ICE listeners', async () => {
     rtc = createRTC();
     const offer = { type: 'offer', sdp: 'mock-offer-sdp' };
     const p1 = rtc.handleOffer(offer);
@@ -974,18 +974,10 @@ describe('WebRTCTransport', () => {
     const firstPC = lastPC;
     const candidates = [];
     rtc.on('ice-candidate', (c) => { candidates.push(c); });
-
-    // A second offer on the same transport instance reuses this.#pc (it is
-    // only constructed `if (!this.#pc)`) -- the ICE listeners must not be
-    // attached a second time, or a single local candidate would be relayed
-    // (and the 'ice-candidate' event fired) more than once. Listener
-    // (re-)registration happens synchronously before handleOffer()'s first
-    // await, so there is no need to wait for (or complete) the second
-    // handshake to observe it.
-    rtc.handleOffer(offer).catch(() => {});
+    await assert.rejects(rtc.handleOffer(offer), /already connected/);
+    assert.equal(lastPC, firstPC);
     firstPC._fire('icecandidate', { candidate: { candidate: 'local-cand-2', sdpMid: '0' } });
-
-    assert.equal(candidates.length, 1, 'listener must be registered exactly once even after a second handleOffer() call');
+    assert.equal(candidates.length, 1, 'a local candidate is relayed once');
   });
 
   // -- send() ---
