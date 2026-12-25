@@ -55,7 +55,7 @@
     "@johnhenry/browsermesh-pod": "^0.6.1",
     "@johnhenry/browsermesh-primitives": "^0.8.2",
     "@johnhenry/browsermesh-transport": "^0.14.0",
-    "node-datachannel": "^0.33.4"
+    "node-datachannel": "^0.33.7"
   },
   "devDependencies": {
     "@johnhenry/browsermesh-apps": "^0.31.0"

@@ -545,6 +545,9 @@ const CONTROL_CHANNEL_LABEL = 'mesh';
  */
 const BULK_CHANNEL_LABEL = 'mesh-bulk';
 
+/** Candidates a WebRTCTransport holds until the remote description is set; the rest are dropped. */
+const MAX_HELD_CANDIDATES = 64;
+
 /**
  * `ordered: false`, still fully reliable (no `maxRetransmits`/
  * `maxPacketLifeTime`). Justified by the host application's chunk reassembly
@@ -610,6 +613,18 @@ export class WebRTCTransport {
    * @type {Function[]}
    */
   #signalerOffs = [];
+
+  /** Candidates of the remote peer that came before its description. */
+  #heldCandidates = [];
+
+  /** Whether the remote description is set. */
+  #remoteDescribed = false;
+
+  /** Rejects the handshakes under way, see #unlessClosed(). @type {Set<Function>} */
+  #abortHandshake = new Set();
+
+  /** Runs while connect() waits for the answer. */
+  #answerTimer = null;
 
   /** @type {{ messagesSent: number, messagesReceived: number, bytesIn: number, bytesOut: number, iceState: string }} */
   #stats = { messagesSent: 0, messagesReceived: 0, bytesIn: 0, bytesOut: 0, iceState: 'new' };
@@ -707,19 +722,98 @@ export class WebRTCTransport {
     }
   }
 
+  /**
+   * Settle with `handshake`, or reject as soon as the connection fails or is
+   * closed. A failed connection never opens its data channel, so without this
+   * the caller would wait for good.
+   * @param {Promise<void>} handshake
+   * @returns {Promise<void>}
+   */
+  #unlessClosed(handshake) {
+    return new Promise((resolve, reject) => {
+      this.#abortHandshake.add(reject);
+      const done = (settle) => (value) => {
+        this.#abortHandshake.delete(reject);
+        settle(value);
+      };
+      handshake.then(done(resolve), done(reject));
+    });
+  }
+
+  /** Reject every handshake that is still under way. */
+  #abort(reason) {
+    const aborts = [...this.#abortHandshake];
+    this.#abortHandshake.clear();
+    clearTimeout(this.#answerTimer);
+    if (!aborts.length) return;
+    const err = new Error(`WebRTC connection to ${this.#remotePodId} ${reason} before the data channel opened`);
+    for (const reject of aborts) reject(err);
+  }
+
+  /** The control channel is open. */
+  #opened() {
+    if (this.#state !== 'connecting') return;
+    this.#state = 'connected';
+    this._fireEvent('open');
+  }
+
+  /** The RTCPeerConnection gave up: `failed` in a browser, often `closed` at once in Node. */
+  #onConnectionState() {
+    this.#stats.iceState = this.#pc.iceConnectionState || 'unknown';
+    const is = this.#pc.connectionState;
+    if (is !== 'failed' && is !== 'closed') return;
+    if (this.#state === 'closed' || this.#state === 'closing') return;
+    this.#state = 'closed';
+    this.#detachSignaler();
+    this._fireEvent('close');
+    this.#abort(is);
+    // This transport does not restart ICE, and a caller whose connect() rejected may never call close().
+    if (is === 'failed') this.#pc.close();
+  }
+
+  /**
+   * Use a candidate of the remote peer. An RTCPeerConnection refuses one that
+   * comes before the remote description, and candidates often overtake it, so
+   * those are held until it is set.
+   */
+  #addRemoteCandidate(candidate) {
+    if (!this.#pc) return;
+    if (!this.#remoteDescribed) {
+      if (this.#heldCandidates.length < MAX_HELD_CANDIDATES) this.#heldCandidates.push(candidate);
+      return;
+    }
+    // The promise must not be dropped: addIceCandidate rejects on a malformed
+    // candidate, and an unhandled rejection ends a Node process by default.
+    // One candidate that cannot be used is not a failed connection.
+    Promise.resolve(this.#pc.addIceCandidate(candidate)).catch((e) => {
+      silentCatch('websocket', 'ignore-rejected-ice-candidate', e);
+    });
+  }
+
+  async #setRemoteDescription(description) {
+    await this.#pc.setRemoteDescription(description);
+    this.#remoteDescribed = true;
+    for (const candidate of this.#heldCandidates.splice(0)) this.#addRemoteCandidate(candidate);
+  }
+
   // -- Public API ------------------------------------------------------------
 
   /**
    * Connect as the offerer: create data channel, SDP offer, and wait
    * for answer + data channel open.
-   * @returns {Promise<void>}
+   * @returns {Promise<void>} Rejects when the connection fails or is closed first.
    */
   async connect() {
     if (this.#state === 'connected' || this.#state === 'connecting') {
       throw new Error('Already connected or connecting');
     }
     this.#state = 'connecting';
+    return this.#unlessClosed(this.#offer());
+  }
 
+  async #offer() {
+    this.#heldCandidates = [];
+    this.#remoteDescribed = false;
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
     // Listen for local ICE candidates
@@ -731,31 +825,12 @@ export class WebRTCTransport {
     });
 
     // Listen for connection state changes
-    this.#pc.addEventListener('connectionstatechange', () => {
-      this.#stats.iceState = this.#pc.iceConnectionState || 'unknown';
-      if (this.#pc.connectionState === 'failed' || this.#pc.connectionState === 'closed') {
-        if (this.#state !== 'closed' && this.#state !== 'closing') {
-          this.#state = 'closed';
-          this.#detachSignaler();
-          this._fireEvent('close');
-        }
-      }
-    });
+    this.#pc.addEventListener('connectionstatechange', () => this.#onConnectionState());
 
     // Set up signaler listeners for remote ICE candidates
     this.#track(this.#signaler.onIceCandidate((data, fromPodId) => {
       if (!this.#isFromRemote(fromPodId)) return;
-      if (this.#pc) {
-        // The promise must not be dropped. addIceCandidate rejects on a
-        // malformed candidate and on one that arrives before the remote
-        // description -- both ordinary on a real signaling channel -- and an
-        // unhandled rejection ends a Node process by default. webrtc.mjs's
-        // addIceCandidate docblock records this being fixed there; this path
-        // still had it.
-        Promise.resolve(this.#pc.addIceCandidate(data.candidate)).catch((e) => {
-          silentCatch('websocket', 'ignore-rejected-ice-candidate', e);
-        });
-      }
+      this.#addRemoteCandidate(data.candidate);
     }));
 
     // Create data channels and offer. A second createDataChannel() call on
@@ -771,54 +846,55 @@ export class WebRTCTransport {
 
     const offer = await this.#pc.createOffer();
     await this.#pc.setLocalDescription(offer);
-    await this.#signaler.sendOffer(this.#remotePodId, offer);
 
-    // Wait for answer from remote
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error('WebRTC answer timeout'));
-      }, 30000);
-
-      // eslint-disable-next-line prefer-const
-      let offAnswer;
-      offAnswer = this.#signaler.onAnswer(async (data, fromPodId) => {
+    // Listen before the offer is sent: the answer may be here before sendOffer() returns.
+    let offAnswer;
+    const answered = new Promise((resolve) => {
+      offAnswer = this.#signaler.onAnswer((data, fromPodId) => {
         // Not ours: another negotiation's answer on the shared signaler.
         if (!this.#isFromRemote(fromPodId)) return;
         // An offer gets one answer; a repeat must not re-apply to a stable pc.
         if (typeof offAnswer === 'function') offAnswer();
-        clearTimeout(timeout);
-        try {
-          await this.#pc.setRemoteDescription(data.answer);
-        } catch (err) {
-          this.#state = 'disconnected';
-          reject(err);
-          return;
-        }
-        // Wait for data channel to open
-        if (this.#dataChannel.readyState === 'open') {
-          this.#state = 'connected';
-          this._fireEvent('open');
-          resolve();
-        } else {
-          const onDCOpen = () => {
-            this.#dataChannel.removeEventListener('open', onDCOpen);
-            this.#state = 'connected';
-            this._fireEvent('open');
-            resolve();
-          };
-          this.#dataChannel.addEventListener('open', onDCOpen);
-        }
+        resolve(data.answer);
       });
       this.#track(offAnswer);
     });
+
+    try {
+      await this.#signaler.sendOffer(this.#remotePodId, offer);
+    } catch (err) {
+      if (typeof offAnswer === 'function') offAnswer();
+      throw err;
+    }
+    if (this.#state === 'closed' || this.#state === 'closing') return;
+
+    const answer = await Promise.race([answered, new Promise((_resolve, reject) => {
+      this.#answerTimer = setTimeout(() => reject(new Error('WebRTC answer timeout')), 30000);
+    })]);
+    clearTimeout(this.#answerTimer);
+    try {
+      await this.#setRemoteDescription(answer);
+    } catch (err) {
+      if (this.#state === 'connecting') this.#state = 'disconnected';
+      throw err;
+    }
+    if (this.#dataChannel.readyState !== 'open') {
+      await new Promise((resolve) => { this.#dataChannel.addEventListener('open', resolve); });
+    }
+    this.#opened();
   }
 
   /**
    * Handle an incoming offer (answerer role).
    * @param {object} offer - SDP offer
-   * @returns {Promise<void>}
+   * @returns {Promise<void>} Resolves when the data channel is open. Rejects
+   *   when the connection fails or is closed first.
    */
   async handleOffer(offer) {
+    return this.#unlessClosed(this.#answer(offer));
+  }
+
+  async #answer(offer) {
     if (!this.#pc) {
       this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
@@ -839,41 +915,23 @@ export class WebRTCTransport {
         }
       });
 
-      this.#pc.addEventListener('connectionstatechange', () => {
-        this.#stats.iceState = this.#pc.iceConnectionState || 'unknown';
-        if (this.#pc.connectionState === 'failed' || this.#pc.connectionState === 'closed') {
-          if (this.#state !== 'closed' && this.#state !== 'closing') {
-            this.#state = 'closed';
-            this.#detachSignaler();
-            this._fireEvent('close');
-          }
-        }
-      });
+      this.#pc.addEventListener('connectionstatechange', () => this.#onConnectionState());
 
       this.#track(this.#signaler.onIceCandidate((data, fromPodId) => {
         if (!this.#isFromRemote(fromPodId)) return;
-        if (this.#pc) {
-          // See connect()'s identical handler: the promise must not be
-          // dropped, for the same reason.
-          Promise.resolve(this.#pc.addIceCandidate(data.candidate)).catch((e) => {
-            silentCatch('websocket', 'ignore-rejected-ice-candidate', e);
-          });
-        }
+        this.#addRemoteCandidate(data.candidate);
       }));
     }
     this.#state = 'connecting';
-
-    await this.#pc.setRemoteDescription(offer);
-    const answer = await this.#pc.createAnswer();
-    await this.#pc.setLocalDescription(answer);
-    await this.#signaler.sendAnswer(this.#remotePodId, answer);
 
     // The data channel will arrive via the ondatachannel event, and callers
     // (e.g. HandshakeCoordinator.acceptConnection) await this method
     // expecting the connection to be ready once it resolves -- so, like
     // connect(), this must not resolve until the data channel is actually
     // open, not merely once it has arrived or once the answer was sent.
-    return new Promise((resolve) => {
+    // Listen before the answer is sent: the peer may connect before
+    // sendAnswer() returns.
+    const opened = new Promise((resolve) => {
       // A NEW-build peer offers two channels, routed here by label -- not by
       // arrival order, which 'datachannel' does not promise -- so this event
       // fires twice; an OLDER build offers only 'mesh' and it fires once,
@@ -882,14 +940,6 @@ export class WebRTCTransport {
       // 'connected': the bulk channel is auxiliary, and gating on it too
       // would mean a peer that never sends 'mesh-bulk' (an older build) can
       // never connect.
-      let resolved = false;
-      const onControlOpen = () => {
-        if (resolved) return;
-        resolved = true;
-        this.#state = 'connected';
-        this._fireEvent('open');
-        resolve();
-      };
       this.#pc.addEventListener('datachannel', (ev) => {
         const chan = ev.channel;
         if (chan.label === BULK_CHANNEL_LABEL) {
@@ -899,17 +949,17 @@ export class WebRTCTransport {
         }
         this.#dataChannel = chan;
         this._attachDataChannelListeners(chan, 'control');
-        if (chan.readyState === 'open') {
-          onControlOpen();
-        } else {
-          const onDCOpen = () => {
-            chan.removeEventListener('open', onDCOpen);
-            onControlOpen();
-          };
-          chan.addEventListener('open', onDCOpen);
-        }
+        if (chan.readyState === 'open') resolve();
+        else chan.addEventListener('open', resolve);
       });
     });
+
+    await this.#setRemoteDescription(offer);
+    const answer = await this.#pc.createAnswer();
+    await this.#pc.setLocalDescription(answer);
+    await this.#signaler.sendAnswer(this.#remotePodId, answer);
+    await opened;
+    this.#opened();
   }
 
   /**
@@ -985,6 +1035,7 @@ export class WebRTCTransport {
     this.#state = 'closed';
     this.#detachSignaler();
     this._fireEvent('close');
+    this.#abort('was closed');
   }
 
   /**
@@ -1045,10 +1096,7 @@ export class WebRTCTransport {
    */
   _attachDataChannelListeners(dc, kind = 'control') {
     dc.addEventListener('open', () => {
-      if (kind === 'control' && this.#state === 'connecting') {
-        this.#state = 'connected';
-        this._fireEvent('open');
-      }
+      if (kind === 'control') this.#opened();
     });
 
     dc.addEventListener('message', (ev) => {
@@ -1066,6 +1114,7 @@ export class WebRTCTransport {
       if (this.#state !== 'closed' && this.#state !== 'closing') {
         this.#state = 'closed';
         this._fireEvent('close');
+        this.#abort('was closed');
       }
     });
   }

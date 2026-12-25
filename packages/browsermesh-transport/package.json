@@ -47,7 +47,7 @@
   "devDependencies": {
     "@johnhenry/browsermesh-pod": "^0.6.1",
     "@johnhenry/wsh": "^0.69.0",
-    "node-datachannel": "^0.33.4"
+    "node-datachannel": "^0.33.7"
   },
   "scripts": {
     "test": "node --import ./test/_setup-globals.mjs --test test/*.test.mjs",

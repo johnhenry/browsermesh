@@ -104,12 +104,13 @@ describe('WebRTCTransport on a signaler shared by several negotiations', () => {
     signaler.deliver('ice-candidate', { candidate: { candidate: 'from-b' } }, 'pod-b');
     signaler.deliver('ice-candidate', { candidate: { candidate: 'from-c' } }, 'pod-c');
     await tick();
-    assert.deepEqual(pcs['pod-b'].candidates.map((c) => c.candidate), ['from-b']);
     assert.deepEqual(pcs['pod-c'].candidates.map((c) => c.candidate), ['from-c']);
 
     signaler.deliver('answer', { answer: { type: 'answer', sdp: `answer-to-offer-${pcs['pod-b'].offerId}` } }, 'pod-b');
     pcs['pod-b'].channels[0].open();
     await pB;
+    // Held until the answer was applied: a connection refuses candidates before that.
+    assert.deepEqual(pcs['pod-b'].candidates.map((c) => c.candidate), ['from-b']);
   });
 
   it('a duplicate answer is not applied to a connection that already has one', async () => {

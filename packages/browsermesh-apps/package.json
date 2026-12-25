@@ -81,7 +81,7 @@
     "@johnhenry/browsermesh-pod": "^0.6.1",
     "@johnhenry/browsermesh-realm": ">=0.1.1",
     "fake-indexeddb": "^6.2.5",
-    "node-datachannel": "^0.33.4",
+    "node-datachannel": "^0.33.7",
     "webgpu": "^0.6.1",
     "webtorrent": "^3.0.21"
   },
