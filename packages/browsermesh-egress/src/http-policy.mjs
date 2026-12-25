@@ -7,7 +7,7 @@
  * directions, instead of a deny-list that has to name each of them.
  */
 import { EgressError } from './errors.mjs'
-import { checkHost } from './destination.mjs'
+import { checkHost, checkPort } from './destination.mjs'
 
 /** The longest URL a request may carry, in characters. */
 export const MAX_URL_LENGTH = 8192
@@ -112,7 +112,7 @@ export function parseTarget(input, base) {
   if (url.href.length > MAX_URL_LENGTH) throw new EgressError('bad-url', 'The URL is too long.')
   const secure = url.protocol === 'https:'
   const { host, kind } = checkHost(url.hostname)
-  const port = url.port === '' ? (secure ? 443 : 80) : Number(url.port)
+  const port = checkPort(url.port === '' ? (secure ? 443 : 80) : Number(url.port))
   return { url, href: url.href, secure, host, kind, port, pathLength: url.pathname.length + url.search.length }
 }
 
