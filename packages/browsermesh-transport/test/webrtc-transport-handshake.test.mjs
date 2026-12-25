@@ -322,6 +322,50 @@ describe('WebRTCTransport: a handshake step that fails (#552)', () => {
     } finally { mock.timers.reset() }
   })
 
+  it('a connection that closes by itself soon after the answer: the error says so (#570)', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    try {
+      const dial = async (made, answered = true) => {
+        const connecting = made.alice.connect()
+        connecting.catch(() => {})
+        await settle()
+        if (answered) made.heard.alice.answer({ answer }, 'bob')
+        await settle()
+        return { promise: connecting }
+      }
+      const codeAfter = async (state, ms, answered) => {
+        const made = pair()
+        const connecting = await dial(made, answered)
+        mock.timers.tick(ms)
+        made.pcs.alice.become(state)
+        return (await outcome(connecting.promise)).code
+      }
+      assert.equal(await codeAfter('closed', 0), 'WEBRTC_CLOSED_EARLY')
+      assert.equal(await codeAfter('failed', 2999), 'WEBRTC_CLOSED_EARLY')
+      assert.equal(await codeAfter('failed', 3000), undefined, 'no route')
+      assert.equal(await codeAfter('closed', 0, false), undefined, 'before the answer')
+
+      // It refuses the answer because it has just closed, and has not said so yet.
+      for (const [state, code] of [['closed', 'WEBRTC_CLOSED_EARLY'], ['connecting', undefined]]) {
+        const made = pair()
+        const connecting = await dial(made, false)
+        const pc = made.pcs.alice
+        pc.setRemoteDescription = async () => { pc.connectionState = state; throw new Error('refused') }
+        made.heard.alice.answer({ answer }, 'bob')
+        await settle()
+        const error = await outcome(connecting.promise)
+        assert.match(error.message, /refused/)
+        assert.equal(error.code, code)
+        assert.equal(made.alice.state, 'closed')
+      }
+
+      const made = pair()
+      const { promise } = await dial(made)
+      await made.alice.close()
+      assert.equal((await outcome(promise)).code, undefined, 'closed here')
+    } finally { mock.timers.reset() }
+  })
+
   it('close tells which side closed (#566)', async () => {
     for (const local of [true, false]) {
       const made = pair()

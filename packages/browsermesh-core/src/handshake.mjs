@@ -1110,6 +1110,9 @@ const VERIFIED_ANSWER_MS = 3000
 /** `code` of the error with which a WebRTCTransport gives up because the answer it uses was probably not for its offer. */
 const TWO_ANSWERS = 'WEBRTC_TWO_ANSWERS'
 
+/** The same when the connection closed by itself right after the answer, which happens rarely in Node (#570). A dial tries once more then. */
+const CLOSED_EARLY = 'WEBRTC_CLOSED_EARLY'
+
 /** The longest pause before a dial offers again, from the second time on. Random, as two tabs with the same id would else offer in step and each get the other's answer. */
 const OFFER_AGAIN_PAUSE_MS = 3000
 
@@ -1368,14 +1371,21 @@ export class HandshakeCoordinator {
       // adopt that session instead. remotePodId may only be listening, with
       // no reason of its own to dial us, so ask it for that offer (#507).
       this.#onLog(2, `Deferring to ${remotePodId} as designated offerer (glare tie-break)`)
-      const waiting = this.#waitForPeerConnection(remotePodId, deadline - Date.now())
-      try {
-        this.#signalingClient.requestOffer?.(remotePodId)
-      } catch (e) {
-        // Not fatal: remotePodId may still dial us before the timeout.
-        this.#onLog(1, `Could not ask ${remotePodId} for an offer: ${e?.message ?? e}`)
+      const askAndWait = () => {
+        const waiting = this.#waitForPeerConnection(remotePodId, deadline - Date.now())
+        try {
+          this.#signalingClient.requestOffer?.(remotePodId)
+        } catch (e) {
+          // Not fatal: remotePodId may still dial us before the timeout.
+          this.#onLog(1, `Could not ask ${remotePodId} for an offer: ${e?.message ?? e}`)
+        }
+        return waiting
       }
-      return waiting
+      return askAndWait().catch((e) => {
+        if (e?.code !== CLOSED_EARLY || Date.now() >= deadline || this.#signalingClient.connected === false) throw e
+        this.#onLog(2, `Waiting for another offer of ${remotePodId}: the connection closed by itself`)
+        return askAndWait()
+      })
     }
 
     this.#onLog(2, `Initiating connection to ${remotePodId}`)
@@ -1410,22 +1420,27 @@ export class HandshakeCoordinator {
     }
     entry.promise = (async () => {
       let attempt = offerOnce()
-      for (let again = 0; ; again++) {
+      let again = 0
+      let closedEarly = false
+      while (true) {
         try {
           const transport = await attempt
           return this.#connected(remotePodId, entry, transport, `Connected to ${remotePodId} via ${transport.type}`)
         } catch (err) {
-          // The answer in use belonged to another offer, for example one that this pod sent before its page was reloaded. An offer
-          // takes only one answer, so make a new one, in the time that is left.
+          // The answer in use belonged to another offer, for example one that this pod sent before its page was reloaded, or the
+          // connection closed by itself (once). An offer takes only one answer, so make a new one, in the time that is left.
           const left = entry.deadline - Date.now()
-          if (err?.code !== TWO_ANSWERS || left <= 0 || this.#signalingClient.connected === false) throw err
+          const early = err?.code === CLOSED_EARLY && !closedEarly
+          if (!(early || err?.code === TWO_ANSWERS) || left <= 0 || this.#signalingClient.connected === false) throw err
           // The close of that transport has just taken this entry out. If somebody has dialled since, that dial goes on instead.
           const newer = this.#peerConnections.get(remotePodId)
           if (newer) return this.#upTo(newer, left)
-          this.#onLog(2, `Offering to ${remotePodId} again: the answer was not for our offer`)
+          this.#onLog(2, `Offering to ${remotePodId} again: ${early ? 'the connection closed by itself' : 'the answer was not for our offer'}`)
           Object.assign(entry, { transport: null, answered: false })
           this.#peerConnections.set(remotePodId, entry)
-          const pause = again === 0 ? 0 : Math.min(left, this.#random() * OFFER_AGAIN_PAUSE_MS)
+          const pause = early || again === 0 ? 0 : Math.min(left, this.#random() * OFFER_AGAIN_PAUSE_MS)
+          if (early) closedEarly = true
+          else again += 1
           for (const until = Date.now() + pause; Date.now() < until;) {
             await sleep(Math.min(PAUSE_CHECK_MS, until - Date.now()))
             if (this.#signalingClient.connected === false) throw err

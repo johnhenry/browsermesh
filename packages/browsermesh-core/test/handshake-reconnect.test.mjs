@@ -795,3 +795,64 @@ describe('HandshakeCoordinator: the first answer belongs to another offer (#574)
     assert.deepEqual([w.lo.made.length, w.lo.connected.length, w.lo.live().length], [2, 1, 1])
   })
 })
+
+describe('HandshakeCoordinator: a new connection closes by itself (#570)', () => {
+  const early = (t) => { t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY' })); t.over(false) }
+  /** The first `times` connections close on `sides` when the answer is there. */
+  async function dialled(dialler, sides, { times = 1, code, lostOffer } = {}, dialOpts = {}) {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    let n = 0
+    const w = world({ drop: (kind, nth) => {
+      if (kind === 'offer' && nth === lostOffer) return true
+      if (kind !== 'answer' || ++n > times) return false
+      queueMicrotask(() => {
+        for (const side of sides) {
+          const t = w[side].live()[0]
+          if (code === null) { t.abort(new Error('closed')); t.over(false) } else early(t)
+        }
+      })
+      return true
+    } })
+    let result = null
+    w[dialler].coord.connectToPeer(dialler === 'lo' ? HI : LO, dialOpts).then((session) => { result = { session } }, (error) => { result = { error } })
+    await flush()
+    const run = async (ms) => { for (let i = 0; i < ms / 50; i++) { mock.timers.tick(50); await flush() } }
+    return { w, run, result: () => result }
+  }
+
+  for (const dialler of ['lo', 'hi']) {
+    for (const sides of [['lo'], ['lo', 'hi']]) {
+      it(`${dialler} dials, ${sides.join(' and ')} notice: the dial connects at the second attempt`, async () => {
+        const { w, run, result } = await dialled(dialler, sides)
+        await run(1500)
+        assert.equal(result()?.session?.transport.state, 'connected')
+        assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
+      })
+    }
+
+    // The side that offers does it at most twice for a dial. The other side asks once more, so for its dial that is twice as much.
+    it(`${dialler} dials, and it happens every time: the dial fails, and nothing stays open`, async () => {
+      const { w, run, result } = await dialled(dialler, ['lo', 'hi'], { times: Infinity })
+      await run(5000)
+      assert.equal(result()?.error?.code, 'WEBRTC_CLOSED_EARLY')
+      assert.ok(w.lo.made.length >= 2 && w.lo.made.length <= (dialler === 'lo' ? 2 : 4), `${w.lo.made.length} offers`)
+      assert.deepEqual([w.lo.live().length, w.hi.live().length], [0, 0])
+    })
+
+    it(`${dialler} dials, and the transport does not say that it was early: one attempt, as before`, async () => {
+      const { w, run, result } = await dialled(dialler, ['lo', 'hi'], { code: null })
+      await run(1500)
+      assert.match(result()?.error?.message, /closed/)
+      assert.equal(w.lo.made.length, 1)
+    })
+  }
+
+  it('the second attempt has the time that is left of the dial', async () => {
+    const { w, run, result } = await dialled('lo', ['lo', 'hi'], { lostOffer: 2 }, { timeout: 1000 })
+    await run(950)
+    assert.equal(result(), null)
+    await run(50)
+    assert.equal(result()?.error?.code, 'CONNECTION_TIMEOUT')
+    assert.deepEqual([w.lo.made.length, w.lo.live().length], [2, 0])
+  })
+})
