@@ -516,7 +516,8 @@ function resolveCloudStorageBackendClass() {
       updatedAt: Date.now(),
     }
 
-    this.#manifest.set(cmd.key, entry, this.#nextTimestamp(), this.#nodeId)
+    const timestamp = this.#nextTimestamp()
+    this.#manifest.set(cmd.key, entry, timestamp, this.#nodeId)
     await this.#saveManifest()
     this.#fireManifestChange()
 
@@ -528,9 +529,10 @@ function resolveCloudStorageBackendClass() {
     // indefinitely or turn a successful local write into a thrown error.
     if (this.#replicationHook) {
       try {
-        const result = await this.#replicationHook({ key: cmd.key, entry })
+        const result = await this.#replicationHook({ key: cmd.key, entry, timestamp })
         response.durability = result?.durability === 'replicated' ? 'replicated' : 'local-only'
         response.replicatedTo = Array.isArray(result?.replicatedTo) ? result.replicatedTo : []
+        if (response.durability === 'local-only' && result?.reason) response.reason = String(result.reason)
       } catch (err) {
         this.#onLog('cloud-storage-backend:replication-hook-error', { key: cmd.key, error: err?.message || String(err) })
         response.durability = 'local-only'
@@ -994,9 +996,9 @@ function resolveCloudStorageBackendClass() {
    * returned `{durability, replicatedTo}` reflects a REAL attempt to push
    * the just-written chunks to connected, admin-designated replica peers --
    * not just "the local write succeeded". See `#opPut()`'s call site for the
-   * exact contract: the hook receives `{key, entry}` (the just-written
-   * manifest entry) and must resolve to `{durability:
-   * 'local-only'|'replicated', replicatedTo: string[]}`. The hook itself
+   * exact contract: the hook receives `{key, entry, timestamp}` (the just-written
+   * manifest entry and its time) and must resolve to `{durability:
+   * 'local-only'|'replicated', replicatedTo: string[], reason?: string}`. The hook itself
    * should never throw or hang indefinitely, but `#opPut()` also
    * defensively catches a misbehaving hook and falls back to
    * `{durability: 'local-only', replicatedTo: []}` regardless, so a

@@ -264,6 +264,48 @@ describeIfReal('CloudStorage: real WebRTC peers (Phase K capstone)', () => {
   }
 
   // ---------------------------------------------------------------------
+  // 1c. Buckets with many objects (#565): their list does not fit one message.
+  // ---------------------------------------------------------------------
+  for (const count of [1, 700, 1200, 10_000]) {
+    it(`a bucket with ${count} objects: the other peer gets the whole list, and later changes`, async (t) => {
+      const { InMemorySyncStorage } = await import('@johnhenry/browsermesh-sync')
+      const bucket = freshBucket('many')
+      // Storing 10,000 objects one by one takes long, so all but one are put in the stored list directly.
+      const manifestStorage = new InMemorySyncStorage()
+      const entries = {}
+      for (let i = 1; i < count; i++) {
+        entries[`photos/2026/file-${i}.jpg`] = {
+          value: { chunks: [{ cid: String(i).padStart(64, '0'), iv: 'AAAAAAAAAAAAAAAA' }], size: 1000, contentType: 'image/jpeg', metadata: {}, version: 1, updatedAt: 1 },
+          timestamp: i, nodeId: nodeA.podId, tombstone: false,
+        }
+      }
+      await manifestStorage.save([{ id: 'manifest', entries }])
+      const storeA = new CloudStorage({ bucket, node: nodeA, dbName: freshDbName('alice-many'), manifestStorage })
+      const storeB = new CloudStorage({ bucket, node: nodeB, dbName: freshDbName('bob-many'), manifestWaitMs: 20_000 })
+      try {
+        await storeA.becomeAdmin()
+        await storeA.put('real', enc.encode('content'))
+        const start = Date.now()
+        await storeA.grant(nodeB.podId, ['read', 'write', 'list'])
+        await waitFor(async () => (await storeB.list()).length === count, 30_000, 'the whole list')
+        t.diagnostic(`${count} objects: ${Date.now() - start} ms from grant() to the whole list`)
+        assert.equal(dec.decode(await storeB.get('real')), 'content')
+
+        const change = Date.now()
+        await storeA.put('later', enc.encode('more'))
+        await storeA.delete('real')
+        assert.equal(dec.decode(await storeB.get('later')), 'more')
+        await waitFor(async () => !(await storeB.list()).some(({ key }) => key === 'real'), 10_000, 'the deletion')
+        assert.equal((await storeB.list()).length, count, 'one more, one less')
+        t.diagnostic(`${count} objects: ${Date.now() - change} ms for one put, one delete and a get on the other peer`)
+      } finally {
+        await storeA.close()
+        await storeB.close()
+      }
+    })
+  }
+
+  // ---------------------------------------------------------------------
   // 2. Revoke denies bob's NEXT read: a key alice writes AFTER revoking bob
   //    never reaches bob (grant()'s watch()/unwatch() bookkeeping, proven
   //    over the real connection). See this file's header comment for why

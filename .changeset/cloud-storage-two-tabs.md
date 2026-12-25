@@ -11,7 +11,7 @@ The bucket key in use is now always the stored one:
 - A key that could not be saved is not used, so a `put` no longer answers `stored: true` for an object that nobody can read after a reload.
 - If the storage was cleared while a backend is open, its next `put` stores the key again.
 
-This applies where several backends share an IndexedDB, such as Electron windows, or Node with an IndexedDB implementation. In a plain browser page `CloudStorage` does not work yet (#550).
+This applies where several backends share an IndexedDB, such as two tabs of one site, Electron windows, or Node with an IndexedDB implementation.
 
 The read and the write are done under a Web Lock. Where there are no Web Locks, two writes at the same moment can still lose one, and two first writes can each make a key, which leaves the objects of one of them unreadable.
 

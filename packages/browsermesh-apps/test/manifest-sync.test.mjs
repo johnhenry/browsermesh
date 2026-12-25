@@ -30,6 +30,7 @@ import assert from 'node:assert/strict'
 import { PeerRegistry } from '../src/peer-registry.mjs'
 import { attachService } from '../src/mesh-service.mjs'
 import { createManifestSyncService } from '../src/manifest-sync.mjs'
+import { MAX_LINK_MESSAGE_BYTES } from '../src/internal/link-limits.mjs'
 import { createCloudStorageBackend } from '../src/cloud-storage-backend.mjs'
 import {
   IdentityWallet,
@@ -463,5 +464,207 @@ describe('manifest-sync: documented LWW tie-break limitation', () => {
     // same winner, which is the point: the outcome is a deterministic
     // function of (timestamp, nodeId), never receipt order.
     assert.equal(resultOrderLoFirst.size, resultOrderHiFirst.size)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Pages (#565)
+// ---------------------------------------------------------------------------
+
+describe('manifest-sync: a list larger than one message', () => {
+  const entry = (nodeId, extra = {}) => ({
+    value: { chunks: [{ cid: 'c'.repeat(64), iv: 'i'.repeat(16) }], size: 1, contentType: null, metadata: {}, version: 1, updatedAt: 1, ...extra.value },
+    timestamp: extra.timestamp ?? 1,
+    nodeId,
+    tombstone: extra.tombstone ?? false,
+  })
+  const many = (nodeId, n, extra) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`file-${i}`, entry(nodeId, extra)]))
+  const keysOf = async (backend) => Object.entries((await backend.getManifestSnapshot()).entries).filter(([, e]) => !e.tombstone).map(([k]) => k)
+
+  /** Alice, who has `entries`, and bob, over a link that takes one message of at most 262,144 bytes. */
+  async function setup(t, entries, { legacy = false, granted = true } = {}) {
+    const alice = await createPeer('alice')
+    const bob = await createPeer('bob')
+    if (granted) bob.registry.grantCapabilities(alice.podId, [`${RESOURCE}:write`])
+    alice.registry.grantCapabilities(bob.podId, [`${RESOURCE}:read`])
+    const { nodeA, nodeB } = wireNodes(alice, bob)
+    const sent = []
+    const link = { up: true, breakAfter: Infinity, sent }
+    const send = nodeA.sendTo
+    nodeA.sendTo = async (to, data) => {
+      if (!link.up || sent.length >= link.breakAfter) throw new Error('no active session')
+      const bytes = Buffer.byteLength(JSON.stringify(data))
+      if (bytes > MAX_LINK_MESSAGE_BYTES) throw new Error('Message size exceeds limit')
+      sent.push({ bytes, data: structuredClone(data) })
+      return send(to, data)
+    }
+    // 0.31.0 merges what it gets and never answers.
+    if (legacy) nodeB.sendTo = async () => {}
+    const backendA = createBackendFor(alice)
+    const backendB = createBackendFor(bob)
+    await backendA.mergeManifestEntries({ entries: typeof entries === 'function' ? entries(alice.podId) : entries })
+    const attach = (node, backend) => {
+      const events = []
+      const handle = attachService(node, undefined, createManifestSyncService({ bucketId: BUCKET, cloudStorageBackend: backend }))
+      handle.onEvent((name, data) => events.push([name, data]))
+      t.after(() => handle.teardown())
+      return { ...handle, events }
+    }
+    return { alice, bob, nodeA, nodeB, backendA, backendB, link, a: attach(nodeA, backendA), b: attach(nodeB, backendB), attach }
+  }
+
+  for (const legacy of [false, true]) {
+    it(`2,000 objects with long keys arrive in pages${legacy ? ', at a peer that does not know pages' : ''}`, async (t) => {
+      const long = (id) => Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`${'\u00fc'.repeat(300)}${i}`, entry(id, { value: { metadata: { note: '"'.repeat(100) } } })]))
+      const { a, bob, backendB, link } = await setup(t, long, { legacy })
+      await a.api.syncWith(bob.podId)
+      await waitFor(async () => (await keysOf(backendB)).length === 2000, 5000, 'the whole list')
+      assert.ok(link.sent.length > 5)
+      assert.ok(link.sent.every(({ bytes }) => bytes <= MAX_LINK_MESSAGE_BYTES / 2))
+    })
+  }
+
+  it('an entry that is too large alone does not hold up the others', async (t) => {
+    const { a, bob, backendB } = await setup(t, (id) => ({
+      ...many(id, 1000),
+      huge: entry(id, { timestamp: 9, value: { metadata: { note: 'x'.repeat(300_000) } } }),
+      large: entry(id, { timestamp: 8, value: { metadata: { note: 'x'.repeat(200_000) } } }),
+    }))
+    await a.api.syncWith(bob.podId)
+    const keys = await keysOf(backendB)
+    assert.equal(keys.length, 1001)
+    assert.ok(keys.includes('large') && !keys.includes('huge'))
+    const [, info] = a.events.find(([name]) => name === 'manifest-sync:entry-not-sent')
+    assert.equal(info.key, 'huge')
+    assert.match(info.error, /exceeds limit/)
+  })
+
+  it('a connection that breaks between two pages deletes nothing, and the rest comes when it is back', async (t) => {
+    const { a, alice, bob, backendA, backendB, link } = await setup(t, (id) => many(id, 3000))
+    // Bob has an older version of the list, with a key of his own, and one that alice has deleted since.
+    await backendB.mergeManifestEntries({ entries: { ...many(alice.podId, 3000, { timestamp: 0.5 }), gone: entry(alice.podId), own: entry(bob.podId) } })
+    await backendA.mergeManifestEntries({ entries: { gone: entry(alice.podId, { timestamp: 0.9, tombstone: true }) } })
+    await backendA.mergeManifestEntries({ entries: { gone: entry(alice.podId, { timestamp: 2, tombstone: true }) } })
+
+    link.breakAfter = 2
+    a.api.watch(bob.podId)
+    await assert.rejects(a.api.syncWith(bob.podId), /no active session/)
+    await new Promise((r) => setTimeout(r, 100))
+    const during = (await backendB.getManifestSnapshot()).entries
+    const updated = Object.values(during).filter((e) => e.timestamp === 1 && e.nodeId === alice.podId).length
+    assert.ok(updated > 0 && updated < 3000, `part of the list arrived (${updated})`)
+    assert.equal((await keysOf(backendB)).length, 3001, 'every other key is still there; only the deleted one is gone')
+
+    link.breakAfter = Infinity
+    await waitFor(async () => Object.values((await backendB.getManifestSnapshot()).entries).filter((e) => e.timestamp === 1).length >= 3001, 5000, 'the rest, without another write')
+    assert.equal((await keysOf(backendB)).length, 3001)
+  })
+
+  it('checks access before every page', async (t) => {
+    const { a, alice, bob, link } = await setup(t, (id) => many(id, 5000))
+    const { checkAccess } = alice.registry
+    alice.registry.checkAccess = (...args) => (link.sent.length < 2 ? checkAccess.apply(alice.registry, args) : { allowed: false })
+    await a.api.syncWith(bob.podId)
+    assert.equal(link.sent.length, 2)
+    await assert.rejects(a.api.syncWith(bob.podId), { code: 'MANIFEST_SYNC_NO_ACCESS' })
+    assert.equal(link.sent.length, 2)
+  })
+
+  it('changes while the link is down do not make the wait longer', async (t) => {
+    const { a, alice, bob, backendA, backendB, link } = await setup(t, (id) => many(id, 1))
+    a.api.watch(bob.podId)
+    link.up = false
+    for (let i = 0; i < 8; i++) {
+      await backendA.mergeManifestEntries({ entries: { [`new-${i}`]: entry(alice.podId) } })
+      await a.api.syncWith(bob.podId, { missingOnly: true }).catch(() => {})
+    }
+    link.up = true
+    await waitFor(async () => (await keysOf(backendB)).length === 9, 2500, 'the list, after the first wait of a second')
+  })
+
+  it('pages of two versions of the list, in any order, end in the newer one', async (t) => {
+    const { a, alice, bob, backendA, backendB, link, nodeA } = await setup(t, (id) => many(id, 3000), { legacy: true })
+    link.up = false
+    const taken = []
+    nodeA.sendTo = async (to, data) => { taken.push(structuredClone(data)) }
+    await a.api.syncWith(bob.podId)
+    const old = taken.splice(0)
+    const second = many(alice.podId, 3000, { timestamp: 5, value: { version: 2 } })
+    for (let i = 0; i < 1000; i++) second[`file-${i}`] = entry(alice.podId, { timestamp: 5, tombstone: true })
+    second.added = entry(alice.podId, { timestamp: 5 })
+    await backendA.mergeManifestEntries({ entries: second })
+    await a.api.syncWith(bob.podId)
+    const now = taken.splice(0)
+    assert.ok(old.length > 3 && now.length > 3)
+
+    const deliver = wireNodes(alice, bob) // only its shape: the pages go straight to bob's service
+    const bobNode = deliver.nodeB
+    const service = attachService(bobNode, undefined, createManifestSyncService({ bucketId: BUCKET, cloudStorageBackend: backendB }))
+    t.after(() => service.teardown())
+    const mixed = []
+    for (let i = 0; i < Math.max(old.length, now.length); i++) mixed.push(...now.slice(i, i + 1), ...old.slice(-1 - i, old.length - i))
+    for (const page of mixed) await deliver.nodeA.sendTo(bob.podId, page)
+    await waitFor(async () => (await keysOf(backendB)).length === 2001, 5000, 'the newer list')
+    const got = (await backendB.getManifestSnapshot()).entries
+    assert.ok(Object.values(got).every((e) => e.timestamp === 5))
+  })
+
+  it('a change sends only what the peer has not confirmed; a restarted peer gets everything', async (t) => {
+    const { a, b, alice, bob, backendA, link, nodeB, attach } = await setup(t, (id) => many(id, 2000))
+    a.api.watch(bob.podId)
+    await a.api.syncWith(bob.podId)
+    link.sent.length = 0
+    await backendA.mergeManifestEntries({ entries: { extra: entry(alice.podId, { timestamp: 2 }) } })
+    await waitFor(() => link.sent.length > 0, 1000, 'the change')
+    assert.deepEqual(link.sent.map(({ data }) => Object.keys(data.payload.crdt.entries)), [['extra']])
+    await a.api.syncWith(bob.podId, { missingOnly: true })
+    assert.equal(link.sent.length, 1, 'nothing is missing')
+
+    // Bob starts again, with an empty storage.
+    await b.teardown()
+    const empty = createBackendFor(bob)
+    attach(nodeB, empty)
+    await backendA.mergeManifestEntries({ entries: { another: entry(alice.podId, { timestamp: 3 }) } })
+    await waitFor(async () => (await keysOf(empty)).length === 2002, 5000, 'the whole list')
+  })
+
+  it('a peer that refuses the list is not sent the rest of it', async (t) => {
+    const { a, bob, link } = await setup(t, (id) => many(id, 5000), { granted: false })
+    await a.api.syncWith(bob.podId)
+    assert.ok(link.sent.length <= 4, `${link.sent.length} pages`)
+  })
+
+  it('holds a limited amount for a peer that sends pages without end', async (t) => {
+    const { alice, bob, nodeA, backendB } = await setup(t, {})
+    let release
+    let stored = 0
+    let largest = 0
+    const merge = backendB.mergeManifestEntries.bind(backendB)
+    const held = new Promise((r) => { release = r })
+    backendB.mergeManifestEntries = async (crdt) => {
+      await held
+      largest = Math.max(largest, Buffer.byteLength(JSON.stringify(crdt)))
+      stored += Object.keys(crdt.entries).length
+      return merge(crdt)
+    }
+    // 200 pages of 100 KB while nothing can be stored
+    for (let page = 0; page < 200; page++) {
+      await nodeA.sendTo(bob.podId, { type: 'manifest-sync', docId: `manifest:${BUCKET}`, page, payload: { type: 'lww-map', version: { [alice.podId]: page, junk: 5 }, crdt: { entries: { [`k${page}`]: entry(alice.podId, { value: { metadata: { x: 'x'.repeat(100_000) } } }) } } } })
+    }
+    await new Promise((r) => setTimeout(r, 50))
+    release()
+    await waitFor(async () => stored > 1, 2000, 'what was held')
+    await new Promise((r) => setTimeout(r, 200))
+    assert.ok(largest <= 4 * 1024 * 1024 + 100, `${largest} bytes at once`)
+    assert.ok(stored >= 40 && stored <= 43, `${stored} of 200 pages were kept`)
+  })
+
+  it('access that is revoked while a page waits to be stored counts', async (t) => {
+    const { alice, bob, nodeA, backendB } = await setup(t, {})
+    const snapshot = backendB.getManifestSnapshot.bind(backendB)
+    backendB.getManifestSnapshot = async () => { bob.registry.revokeCapabilities(alice.podId, [`${RESOURCE}:write`]); return snapshot() }
+    await nodeA.sendTo(bob.podId, { type: 'manifest-sync', docId: `manifest:${BUCKET}`, page: 1, payload: { type: 'lww-map', version: {}, crdt: { entries: { k: entry(alice.podId) } } } })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual((await snapshot()).entries, {})
   })
 })
