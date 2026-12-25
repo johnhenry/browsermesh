@@ -51,7 +51,9 @@ describe('the wsh peer table in docs/wsh-and-browsermesh.md', () => {
     const root = JSON.parse(await readFile(join(ROOT, 'package.json'), 'utf8'))
     assert.ok(root.devDependencies?.[WSH], 'the root installs wsh for the tests')
     const installed = root.devDependencies[WSH].replace(/^[^\d]*/, '')
-    assert.ok(!section.includes(installed), `the page must not type the installed release (${installed})`)
+    // A floor may be the installed release. The range column is checked against package.json above, so it is left out here.
+    const outsideRanges = [...rows.values()].reduce((text, cell) => text.replace(cell, ''), section)
+    assert.ok(!outsideRanges.includes(installed), `the page must not type the installed release (${installed})`)
     assert.ok(!/\| Tested \|/.test(section), 'no Tested column')
   })
 

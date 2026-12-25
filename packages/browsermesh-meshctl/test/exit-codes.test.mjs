@@ -1,6 +1,7 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { runCli, buildLoopbackFixture } from './helpers.mjs'
+import { hostsError } from '../src/output.mjs'
 
 describe('exit code mapping', () => {
   /** @type {Array<() => Promise<void>>} */
@@ -86,6 +87,38 @@ describe('exit code mapping', () => {
       const { code, stdout } = await runCli(['hosts'], { session: fixture.session })
       assert.equal(code, 6)
       assert.deepEqual(entries(stdout).map((e) => e.error?.code), ['ETIMEDOUT', 'ETIMEDOUT'])
+    })
+
+    it('says on stderr why no host answered, with --quiet too, as every other failed command does (#548)', async () => {
+      const fixture = await buildLoopbackFixture({
+        timeoutMs: 100,
+        hosts: [{ label: 'deaf1', lane: 'node', attach: false }, { label: 'deaf2', lane: 'isolate', attach: false }],
+      })
+      cleanups.push(fixture.cleanup)
+      const { code, stdout, stderr } = await runCli(['hosts', '--quiet'], { session: fixture.session })
+      assert.equal(code, 6)
+      const { ok, error } = JSON.parse(stderr)
+      assert.equal(ok, false)
+      assert.equal(error.code, 'ETIMEDOUT')
+      for (const e of entries(stdout)) assert.ok(error.message.includes(`${e.host}: ETIMEDOUT ${e.error.message}`), error.message)
+    })
+
+    it('writes nothing to stderr with --quiet when a host answered', async () => {
+      const fixture = await buildLoopbackFixture({
+        timeoutMs: 150,
+        hosts: [{ label: 'ok', lane: 'node' }, { label: 'deaf', lane: 'isolate', attach: false }],
+      })
+      cleanups.push(fixture.cleanup)
+      const { code, stderr } = await runCli(['hosts', '--quiet'], { session: fixture.session })
+      assert.equal(code, 0)
+      assert.equal(stderr, '')
+    })
+
+    it('hosts that failed in different ways: exit 1, no shared code, each reason in the message', () => {
+      const err = hostsError([{ host: 'a', error: { code: 'ETIMEDOUT', message: 'late' } }, { host: 'b', error: { code: 'EACCES', message: 'no' } }])
+      assert.equal(err.code, undefined)
+      assert.equal(err.message, 'no host answered: a: ETIMEDOUT late; b: EACCES no')
+      assert.equal(hostsError([{ host: 'a', lane: 'node' }]), null)
     })
   })
 

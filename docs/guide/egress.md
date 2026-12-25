@@ -6,7 +6,7 @@
 npm install @johnhenry/browsermesh-egress @johnhenry/browsermesh-apps @johnhenry/browsermesh-netway
 ```
 
-Needs Node 26 or later to install. `apps` (`>=0.21.0`) and `netway` (`>=0.3.0`) are peers; `@johnhenry/wsh` (`>=0.55.0`) is an optional peer that only the Node provider needs. The package also installs a `browsermesh-egress` command.
+Needs Node 26 or later to install. `apps` (`>=0.21.0`) and `netway` (`>=0.3.0`) are peers; `@johnhenry/wsh` (`>=0.69.0`) is an optional peer that only the Node provider needs. The package also installs a `browsermesh-egress` command.
 
 | Entry | Contents | Runs in |
 | --- | --- | --- |

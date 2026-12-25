@@ -17,7 +17,8 @@
  *   cd packages/browsermesh-discovery && node --import ./test/_setup-globals.mjs --test test/dht.test.mjs
  */
 
-import { DiscoveryStrategy } from './discovery.mjs'
+import { DiscoveryRecord, DiscoveryStrategy } from './discovery.mjs'
+import { withReceivedTtl } from './received-ttl.mjs'
 import { canonicalJson, isDhtAuth, verifyDhtStore, podIdOfPublicKey, classifyStoreKey, stealthPlainId, looksLikePodId } from './dht-auth.mjs'
 
 const MAX_KEY_LENGTH = 1024
@@ -472,6 +473,16 @@ export class DhtNode {
       }
     }
     return { found: false, closest: this.findNode(key) }
+  }
+
+  /**
+   * How long ago `key` was last stored here, by this node's clock.
+   * @param {string} key
+   * @returns {number|null} ms, or null if it is not held (any more)
+   */
+  ageOf(key) {
+    const entry = this.#store.get(key)
+    return !entry || this.#isExpired(entry) ? null : Math.max(0, this.#now() - entry.storedAt)
   }
 
   #isExpired(entry) {
@@ -974,6 +985,19 @@ export class GossipProtocol {
 // DhtDiscoveryStrategy
 // ---------------------------------------------------------------------------
 
+/** A record as it was stored, with the fields an app added to it. */
+class StoredRecord extends DiscoveryRecord {
+  constructor(data) {
+    super(data)
+    // `in`: a name that a record has, a method or something of Object.prototype is never taken from the data.
+    for (const [name, value] of Object.entries(data)) if (!(name in this)) this[name] = value
+  }
+
+  toJSON() {
+    return { ...this, ...super.toJSON() }
+  }
+}
+
 /**
  * DHT-backed discovery strategy.
  * Extends DiscoveryStrategy to use Kademlia DHT for peer discovery.
@@ -1073,8 +1097,30 @@ export class DhtDiscoveryStrategy extends DiscoveryStrategy {
     try { this.#onStoreRefused({ key, refused: result.refused }) } catch { /* a reporting hook never changes the outcome */ }
   }
 
+  _current(podId) {
+    const result = this.#dhtNode.findValue(podId)
+    const record = result.found ? this.#asRecord(podId, result.value) : null
+    return record && !record.isExpired() ? record : null
+  }
+
+  /** A stored discovery record, with the time it was last stored here; null if the value is something else. */
+  #asRecord(key, value) {
+    if (typeof value !== 'object' || value === null || !('ttl' in value) || !('discoveredAt' in value)) return null
+    try {
+      const data = value instanceof DiscoveryRecord ? value.toJSON() : value
+      return new StoredRecord({ ...withReceivedTtl(data), discoveredAt: Date.now() - this.#dhtNode.ageOf(key) })
+    } catch {
+      return null // it only looks like one
+    }
+  }
+
   /**
    * Query the DHT for a value. Optionally apply a filter.
+   *
+   * A `DiscoveryRecord` is returned for its `ttl` after it was last stored on
+   * this node, by this node's clock, and as a `DiscoveryRecord` that keeps
+   * the fields an app added. Any other
+   * value is returned as it was stored, for as long as the node holds it.
    * @param {object} [filter]
    * @returns {Promise<Array>}
    */
@@ -1083,16 +1129,11 @@ export class DhtDiscoveryStrategy extends DiscoveryStrategy {
     const results = []
 
     // If filter has a key/podId, look it up directly
-    if (filter && filter.podId) {
-      const result = this.#dhtNode.findValue(filter.podId)
-      if (result.found) {
-        results.push(result.value)
-      }
-    } else if (filter && filter.key) {
-      const result = this.#dhtNode.findValue(filter.key)
-      if (result.found) {
-        results.push(result.value)
-      }
+    const key = filter?.podId || filter?.key
+    const result = key ? this.#dhtNode.findValue(key) : { found: false }
+    if (result.found) {
+      const found = this.#asRecord(key, result.value) ?? result.value
+      if (!(found instanceof StoredRecord) || !found.isExpired()) results.push(found)
     }
 
     return results

@@ -23,8 +23,8 @@ function taken(result, where) {
 }
 
 /**
- * The provider's stream rules: its ceiling, and what a peer gets of it. With a core, the rules a session runs under are the
- * core's reading of the blocks; without one they are egress's own (`wisp-policy.mjs`). Either way egress's reader goes first, so
+ * The provider's stream rules: its ceiling, and what a peer gets of it. The rules a session runs under are the core's reading of
+ * the blocks. Without a core (a provider that is made, and cannot start) they are egress's own (`wisp-policy.mjs`). Either way egress's reader goes first, so
  * a bad block is refused with the same words, and a block both readers do not take is refused.
  * @param {object} opts
  * @param {object} opts.rules - the ceiling, a `streamRules` block as written
@@ -74,7 +74,7 @@ const DIAL_CODES = new Set(['ADDRESS_REFUSED', 'NAME_NOT_FOUND', 'ENOTFOUND', 'L
  *   dialHost              the provider's checked dial, public addresses only
  *   lease.end             a revoked grant (0x48), a spent time budget (0x49)
  *
- * It has the interface `createWispGuard` has, and takes its options, with `policies` (`createWispRules`) besides. What `rulesFor`
+ * `policies` is what `createWispRules` made. What `rulesFor`
  * answers may change from one session of a peer to the next: each session keeps the ports and UDP it was opened with, and the
  * caps are those of the peer's newest session.
  */
@@ -144,12 +144,7 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
         conn.core.frame() // a session's idle clock starts when its last stream goes, not at that stream's last byte
         tidy(conn)
       },
-      account(direction, n) {
-        const st = stats(conn.client)
-        if (direction === 'up') { stream.bytesUp += n; st.bytesUp += n } else { stream.bytesDown += n; st.bytesDown += n }
-        counters.bytes[direction] += n
-        return mine.account ? mine.account(direction, n) : true
-      },
+      account: (direction, n) => (mine.account ? mine.account(direction, n) : true),
       opened(lease) {
         stream = { type, host, port, address: lease.address, class: lease.class, grant: grant ?? { ok: true }, conn, lease, startedAt: now(), bytesUp: 0, bytesDown: 0 }
         req.stream = stream
@@ -235,7 +230,15 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
     let lease
     try { lease = await conn.core.openStream({ type, host, port, context: req }) } catch (e) { refused(req, e); throw e }
     if (onEnd) lease.onEnd(({ reason, closeCode }) => onEnd(reason, closeCode))
-    return lease
+    return { ...lease, account: (direction, n) => { count(req.stream, direction, n); return lease.account(direction, n) } }
+  }
+
+  /** What a stream moved. Counted before the caps are asked: the chunk that breaks one was read, so it is recorded and metered. */
+  function count(stream, direction, n) {
+    if (!streams.has(stream)) return
+    const st = stats(stream.conn.client)
+    if (direction === 'up') { stream.bytesUp += n; st.bytesUp += n } else { stream.bytesDown += n; st.bytesDown += n }
+    counters.bytes[direction] += n
   }
 
   function refused(req, e) {
@@ -283,5 +286,95 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
       refused: { ...counters.refused }, ended: { ...counters.ended },
       perClient: Object.fromEntries([...clients].map(([k, v]) => [k, { ...v }])),
     }),
+  }
+}
+
+/** How the core's session names the end of a stream, in the names this package's audit has always used. */
+const STREAM_ENDS = { 'client-closed': 'consumer-left', closed: 'consumer-left', 'remote-closed': 'closed', 'network-error': 'origin-error', 'max-queued-bytes': 'stream-abuse' }
+
+/**
+ * The events of a destination, as the core's session hears them. `error`, or a `close` with no `end` before it, is a failure
+ * (`onFail`), whichever comes first and whether or not the other follows: the core waits for `close`, which a connected
+ * datagram socket does not send after an error.
+ */
+const listen = (socket, onFail) => (name, cb) => socket.on(name, name === 'error' || name === 'close' ? onFail : cb)
+
+/**
+ * A TCP destination as the core's session is given it: one write in flight, the rest queued here, at most `limit` frames, as this
+ * package has always bounded a stream whose destination does not read. `onWrite(n)` counts the bytes at each write; a no writes
+ * nothing. There is no `end`: a stream the client closed is over now, with its place in the caps, so its socket is closed now too.
+ */
+function pacedSocket(socket, limit, { onOver, onWrite, onFail }) {
+  const queue = []
+  let busy = false
+  const next = () => {
+    if (busy || queue.length === 0) return
+    const [bytes, done] = queue.shift()
+    if (!onWrite(bytes.byteLength)) return
+    busy = true
+    try { socket.write(bytes, () => { busy = false; done(); next() }) } catch { onFail() }
+  }
+  return {
+    on: listen(socket, onFail),
+    write(bytes, done) {
+      if (queue.length + (busy ? 1 : 0) >= limit) { onOver(); return }
+      queue.push([bytes, done])
+      next()
+    },
+    pause: () => socket.pause(),
+    resume: () => socket.resume(),
+    destroy() { queue.length = 0; socket.destroy() },
+  }
+}
+
+/** A UDP destination: a datagram that does not fit one frame is dropped, never cut into several. */
+function wholeDatagrams(socket, max, { onFail }) {
+  const on = listen(socket, onFail)
+  return {
+    on: (name, cb) => on(name, name === 'message' ? (m) => { if (m.byteLength <= max) cb(m) } : cb),
+    send: (bytes) => socket.send(bytes),
+    close: () => socket.close(),
+  }
+}
+
+/**
+ * Serve one Wisp session with the core's `createWispServer`, over egress's stream pair (`framedStreamTransport`) and a
+ * connection of `createCoreWispGuard`. `onEnd` gets the first cause
+ * there was: what `end` was given, the guard's reason, the carrier's, or `bad-frame` when the client broke the protocol.
+ */
+export function serveCoreWispSession(core, { transport, connection, version = 2, udp = false, bufferFrames = 32, maxQueuedBytes = 8 << 20, handshakeTimeoutMs = 10_000, onEnd }) {
+  let cause = null
+  const because = (reason) => { cause ??= reason }
+  const face = {
+    client: connection.core.client,
+    frame: () => connection.touch(),
+    onEnd: (cb) => connection.core.onEnd((e) => { because(e.reason); cb(e) }),
+    close: (reason) => connection.end(cause ?? reason),
+    async openStream(req) {
+      const lease = await connection.openStream(req)
+      const onFail = () => lease.end('origin-error', WISP_CLOSE.NetworkError)
+      const release = (reason) => lease.release(STREAM_ENDS[reason] ?? cause ?? reason)
+      if (req.type === 'udp') return { ...lease, release, socket: wholeDatagrams(lease.socket, transport.maxMessageBytes - 5, { onFail }) }
+      const socket = pacedSocket(lease.socket, 2 * bufferFrames, {
+        onFail, onWrite: (n) => lease.account('up', n), onOver: () => lease.end('grant-exceeded', WISP_CLOSE.ConnThrottled),
+      })
+      // The core counts a frame when it arrives. It waits here until it is written, and only then has it moved.
+      return { ...lease, release, socket, account: (direction, n) => direction === 'up' || lease.account(direction, n) }
+    },
+  }
+  const server = core.createWispServer({
+    guard: { udpAvailable: udp, connect: () => ({ ok: true, connection: face }) }, // admitted already: the opt-in, then the guard
+    bufferFrames: Math.min(Math.max(bufferFrames, 2), 65535), maxQueuedBytes: Math.max(maxQueuedBytes, 1024), handshakeTimeoutMs,
+    requireUdpExtension: true,
+    onEvent: (e) => { if (e.type === 'protocol-error') because('bad-frame') },
+  })
+  transport.onClose((info) => because(info?.reason ?? 'consumer-left'))
+  let ended = false
+  const over = (reason) => { ended = true; onEnd?.(cause ?? reason) }
+  server.serve(transport, { version }).then((r) => over(r.reason), () => { transport.close(); over('closed') })
+  transport.start()
+  return {
+    get ended() { return ended },
+    end(reason) { because(reason); connection.end(reason) },
   }
 }

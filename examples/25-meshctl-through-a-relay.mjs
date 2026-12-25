@@ -100,7 +100,7 @@ try {
   const flags = (identity) => ['--wsh-relay', RELAY, '--host', hostPodId, '--identity', identity.path, '--timeout', '20000', '--quiet']
   const ctl = async (...args) => {
     const result = await run([...args, ...flags(operator)])
-    assert.equal(result.code, 0, `meshctl ${args.join(' ')} exited ${result.code}: ${result.stderr}`)
+    assert.equal(result.code, 0, `meshctl ${args.join(' ')} exited ${result.code}: ${result.stderr || result.stdout || 'no output'}`)
     return document(result).result
   }
   // One command at a time: the host waits at ONE rendezvous id, so concurrent dialers race for it.
