@@ -33,6 +33,47 @@ export const XO_RESPONSE = 'mesh-xo-response'
 export const XO_HANDSHAKE = 'mesh-xo-handshake'
 export const XO_HANDSHAKE_ACK = 'mesh-xo-handshake-ack'
 
+/**
+ * Whether `event` can be the answer to what was posted to `target` at
+ * `origin`. A window's `message` event always says its origin and its source.
+ * If the target is no window (a MessagePort, a ServiceWorker, an object with a
+ * `postMessage` of its own), the source need not be the target, and an event
+ * can have no origin: only an origin that is there is compared.
+ * @param {MessageEvent} event
+ * @param {object} target
+ * @param {string} origin
+ * @returns {boolean}
+ */
+function isAnswerFrom(event, target, origin) {
+  const isWindow = !!target && target.window === target // readable for a window of another origin too
+  if (isWindow) return event.origin === origin && event.source === target
+  return !event.origin || event.origin === origin
+}
+
+/**
+ * The form in which a browser gives an origin in an event: `https://A.test/x`
+ * is `https://a.test`.
+ * @param {string} value
+ * @returns {string}
+ */
+function exactOrigin(value) {
+  if (value === '*' || value === 'null') {
+    throw new Error(`origin must be one exact origin, not '${value}': every sandboxed frame without allow-same-origin has the origin 'null'`)
+  }
+  let url
+  try { url = new URL(value) } catch { throw new Error(`origin must be one exact origin, not '${value}'`) }
+  if (url.origin !== 'null') return url.origin
+  // The URL parser does not know the origins of extensions and apps.
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]+$/i.test(value) && url.protocol !== 'file:') return value
+  throw new Error(`origin must be one exact origin, and '${value}' has none`)
+}
+
+/** @returns {string} Nobody but the peer that is asked can know it. */
+function randomRequestId() {
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
+  return `xo_${[...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')}`
+}
+
 // ---------------------------------------------------------------------------
 // RateLimiter
 // ---------------------------------------------------------------------------
@@ -131,8 +172,7 @@ export class CrossOriginBridge {
   #handlers = new Map()        // method -> handler(params, fromPodId)
   #rateLimiter
   #onLog
-  #pendingRequests = new Map() // requestId -> { resolve, reject, timer }
-  #nextId = 1
+  #pendingRequests = new Map() // requestId -> { resolve, reject, timer, peerId, origin, target }
   #defaultTimeout
 
   /**
@@ -165,18 +205,21 @@ export class CrossOriginBridge {
    *
    * @param {string} peerId
    * @param {object} opts
-   * @param {string} opts.origin          - Expected origin (e.g. 'https://example.com').
+   * @param {string} opts.origin          - Expected origin (e.g. 'https://example.com'); of a URL, its origin counts.
+   *   Not `'*'` or `'null'`, which name no one origin: a sandboxed frame without `allow-same-origin` has the origin
+   *   `'null'`, like every other one, so it cannot be a peer.
    * @param {string} [opts.trust]         - Trust level from TRUST_LEVELS. Default: VERIFIED.
    * @param {string[]} [opts.allowedMethods] - Methods this peer may call (VERIFIED only).
    */
   registerPeer(peerId, { origin, trust = TRUST_LEVELS.VERIFIED, allowedMethods = [] } = {}) {
     if (!peerId) throw new Error('peerId is required')
     if (!origin) throw new Error('origin is required')
+    const exact = exactOrigin(origin)
     if (trust && !Object.values(TRUST_LEVELS).includes(trust)) {
       throw new Error(`Unknown trust level: ${trust}`)
     }
     this.#peers.set(peerId, {
-      origin,
+      origin: exact,
       trust,
       allowedMethods: new Set(allowedMethods),
     })
@@ -296,7 +339,7 @@ export class CrossOriginBridge {
       throw new Error(`Peer "${peerId}" is isolated`)
     }
 
-    const requestId = `xo_${this.#nextId++}`
+    const requestId = randomRequestId()
     const message = {
       type: XO_REQUEST,
       requestId,
@@ -315,7 +358,7 @@ export class CrossOriginBridge {
           }, timeout)
         : null
 
-      this.#pendingRequests.set(requestId, { resolve, reject, timer, peerId })
+      this.#pendingRequests.set(requestId, { resolve, reject, timer, peerId, origin: peer.origin, target })
 
       if (target && typeof target.postMessage === 'function') {
         target.postMessage(message, peer.origin)
@@ -341,6 +384,9 @@ export class CrossOriginBridge {
     if (typeof data.type !== 'string') return
     if (!data.type.startsWith('mesh-xo-')) return
 
+    // An answer is judged by the request that it is for, not by who it says it is from.
+    if (data.type === XO_RESPONSE) return this.#handleResponse(event)
+
     const fromPeerId = data.fromPodId
     const peer = fromPeerId ? this.#peers.get(fromPeerId) : null
 
@@ -358,33 +404,27 @@ export class CrossOriginBridge {
      * The reply made it worse: `#sendResponse` fell back to
      * `postMessage(msg, '*')` with no peer, so the result went to any origin.
      *
-     * Scoped to XO_REQUEST: a RESPONSE legitimately carries no `fromPodId` --
-     * it is correlated by `requestId` against a request this side sent -- so
-     * refusing peerless messages outright breaks every reply.
+     * A RESPONSE does not come here: see `#handleResponse()`.
      */
-    if (!peer && data.type === XO_REQUEST) {
+    if (data.type !== XO_REQUEST) return
+    if (!peer) {
       this.#log(`Blocked request from unregistered sender: ${fromPeerId ?? '(no fromPodId)'}`)
       return
     }
 
     // Origin validation -- reject if the event origin doesn't match the registered origin
-    if (peer && event.origin && event.origin !== peer.origin) {
+    if (event.origin && event.origin !== peer.origin) {
       this.#log(`Origin mismatch for ${fromPeerId}: expected ${peer.origin}, got ${event.origin}`)
       return
     }
 
     // Rate limiting
-    if (fromPeerId && !this.#rateLimiter.check(fromPeerId)) {
+    if (!this.#rateLimiter.check(fromPeerId)) {
       this.#log(`Rate limit exceeded for ${fromPeerId}`)
       return
     }
-    if (fromPeerId) this.#rateLimiter.record(fromPeerId)
-
-    if (data.type === XO_REQUEST) {
-      this.#handleRequest(data, event.source, peer)
-    } else if (data.type === XO_RESPONSE) {
-      this.#handleResponse(data)
-    }
+    this.#rateLimiter.record(fromPeerId)
+    this.#handleRequest(data, event.source, peer)
   }
 
   // -------------------------------------------------------------------------
@@ -431,9 +471,15 @@ export class CrossOriginBridge {
     }
   }
 
-  #handleResponse(data) {
+  #handleResponse(event) {
+    const { data } = event
     const pending = this.#pendingRequests.get(data.requestId)
     if (!pending) return
+    // Any window can post here: only the one that was asked, still at the peer's origin, can answer.
+    if (!isAnswerFrom(event, pending.target, pending.origin)) {
+      this.#log(`Blocked an answer for "${pending.peerId}" (${pending.origin}) from ${event.origin}`)
+      return
+    }
     this.#pendingRequests.delete(data.requestId)
     if (pending.timer) clearTimeout(pending.timer)
     if (data.error) {
@@ -520,7 +566,7 @@ export class CrossOriginHandshake {
       }, timeout)
 
       const handler = (event) => {
-        if (event.origin !== origin) return
+        if (event.origin !== origin || !isAnswerFrom(event, targetWindow, origin)) return
         if (!event.data || event.data.type !== XO_HANDSHAKE_ACK) return
         clearTimeout(timer)
         if (typeof globalThis.removeEventListener === 'function') {
@@ -541,7 +587,9 @@ export class CrossOriginHandshake {
   }
 
   /**
-   * Accept a handshake from an incoming message event.
+   * Accept a handshake from an incoming message event. Any page can send
+   * one, and choose its `peerId`: check `event.origin` before you call this,
+   * and register the peer with that origin.
    *
    * @param {MessageEvent} event
    * @param {object} [opts]
