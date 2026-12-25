@@ -211,7 +211,7 @@ const service = attachService(node, undefined, createMeshProtocolService())
 const egress = createMeshEgress({
   service,
   registry: node.registry,                                  // the grants are the registry's
-  ...nodeDialer({ allowPrivate: [] }),                      // { dial, dialUdp, resolve, exchange } on wsh's address guard
+  ...nodeDialer({ allowPrivate: [] }),                      // { dial, dialUdp, resolve, exchange, wispCore } on wsh
   sets: { 'package-hosts': ['registry.npmjs.org:443', '*.alpinelinux.org:80,443'] },
   unattended: true,                                         // or an `indicator`: start() needs one of the two
   onAudit: (record) => console.log(record),
@@ -259,6 +259,7 @@ stats(), connections, started }`.
 | `resolve` | required | `({ name, wide, signal, timeoutMs }) => Promise<[{ address, class }]>`: the A records, checked by the same policy |
 | `exchange` | none | the fetch form's HTTP client, `({ url, method, headers, body, dial, signal, ... }) => Promise<{ status, headers, body }>`; `nodeDialer().exchange` builds it. **Without one the fetch form is answered `not-offered`.** The provider then sees what it fetches |
 | `dialUdp` | none | `({ host, port, wide, signal, timeoutMs }) => Promise<{ socket, address, class }>`: a datagram socket connected to the address that was checked (`nodeDialer().dialUdp`). Without one UDP is answered `not-offered` |
+| `wispCore` | none | the shared Wisp core, `@johnhenry/wsh/wisp` of wsh 0.69.0 or later. `nodeDialer().wispCore` is it, and the `./node` entry exports it for a provider with its own `dial`. With it, [Wisp](#wisp)'s stream rules are read by the shared parser |
 | `fetchMethods` | `['GET', 'HEAD']` | methods the fetch form serves: any of GET HEAD POST PUT PATCH DELETE OPTIONS (never CONNECT or TRACE) |
 | `identifyConsumers` | `false` | add `x-browsermesh-consumer: <pod id>` to each fetch request; off, the destination never learns who asked |
 | `auditUrls` | `'none'` | what the audit says of a fetched URL: `'none'` (the length of path and query only), `'path'` (and the path), `'full'` (and the query) |
@@ -357,7 +358,7 @@ Also on the consumer:
 
 ### The Node dialer: `nodeDialer`
 
-`import { nodeDialer } from '@johnhenry/browsermesh-egress/node'` returns `{ dial, dialUdp, resolve, exchange }`, the options
+`import { nodeDialer } from '@johnhenry/browsermesh-egress/node'` returns `{ dial, dialUdp, resolve, exchange, wispCore }`, the options
 the provider takes, on wsh's address guard (`@johnhenry/wsh/address-guard`). **This package classifies no address**: every
 decision goes through `resolveChecked`, `dialChecked` and `dialUdpChecked`. A name is resolved once, every answer is
 classified, and the connection (or the connected datagram socket) is made to an address that passed, never to the name again.

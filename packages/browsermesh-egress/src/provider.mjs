@@ -18,7 +18,7 @@ import { checkHost, setsCovering, compileSets, EGRESS_SCOPES } from './destinati
 import { BUDGET_NAMES, EgressError, REFUSAL_CODES, refusalAnswer } from './errors.mjs'
 import { CONSUMER_HEADER, DEFAULT_FETCH_METHODS, FETCH_USER_AGENT, KNOWN_METHODS, MAX_HEADERS, NO_BODY_STATUSES, REDIRECT_STATUSES, headerBytes, originOf, parseTarget, requestHeaders, responseHeaders } from './http-policy.mjs'
 import { createByteBudget, createInflight, createRateLimiter, resolveLimits } from './limits.mjs'
-import { combineStreamRules, parseStreamRules } from './wisp-policy.mjs'
+import { createWispRules, isWispCore } from './wisp-core.mjs'
 import { createWispGuard } from './wisp-guard.mjs'
 import { framedStreamTransport, serveWispSession } from './wisp-session.mjs'
 import {
@@ -122,10 +122,12 @@ const endedAnswer = (conn) => (conn.endReason === 'shutdown' ? refusalAnswer('sh
  *   needs the TCP (or UDP) grant a `connect` (or `udp`) to that host and port needs. Wisp streams reach public addresses only,
  *   judged on the address dialled (`classifyAddress`, wsh's classifier from `./node`, judges it again), and count against the
  *   limits above as connections do.
+ * @param {object} [opts.wispCore] - the shared Wisp core, `@johnhenry/wsh/wisp` of wsh 0.69.0 or later. `nodeDialer()` returns it, so
+ *   spreading that into these options passes it. The blocks of `wisp` are then read by it.
  */
 export function createMeshEgress({
   service, registry, dial, resolve, exchange, dialUdp, fetchMethods = DEFAULT_FETCH_METHODS, identifyConsumers = false, auditUrls = 'none', sets, wide, blockedPorts = DEFAULT_BLOCKED_PORTS,
-  blockedUdpPorts = DEFAULT_BLOCKED_UDP_PORTS, connectByResolvedAddress = false, keepAlive: keepAliveOption, limits: limitOptions, allowFrom, deny, verifyRequest, indicator, unattended, onAudit, onMeter, clock, recheckIntervalMs = 30_000, protocol = EGRESS_PROTOCOL, onLog, wisp: wispOption,
+  blockedUdpPorts = DEFAULT_BLOCKED_UDP_PORTS, connectByResolvedAddress = false, keepAlive: keepAliveOption, limits: limitOptions, allowFrom, deny, verifyRequest, indicator, unattended, onAudit, onMeter, clock, recheckIntervalMs = 30_000, protocol = EGRESS_PROTOCOL, onLog, wisp: wispOption, wispCore,
 } = {}) {
   const api = service && typeof service === 'object' ? (service.api ?? service) : null
   if (typeof api?.serveProtocol !== 'function') throw new TypeError('createMeshEgress: service is a mesh service with serveProtocol (createMeshProtocolService)')
@@ -173,7 +175,9 @@ export function createMeshEgress({
     } else throw new TypeError('createMeshEgress: allowFrom is a non-empty list of pod ids, or a function')
   }
 
+  if (wispCore !== undefined && !isWispCore(wispCore)) throw new TypeError('createMeshEgress: wispCore is the Wisp core of @johnhenry/wsh 0.69.0 or later (`nodeDialer()` and `wispCore` of the ./node entry give it)')
   // Wisp: off unless the operator says so. The ceiling is checked now, so a bad block refuses the provider, not the first session.
+  let wispRules = null
   let wispCeiling = null
   let wispRulesFor = null
   let wispClassify = null
@@ -181,7 +185,8 @@ export function createMeshEgress({
     const o = wispOption === true ? {} : wispOption
     if (!o || typeof o !== 'object' || Array.isArray(o)) throw new TypeError('createMeshEgress: wisp is true, or { rules, rulesFor, classifyAddress }')
     for (const k of Object.keys(o)) if (!['rules', 'rulesFor', 'classifyAddress'].includes(k)) throw new TypeError(`createMeshEgress: wisp.${k} is not an option (rules, rulesFor, classifyAddress)`)
-    wispCeiling = parseStreamRules(o.rules ?? {}, { where: 'createMeshEgress: wisp.rules' })
+    wispRules = createWispRules({ rules: o.rules ?? {}, where: 'createMeshEgress: wisp.rules', core: wispCore })
+    wispCeiling = wispRules.ceiling
     if (o.rulesFor !== undefined && typeof o.rulesFor !== 'function') throw new TypeError('createMeshEgress: wisp.rulesFor is a function of a pod id')
     if (o.classifyAddress !== undefined && typeof o.classifyAddress !== 'function') throw new TypeError('createMeshEgress: wisp.classifyAddress is a function of an address')
     wispRulesFor = o.rulesFor ?? null
@@ -1032,8 +1037,7 @@ export function createMeshEgress({
       if (!(await verified(req, 'wisp', { host: undefined, port: undefined }))) return refuse(req, 'wisp', refusalAnswer('bad-request'), { detail: 'request-unverified' })
       let rules
       try {
-        const block = wispRulesFor ? wispRulesFor(peer) : true
-        rules = combineStreamRules(wispCeiling, block === true || block === undefined || block === null ? true : parseStreamRules(block, { where: 'wisp.rulesFor', grant: true }))
+        rules = wispRules.forPeer(wispRulesFor ? wispRulesFor(peer) : true)
       } catch (e) {
         log('egress:wisp-rules', { peer, why: e?.message })
         return refuse(req, 'wisp', refusalAnswer('wisp-not-granted'))

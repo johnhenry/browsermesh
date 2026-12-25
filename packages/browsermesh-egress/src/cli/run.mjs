@@ -78,8 +78,9 @@ export async function main(argv, { stdout, stderr, startNode = startMeshNode, di
   }
   // Wisp: the file's ceiling and each opted-in grant's block; the opt-in itself is the grant's `egress:wisp:open` scope.
   if (options.wisp) {
-    let classifyAddress
-    try { ({ classifyAddress } = await import('../node.mjs')) } catch { classifyAddress = undefined }
+    let classifyAddress, wispCore
+    try { ({ classifyAddress, wispCore } = await import('../node.mjs')) } catch { /* no wsh: the dialer has already said so */ }
+    settings.wispCore ??= wispCore
     settings.wisp = { rules: options.wisp.rules, rulesFor: (peer) => options.wisp.perPeer.get(peer), ...(classifyAddress ? { classifyAddress } : {}) }
   }
   // The same construction the running provider gets, against a stub: a bad limit or set is found by the dry run too.
