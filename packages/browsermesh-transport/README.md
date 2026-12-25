@@ -97,8 +97,8 @@ parses it (`@johnhenry/browsermesh-apps`' `ctx.onIncomingData()` does). A custom
 
 ### One transport, one connection
 
-`connect()` and `handleOffer()` resolve when the data channel is open. When a step fails (the signaler throws, the answer cannot be used, a second and different answer comes before the channel is open
-or does not come, the connection closes), they reject, the connection is closed and `close` fires; `connect()` can then be called again,
+`connect()` and `handleOffer()` resolve when the data channel is open. When a step fails (the signaler throws, the answer cannot be used
+or does not come, a second, different answer comes before the channel is open, the connection closes), they reject, the connection is closed and `close` fires; `connect()` can then be called again,
 also in the `close` handler.
 
 `handleOffer()` on a transport that is connecting or connected is refused, and the connection it has is left alone. When two pods offer to
