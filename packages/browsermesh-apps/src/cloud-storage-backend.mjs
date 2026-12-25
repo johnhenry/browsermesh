@@ -379,6 +379,9 @@ function resolveCloudStorageBackendClass() {
   /** @type {Promise<void>|null} in-flight readiness bootstrap, shared by concurrent callers */
   #ready = null
 
+  /** @type {string} what the names of the databases, and of the locks on them, start with */
+  #prefix
+
   /** @type {string} node id used as the LWWMap tiebreak/attribution for local writes */
   #nodeId
 
@@ -422,7 +425,7 @@ function resolveCloudStorageBackendClass() {
       throw new Error('CloudStorageBackend: bucket is required')
     }
     this.#bucket = bucket
-    const prefix = dbName || `cloud-storage-${bucket}`
+    const prefix = this.#prefix = dbName || `cloud-storage-${bucket}`
 
     this.#chunkStore = chunkStore || new IndexedDBChunkStore({ dbName: `${prefix}-chunks` })
     this.#manifestStorage = manifestStorage || new IndexedDBSyncStorage({ dbName: `${prefix}-manifest` })
@@ -709,26 +712,53 @@ function resolveCloudStorageBackendClass() {
   async #ensureKey() {
     await this.#ensureReady()
     if (this.#bucketKey) return
+    await this.#loadKey() // another instance on this storage (a second tab) may have created it since
+    if (this.#bucketKey) return
     if (this.#mayCreateKey && !(await this.#mayCreateKey())) throw new Error(KEY_NOT_AVAILABLE)
     if (this.#bucketKey) return // created or received while the guard was asked
-    // Set before the save's await: `peekKeyRaw()`/`importKeyRaw()` read
-    // `#bucketKey` first, so a key arriving during the save is compared
-    // with this one instead of being written over it.
-    this.#bucketKey = generateKey()
-    await this.#saveKeyDocs()
+    await this.#saveKeyDocs({ createKey: true })
   }
 
   async #loadManifest() {
     const docs = await this.#manifestStorage.load()
     if (docs && docs.length > 0) {
       const doc = docs.find((d) => d.id === MANIFEST_DOC_ID) || docs[0]
-      this.#manifest = LWWMap.fromJSON(doc)
+      this.#manifest = this.#manifest.merge(LWWMap.fromJSON(doc))
     }
   }
 
-  async #saveManifest() {
-    const json = this.#manifest.toJSON()
-    await this.#manifestStorage.save([{ id: MANIFEST_DOC_ID, ...json }])
+  /**
+   * Persist the manifest. `save()` replaces what is stored, and another
+   * instance on the same storage (a second tab) may have stored entries this
+   * one has not read: they are merged in first, by the manifest's own
+   * last-write-wins rule.
+   */
+  #saveManifest() {
+    return this.#exclusive('manifest', async () => {
+      await this.#loadManifest()
+      await this.#manifestStorage.save([{ id: MANIFEST_DOC_ID, ...this.#manifest.toJSON() }])
+    })
+  }
+
+  /**
+   * Run `fn`, which reads and then writes one of the storages, with no other
+   * instance on that storage doing the same meanwhile, in this page or in
+   * another one (Web Locks). Where there are no Web Locks (a page that is not
+   * a secure context) it just runs.
+   * @template T
+   * @param {'manifest'|'keys'} part
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  async #exclusive(part, fn) {
+    let started = false
+    const run = () => { started = true; return fn() }
+    try {
+      return await (globalThis.navigator?.locks ? navigator.locks.request(`${this.#prefix}-${part}`, run) : run())
+    } catch (err) {
+      if (started) throw err
+      return run() // the page may not use locks
+    }
   }
 
   async #loadKey() {
@@ -746,18 +776,27 @@ function resolveCloudStorageBackendClass() {
    * founder stays as stored unless `founder` is given, and so does a key this
    * instance does not hold: another one on the same storage (a second tab) may
    * have written either at any time.
-   * @param {{podId: string, replace: boolean}} [founder] - `replace`: also if another one is stored.
+   * @param {object} [what]
+   * @param {{podId: string, replace: boolean}} [what.founder] - `replace`: also if another one is stored.
+   * @param {boolean} [what.createKey] - if no key is held or stored, create one.
    * @returns {Promise<string|null>} The founder now stored.
    */
-  #saveKeyDocs(founder) {
-    const save = this.#keyDocsSave.then(async () => {
+  #saveKeyDocs({ founder, createKey = false } = {}) {
+    const save = this.#keyDocsSave.then(() => this.#exclusive('keys', async () => {
       const stored = (await this.#keyStorage.load()) || []
       let founderDoc = stored.find((d) => d.id === FOUNDER_DOC_ID)
       if (founder && (!founderDoc || founder.replace)) founderDoc = { id: FOUNDER_DOC_ID, podId: founder.podId }
+      if (createKey && !this.#bucketKey) {
+        // Set before the save's await: `peekKeyRaw()`/`importKeyRaw()` read
+        // `#bucketKey` first, so a key arriving during the save is compared
+        // with this one instead of being written over it.
+        const doc = findKeyDoc(stored)
+        this.#bucketKey = doc ? fromBase64(doc.key) : generateKey()
+      }
       const keyDoc = this.#bucketKey ? { id: KEY_DOC_ID, key: toBase64(this.#bucketKey) } : findKeyDoc(stored)
       await this.#keyStorage.save([keyDoc, founderDoc].filter(Boolean))
       return founderDoc?.podId ?? null
-    })
+    }))
     this.#keyDocsSave = save.catch(() => {})
     return save
   }
@@ -789,7 +828,7 @@ function resolveCloudStorageBackendClass() {
     if (!podId || typeof podId !== 'string') {
       throw new Error('CloudStorageBackend.saveFounder: podId is required and must be a non-empty string')
     }
-    return this.#saveKeyDocs({ podId, replace })
+    return this.#saveKeyDocs({ founder: { podId, replace } })
   }
 
   /**
