@@ -84,6 +84,9 @@ Locally you may point Playwright at a browser you already have with
   the untrusted label, cancel reaching the tool's signal, list-changed. wsh's browser-safe `page` entry is
   served from `node_modules` for this (`/vendor/wsh/`), the one third-party module the harness serves; the
   default DOM dialog of that bridge is not used (the harness answers with its own `prompt`).
+- The `sendBuffer` option on a browser's own data channel (`send-buffer.spec.mjs`, #491): a 4 MiB burst arrives whole and in
+  order with the option off and on; on, part of it is held on the page's side, the channel's buffer stays at the high-water
+  mark and one frame at most, and `bufferedamountlow` drains the rest. The times it prints are a reading, not a check.
 - A page that answers real HTTP (`@johnhenry/browsermesh-ingress`, `ingress.spec.mjs`, `docs/design/http-ingress.md`):
   the page serves a `(Request) => Response` handler on the protocol `http`, the ingress and a Node listener run in
   the test process (a real `node-datachannel` peer for the page's own `RTCPeerConnection`, signalled through
@@ -102,6 +105,10 @@ Locally you may point Playwright at a browser you already have with
   spec loads, boots under the strict policy with the `realm` option (the realm package imported lazily, the signed
   descriptor made in the test process and handed in as text) and `node.realm` holds the descriptor; without the option
   the realm package is never fetched. Joining a realm from a page is not covered yet (the later slices of #479).
+- `SharedWorkerRelayStrategy` with its default worker (`shared-worker.spec.mjs`): two pages of one origin end up on the
+  same `SharedWorker` and find each other; a page of another origin does not, nor does a page of that origin embedded in
+  another site. Only these pages get `worker-src data:`; on a page without it `start()` rejects. Firefox runs with
+  partitioned storage (`network.cookie.cookieBehavior` 5, what it ships), which Playwright turns off.
 - Examples 01, 02 and 05 unmodified in a page (their own transports stay
   simulated).
 - The packages load and run under the strict policy above.

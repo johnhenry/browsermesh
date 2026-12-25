@@ -894,7 +894,8 @@ granted peer, or a second admin, that calls `put()`, `get()` or `grant()` before
 the key has arrived waits for it up to `manifestWaitMs` (3 s by default; also a
 per-call option of `put` and `get`), then gets an `Error` with
 `code: 'CLOUD_STORAGE_KEY_UNAVAILABLE'` and nothing has been written or granted:
-try again later. A peer that has no `founder` (below) and has not received any
+try again later. While it waits it asks the bucket's admins for the key again, so
+one lost message does not lock a peer out. A peer that has no `founder` (below) and has not received any
 grant for the bucket yet cannot know that it will: a `put()` there starts a
 separate local bucket with its own key, and that peer then follows no other
 founder for it.
@@ -932,6 +933,11 @@ it. That peer goes on reading and writing, but sends the key to nobody until it
 is given `founder`, or `becomeAdmin()` is called on the peer that created the
 bucket. `MeshKv` and `createGrantLogService()` take `founder` too; a `MeshKv`
 store lives in memory, so there pass it on every start.
+
+A granted peer that an earlier release let make a key of its own cannot read the
+bucket, and the key it is sent is refused: a stored key is never replaced, because
+objects may need it. Such a peer joins again with a new `dbName`. What it wrote
+under its own key stays readable under the old one.
 
 Revoking `admin` ends an admin's authority from that point in the log, but the
 order of the log is the signers' own clocks and grants already made stay. To cut
