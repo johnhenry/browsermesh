@@ -1086,11 +1086,20 @@ export class DirectInputHandshake {
 /** Ends an attempt to answer an offer when a newer offer of the same peer has come. */
 const REPLACED = new Error('replaced by a newer offer')
 
-/** The time an answer gets before a newer offer of the same peer takes its place, and between two answers when the first failed. */
+/** The time between two answers to the same peer when the first failed. */
 const ANSWER_INTERVAL_MS = 250
 
-/** The same once ICE is connected: the peer has our answer, and only DTLS and the data channel are left. */
+/** The time an answer gets before a newer offer of the same peer takes its place. ICE needs a round trip to connect, and nothing says earlier how long that is. */
+const ANSWER_TURN_MS = 400
+
+/** The same once ICE is connected: the peer has our answer, and only DTLS and the data channel are left. Longer on a slow network, see `turnOf()`. */
 const CONNECTING_ANSWER_MS = 1000
+
+/** The longest that becomes on a slow network. */
+const SLOW_ANSWER_MS = 3000
+
+/** How long a whole connection takes, in multiples of the time until ICE is connected: about 5 (one round trip for ICE, four for DTLS and SCTP), and some reserve. */
+const CONNECTION_PER_ICE = 6
 
 /** The same for an offer whose sender the signalling server vouched for, when the newer one has no such word (the peer may have changed servers). */
 const VERIFIED_ANSWER_MS = 3000
@@ -1114,9 +1123,11 @@ function isWorthJoining(entry) {
   return entry.connected || !('offer' in entry) || isUsableOffer(entry.offer) || isUsableOffer(entry.next?.offer)
 }
 
-/** Whether the peer's ICE checks have come through on a transport, as far as it tells. */
-function isIceConnected(transport) {
-  return ['connected', 'completed'].includes(transport?.getStats?.().iceState)
+/** How long an answer may take on this transport before a newer offer takes its place, by what is known of its ICE now. */
+function turnOf(transport) {
+  const { iceState, iceConnectedMs = 0 } = transport?.getStats?.() ?? {}
+  if (!['connected', 'completed'].includes(iceState)) return ANSWER_TURN_MS
+  return Math.min(SLOW_ANSWER_MS, Math.max(CONNECTING_ANSWER_MS, iceConnectedMs * CONNECTION_PER_ICE))
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -1179,7 +1190,7 @@ export class HandshakeCoordinator {
    * @property {object} [offer] - Answering side: the offer that is being answered.
    * @property {object} [opts] - Answering side: the options of that acceptConnection().
    * @property {{ offer: object, opts?: object, at: number }|null} [next] - The newest offer, or request for one, that has not been acted
-   *   on. While an offer is being answered it takes over after ANSWER_INTERVAL_MS; once connected it counts if the connection closes soon.
+   *   on. While an offer is being answered it takes over when that one has had its turn (see `turnOf()`); once connected it counts if the connection closes soon.
    * @property {Set<string>} [replaced] - Answering side: the SDP of the offers that were replaced.
    * @property {number|null} [startedAt] - Answering side: when the attempt that is under way began, null between two attempts.
    * @property {object} [replaceTimer] - Answering side: runs until `next` takes over.
@@ -1381,8 +1392,8 @@ export class HandshakeCoordinator {
    *
    * One offer of a peer is answered at a time, on one transport. The same offer again joins the answer that is under way. A
    * different one means that the peer gave up on the first (our answer was lost): it takes the place of the first, but not before
-   * that has had 250 ms (a second when its ICE is connected by then, 3 s when the signalling server vouched for the sender of the
-   * first one and not of the new one), and of several that wait only the newest counts. Everybody who waits gets the connection
+   * that has had 400 ms (one to 3 s when its ICE is connected by then, depending on how long ICE took; 3 s when the signalling
+   * server vouched for the sender of the first one and not of the new one), and of several that wait only the newest counts. Everybody who waits gets the connection
    * that comes up. An offer without a usable SDP is refused and changes nothing, and one that was replaced before is not answered
    * again. An answer that leads to no connection in 35 s is given up; the side that offered has given up by then, after 30 s, and
    * can be asked for a new offer.
@@ -1484,11 +1495,11 @@ export class HandshakeCoordinator {
     if (entry.connected || entry.startedAt === null) return
     this.#onLog(2, `New offer from ${remotePodId}: it replaces the one that is being answered`)
     clearTimeout(entry.replaceTimer)
-    const time = verified(entry.offer) && !verified(next.offer) ? VERIFIED_ANSWER_MS : ANSWER_INTERVAL_MS
+    const time = verified(entry.offer) && !verified(next.offer) ? VERIFIED_ANSWER_MS : ANSWER_TURN_MS
     const replaceAfter = (ms) => {
       const wait = entry.startedAt + ms - Date.now()
       if (wait > 0) entry.replaceTimer = setTimeout(replaceAfter, wait, ms)
-      else if (ms < CONNECTING_ANSWER_MS && isIceConnected(entry.transport)) replaceAfter(CONNECTING_ANSWER_MS)
+      else if (ms < turnOf(entry.transport)) replaceAfter(turnOf(entry.transport))
       else entry.abort(REPLACED)
     }
     replaceAfter(time)
