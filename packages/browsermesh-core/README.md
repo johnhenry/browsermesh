@@ -183,6 +183,10 @@ Only the lower pod id of a pair ever sends an offer, so two pods that dial each 
 
 The request travels as `{ type: 'signal', signal: 'request-offer' }`, which existing signalling servers already forward. A pod on a release that predates it ignores it: the higher id's call then times out unless that pod dials too, as it always did.
 
+When a connection closes, the coordinator forgets it, and the next `connectToPeer()` makes a new one, also when you call it in the transport's own `close` handler.
+
+When a message is lost, both sides give up by themselves. The side that offered gives up 30 s after its offer if no answer has come. The side that answered gives up after 35 s without a connection, or at once when a different offer comes from the same peer: that offer is then answered in place of the first. So a second dial connects. An answer that comes after the offering side gave up is ignored. If it comes while that side is dialling again, it cannot be told from the answer to the new offer, and that dial fails; the next one connects.
+
 ## Padding group-key envelopes
 
 `GroupKeyManager.encrypt()` leaks the exact plaintext length to anything that
