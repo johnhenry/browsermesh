@@ -33,24 +33,23 @@
  *
  * @module serverless-fetch
  *
- * `@johnhenry/browsermesh-discovery` (an optional peerDependency) is
- * lazily resolved via `createLazyRequire(import.meta.url)`
- * (`./internal/lazy-node-require.mjs`, itself using
- * `process.getBuiltinModule('module')` rather than a static
- * `import ... from 'node:module'`, so no Node-only code runs merely from
- * importing this file -- see issue #183), not a dynamic `import()`.
+ * `@johnhenry/browsermesh-discovery` (an optional peerDependency) is looked up when it is
+ * first needed (`./internal/optional-peers.mjs`), so importing this file needs neither
+ * the peer nor Node. A browser page imports `@johnhenry/browsermesh-apps/peers/discovery`
+ * first; Node finds the peer by itself (#183, #550).
+ * It is looked up synchronously, not with a dynamic `import()`:
  * `createServerlessFetchRouter()` is synchronous, has a directly-tested
  * synchronous validation-throw contract (`test/serverless-fetch.test.mjs`'s
  * `assert.throws(...)`), and returns a real `MeshFetchRouter` instance
  * directly to ~10 synchronous call sites in its own test file -- an async
  * `import()` would have broken all of that (see the CHANGELOG entry
- * documenting this fix across the package). `require()` resolves lazily
+ * documenting this fix across the package). The peer is looked up
  * (only when `createServerlessFetchRouter()` is actually called, after its
  * own validation throw) while staying fully synchronous, so none of that
  * changes.
  */
 
-import { createLazyRequire } from './internal/lazy-node-require.mjs'
+import { optionalPeer } from './internal/optional-peers.mjs'
 
 import { decodeWireResponse } from './serverless-wire.mjs'
 
@@ -76,8 +75,7 @@ export function createServerlessFetchRouter(meshRpcApi, { resolveSite } = {}) {
   }
 
   // Lazy, synchronous (see module doc comment).
-  const require = createLazyRequire(import.meta.url)
-  const { MeshFetchRouter } = require('@johnhenry/browsermesh-discovery')
+  const { MeshFetchRouter } = optionalPeer('discovery', 'createServerlessFetchRouter()')
 
   return new MeshFetchRouter({
     onRpc: async ({ podId: siteOrPodId, method, path, headers, body }) => {

@@ -167,16 +167,42 @@ describe('browser-safe package root (issue #183)', () => {
     }
   })
 
-  it('remaining optional-peer paths use the lazy require helper', () => {
-    // mesh-fetch now uses the shared primitives parser directly. Its factory
-    // is exercised without process in mesh-fetch-http.test.mjs.
-    for (const name of PREVIOUSLY_AFFECTED_FILES.filter(name => name !== 'mesh-fetch.mjs')) {
-      const source = readFileSync(path.join(SRC_DIR, name), 'utf8')
-      assert.match(
-        source,
-        /createLazyRequire\(import\.meta\.url\)/,
-        `${name} should resolve its optional peer via createLazyRequire(import.meta.url), not a top-level createRequire`,
-      )
+  it('optional peers are looked up in one place, and every file that does is used in a real page (#550)', async () => {
+    const { uses } = await import('../../../tests/browser/harness/optional-peers.mjs')
+    const lookups = []
+    for (const [file, source] of collectReachableFiles(ENTRY)) {
+      const name = path.relative(SRC_DIR, file)
+      const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+      if (name.startsWith('internal' + path.sep)) continue
+      assert.doesNotMatch(code, /createLazyRequire|getBuiltinModule|createRequire/, `${name}: use optionalPeer() (src/internal/optional-peers.mjs)`)
+      assert.doesNotMatch(code, /import\(\s*['"`]node:crypto/, `${name}: use nodeBuiltin() (src/internal/lazy-node-require.mjs)`)
+      assert.doesNotMatch(code, /(?<![.\w])require\(/, `${name} calls require(), which a browser does not have`)
+      if (/(?<!\w)optionalPeer\(/.test(code)) lookups.push(name)
+    }
+    assert.ok(lookups.length >= 5, `found ${lookups}`)
+    for (const name of lookups) assert.equal(typeof uses[name], 'function', `${name} needs a use in tests/browser/harness/optional-peers.mjs`)
+  })
+
+  it('in Node an optional peer needs no import, and is the same instance as an import gives', async () => {
+    const { optionalPeer } = await import('../src/internal/optional-peers.mjs')
+    const netway = await import('@johnhenry/browsermesh-netway')
+    assert.equal(optionalPeer('netway', 'a test').Backend, netway.Backend)
+  })
+
+  it('without Node, the error names the import to add, and after that import the peer is there', async () => {
+    const { optionalPeer } = await import('../src/internal/optional-peers.mjs')
+    const real = process.getBuiltinModule
+    // @ts-ignore -- as in a browser
+    delete process.getBuiltinModule
+    try {
+      for (const peer of ['netway', 'discovery']) {
+        assert.throws(() => optionalPeer(peer, 'createThing()'), new RegExp(`createThing\\(\\) needs .*browsermesh-${peer}.*import '@johnhenry/browsermesh-apps/peers/${peer}'`))
+        await import(`../src/peers/${peer}.mjs`)
+        const got = optionalPeer(peer, 'createThing()')
+        for (const [name, value] of Object.entries(got)) assert.notEqual(value, undefined, `${peer}.${name}`)
+      }
+    } finally {
+      process.getBuiltinModule = real
     }
   })
 

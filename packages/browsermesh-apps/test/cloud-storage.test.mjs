@@ -696,6 +696,48 @@ describe('CloudStorage: getObject()/stat() surface contentType/metadata', () => 
 // real bucket, and its own writes must never reach it either.
 // ---------------------------------------------------------------------------
 
+describe('CloudStorage: large objects', () => {
+  it('base64 of 1 MB works without Buffer, as in a page', async () => {
+    const { toBase64, fromBase64 } = await import('../src/internal/base64.mjs')
+    const data = new Uint8Array(1_000_000).map((_, i) => (i * 31) % 251)
+    const { Buffer } = globalThis
+    globalThis.Buffer = undefined
+    let text, back
+    try {
+      text = toBase64(data)
+      back = fromBase64(text)
+    } finally {
+      globalThis.Buffer = Buffer
+    }
+    assert.ok(text === Buffer.from(data).toString('base64'))
+    assert.ok(Buffer.from(back).equals(Buffer.from(data)))
+  })
+
+  it('the largest object that put() takes can be read back; one byte more is refused, names the limit and stores nothing', async () => {
+    const bus = createBus()
+    const alice = await createPeer('alice')
+    const store = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: freshDbName('alice'), manifestWaitMs: 50 })
+    const opts = { contentType: 'text/plain; charset="utf-8"', metadata: { name: 'Zoë' } }
+    try {
+      const tooLarge = await store.put('big', new Uint8Array(16 * 1024 * 1024), opts).then(() => null, (e) => e)
+      assert.equal(tooLarge?.code, 'CLOUD_STORAGE_TOO_LARGE')
+      const limit = Number(/at most (\d+) bytes/.exec(tooLarge.message)[1])
+      assert.ok(limit > 12_582_000 && limit < 12 * 1024 * 1024, `limit ${limit}`)
+      await assert.rejects(store.put('big', new Uint8Array(limit + 1), opts), { code: 'CLOUD_STORAGE_TOO_LARGE' })
+      assert.deepEqual(await store.list(), [])
+
+      const data = Buffer.alloc(limit)
+      for (let i = 0; i < limit; i += 1) data[i] = (i * 31) % 251
+      assert.equal((await store.put('big', data, opts)).size, limit)
+      assert.ok(data.equals(await store.get('big')))
+      await store.put('small', 'still works')
+      assert.equal(dec.decode(await store.get('small')), 'still works')
+    } finally {
+      await store.close()
+    }
+  })
+})
+
 describe('CloudStorage: unauthorized peer', () => {
   it("get() fails cleanly (CloudStorageNotFoundError) for a key it was never granted access to, and put() never leaks into the real bucket", async () => {
     const bus = createBus()

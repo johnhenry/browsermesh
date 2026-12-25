@@ -3,6 +3,8 @@
  * bound to a given module URL -- WITHOUT ever writing
  * `import { createRequire } from 'node:module'` at a file's top level.
  *
+ * `optional-peers.mjs` is the only file that uses `createLazyRequire()`.
+ *
  * Why this exists: several files in this package resolve an optional
  * peerDependency lazily via `require()` rather than a dynamic `import()`,
  * because the call site is synchronous (a constructor, or a factory whose
@@ -39,4 +41,18 @@ export function createLazyRequire(url) {
   }
   const { createRequire } = getBuiltinModule('module')
   return createRequire(url)
+}
+
+/**
+ * A Node built-in module, looked up without an `import`. A page would try to load `import('node:crypto')` as a script: its content
+ * security policy reports that, and a bundler has to be told about the name.
+ *
+ * @param {string} name - `node:crypto` and so on.
+ * @returns {any}
+ * @throws {Error} Outside Node.js, so that the caller uses what the browser has.
+ */
+export function nodeBuiltin(name) {
+  const getBuiltinModule = typeof process !== 'undefined' && process.getBuiltinModule
+  if (!getBuiltinModule) throw new Error(`${name} needs Node.js`)
+  return getBuiltinModule(name)
 }
