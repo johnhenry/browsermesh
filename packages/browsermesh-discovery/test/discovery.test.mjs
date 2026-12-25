@@ -1173,3 +1173,165 @@ describe('SharedWorkerRelayStrategy', () => {
     assert.equal(RELAY_QUERY, 0x97);
   });
 });
+
+describe('SharedWorkerRelayStrategy with its default worker', () => {
+  const TOKEN_KEY = 'browsermesh-mesh-relay';
+  const names = ['SharedWorker', 'localStorage'];
+  const before = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  /** @type {Map<string, {onconnect: Function}>} the workers of the "browser", by URL and name as in a real one */
+  let workers;
+  /** @type {Map<string, string>} */
+  let stored;
+  let started;
+
+  const define = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  const storageOver = (map) => ({
+    getItem: (key) => map.get(key) ?? null,
+    setItem: (key, value) => { map.set(key, String(value)); },
+  });
+
+  beforeEach(() => {
+    workers = new Map();
+    stored = new Map();
+    started = [];
+    define('localStorage', storageOver(stored));
+    // Runs the real worker script, one instance per URL and name.
+    define('SharedWorker', class {
+      constructor(url, name) {
+        const id = `${name} ${url}`;
+        if (!workers.has(id)) {
+          const scope = {};
+          new Function('self', decodeURIComponent(url.slice(url.indexOf(',') + 1)))(scope);
+          workers.set(id, scope);
+        }
+        const { port1, port2 } = new MessageChannel();
+        port1.unref();
+        port2.unref();
+        this.port = port1;
+        workers.get(id).onconnect({ ports: [port2] });
+      }
+    });
+  });
+
+  afterEach(async () => {
+    for (const s of started) await s.stop();
+    names.forEach((name, i) => (before[i] ? Object.defineProperty(globalThis, name, before[i]) : delete globalThis[name]));
+  });
+
+  /** Stopped after the test, whatever it does: an open port would keep the process alive. */
+  function strategy() {
+    started.push(new SharedWorkerRelayStrategy());
+    return started.at(-1);
+  }
+
+  async function pod(podId, { ttl } = {}) {
+    const s = strategy();
+    await s.start();
+    const record = new DiscoveryRecord({ podId, ttl });
+    await s.announce(record);
+    return { s, record, found: async () => (await s.query()).map((r) => r.podId) };
+  }
+  /** Ask until `who` finds exactly `ids`: an answer arrives after the query that asked for it. */
+  async function finds(who, ids) {
+    let got;
+    for (let i = 0; i < 50; i++) {
+      got = await who.found();
+      if (JSON.stringify(got) === JSON.stringify(ids)) return;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.deepEqual(got, ids);
+  }
+
+  it('pages that share localStorage find each other', async () => {
+    const [a, b] = [await pod('a'), await pod('b')];
+    await finds(a, ['b']);
+    await finds(b, ['a']);
+    assert.equal(workers.size, 1);
+    assert.match([...workers.keys()][0], /^browsermesh-mesh-relay:[0-9a-f]{32} data:text\/javascript,/);
+  });
+
+  it('pages with another localStorage (another storage partition) do not, even if the browser would share the worker', async () => {
+    const a = await pod('a');
+    define('localStorage', storageOver(new Map()));
+    const b = await pod('b');
+    for (let i = 0; i < 5; i++) {
+      assert.deepEqual(await b.found(), []);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(workers.size, 2);
+  });
+
+  it('two pages that store a token at the same time end up on one worker', async () => {
+    // b does not see a's token yet, so it stores its own over it.
+    const a = await pod('a');
+    const real = storageOver(stored);
+    let blind = true;
+    define('localStorage', {
+      getItem: (key) => (blind ? null : real.getItem(key)),
+      setItem: (key, value) => { blind = false; real.setItem(key, value); },
+    });
+    const b = await pod('b');
+    assert.equal(workers.size, 2);
+    await finds(a, ['b']);
+    await finds(b, ['a']); // a registered again on the worker it moved to
+  });
+
+  it('pages stay together after the storage is cleared', async () => {
+    const [a, b] = [await pod('a'), await pod('b')];
+    await finds(a, ['b']);
+    const old = stored.get(TOKEN_KEY);
+    stored.clear();
+    const c = await pod('c');
+    assert.notEqual(stored.get(TOKEN_KEY), old);
+    await finds(a, ['b', 'c']).catch(() => finds(a, ['c', 'b']));
+    await finds(b, ['a', 'c']).catch(() => finds(b, ['c', 'a']));
+    await finds(c, ['a', 'b']);
+  });
+
+  it('start() rejects where localStorage throws, keeps nothing or is missing', async () => {
+    const denied = () => { throw new Error('denied'); };
+    for (const storage of [{ getItem: denied, setItem: denied }, { getItem: () => null, setItem: denied }, { getItem: () => null, setItem() {} }, undefined]) {
+      define('localStorage', storage);
+      const s = strategy();
+      await assert.rejects(() => s.start(), /needs localStorage.*createWorkerFn/);
+      assert.equal(s.active, false);
+    }
+    assert.equal(workers.size, 0);
+  });
+
+  it('start() rejects when the browser refuses the worker', async () => {
+    define('SharedWorker', class {
+      port = new MessageChannel().port1;
+      constructor() {
+        setTimeout(() => this.onerror?.({ type: 'error' }), 1);
+      }
+    });
+    const s = strategy();
+    await assert.rejects(() => s.start(), /did not start.*worker-src data:/);
+    assert.equal(s.active, false);
+  });
+
+  it('stop() while start() waits for the worker leaves the strategy stopped', async () => {
+    const s = strategy();
+    const starting = s.start();
+    await s.stop();
+    await starting;
+    assert.equal(s.active, false);
+    await s.start();
+    assert.equal(s.active, true);
+    await s.stop();
+  });
+
+  it('a page that was closed is forgotten after its ttl, an open one that announces the same record again is not', async () => {
+    const [closed, open] = [await pod('closed', { ttl: 60 }), await pod('open', { ttl: 60 })];
+    const late = await pod('late');
+    await finds(late, ['closed', 'open']);
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      await open.s.announce(open.record);
+    }
+    const next = await pod('next');
+    await finds(next, ['open', 'late']).catch(() => finds(next, ['late', 'open']));
+    assert.equal(closed.s.active, true, 'it never unregistered');
+  });
+});
