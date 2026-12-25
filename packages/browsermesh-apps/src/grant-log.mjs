@@ -226,9 +226,7 @@
  *     revocation, or an admin without its removal, and so can the log of any
  *     peer that leaves one out. An admin could grant it anyway. (An admin that
  *     was removed can still pass for one with a peer that has not been told.
- *     And it can sign a record with a time from before its removal, for a
- *     friend: sent by that friend, it counts. See "revocation is not
- *     retroactive" above.)
+ *     See also "revocation is not retroactive" above.)
  *   - A node may sign with an admin identity of its wallet that is not its pod
  *     id (`signedByPodId`). Then the sender is not the admin, and the
  *     signatures of the records do not show that nothing was left out. So the
