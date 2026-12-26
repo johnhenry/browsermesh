@@ -137,6 +137,36 @@ test('with signed descriptions required, descriptions swapped by the signalling 
 })
 
 // What was proven, was proven of one connection: a description that is not of that connection does not inherit it.
+test('the ICE candidates of a renegotiation may arrive before its descriptions', async ({ servers, open }) => {
+  const { alice, bob } = await pair(open, servers.a, { identity: true })
+  await alice.evaluate(() => window.bm.rtcOffer())
+  await until(alice, () => window.bm.rtcOpen())
+  await until(bob, () => window.bm.rtcOpen())
+  // From here on, a description leaves when the candidates that go with it have left.
+  for (const page of [alice, bob]) {
+    await page.evaluate(() => {
+      const { ws } = window.bm.rtc
+      const send = ws.send.bind(ws)
+      ws.send = (text) => { if (JSON.parse(text).envelope?.description) setTimeout(send, 200, text); else send(text) }
+      window.bm.rtc.candidatesRefused = 0
+    })
+  }
+  for (const [n, from] of [alice, bob, alice].entries()) {
+    const answered = await from.evaluate(() => window.bm.rtc.answered)
+    await from.evaluate(() => window.bm.rtcRenegotiate())
+    await until(from, (x) => window.bm.rtc.answered > x, answered)
+    for (const [page, other] of [[alice, bob], [bob, alice]]) {
+      await page.evaluate((x) => window.bm.rtcSend({ n: x }), n)
+      await until(other, (x) => window.bm.rtc.inbox.some((m) => m.n === x), n)
+    }
+  }
+  for (const page of [alice, bob]) {
+    expect(await status(page)).toMatchObject({ state: 'connected', bound: true, refusals: [] })
+    // Firefox refuses a candidate of which it does not have the description yet.
+    expect(await page.evaluate(() => window.bm.rtc.candidatesRefused)).toBe(0)
+  }
+})
+
 for (const unsigned of [false, true]) {
   const who = unsigned ? 'descriptions without a signature (an older peer)' : 'signed descriptions'
   const bound = async ({ servers, open }) => {
