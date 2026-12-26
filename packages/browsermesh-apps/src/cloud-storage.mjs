@@ -260,6 +260,10 @@
  *   - `cloud-storage:delete-completed` `{bucket, key}`
  *   - `cloud-storage:admin-bootstrapped` `{bucket}` -- `becomeAdmin()` finished.
  *   - `cloud-storage:grant-issued` `{bucket, pubKey, scopes}` -- `grant()` finished.
+ *   - `cloud-storage:revocation-overridden` `{bucket, pubKey, scopes, by}` --
+ *     `grant-log:revocation-overridden`, see there; `scopes` as in `revoke()`.
+ *   - `cloud-storage:revocation-ignored` `{bucket, pubKey, scopes}` --
+ *     `grant-log:revocation-ignored`, the same way.
  *
  * `close()` calls the bus's own `closeAll()`, stopping further delivery, the
  * same as `attachService()`'s handle does on `teardown()`.
@@ -593,6 +597,19 @@ export class CloudStorage {
         if (change.removed.length > 0 && !change.after.has(`${this.#resource}:read`)) {
           this.#manifestSyncApi?.unwatch(change.pubKey)
           this.#listTo.delete(change.pubKey)
+        }
+        if (change.overridden.length > 0) {
+          this.#events.emit('cloud-storage:revocation-overridden', {
+            bucket,
+            pubKey: change.pubKey,
+            scopes: change.overridden.map(({ scope }) => scope.slice(this.#resource.length + 1)),
+            by: [...new Set(change.overridden.map(({ by }) => by))],
+          })
+        }
+        if (change.ignored.length > 0) {
+          this.#events.emit('cloud-storage:revocation-ignored', {
+            bucket, pubKey: change.pubKey, scopes: change.ignored.map((scope) => scope.slice(this.#resource.length + 1)),
+          })
         }
         keyDistHandle.api.handleGrantChange(change)
         // `effective()` is the old state until all changes of a replay are through.

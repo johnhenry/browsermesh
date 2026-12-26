@@ -146,6 +146,11 @@
  *     broadcasting this store's changes to `pubKey`.
  *   - `mesh-kv:unwatching` `{storeId, pubKey}` -- `api.unwatch()` stopped.
  *
+ * `MeshKv` itself also emits `mesh-kv:revocation-overridden` `{storeId, pubKey,
+ * scopes, by}`: `grant-log:revocation-overridden`, see there, with `scopes` as
+ * in `revoke()`; and `mesh-kv:revocation-ignored` `{storeId, pubKey, scopes}`,
+ * for `grant-log:revocation-ignored`.
+ *
  * `grant-log:*` events (`grant-log:grant-applied`, etc.) are also available,
  * unchanged, on `MeshKv`'s internal `GrantLog` `attachService()` handle, but
  * are NOT forwarded onto `MeshKv`'s own `on()`/`onEvent()` -- a caller that
@@ -602,7 +607,18 @@ export class MeshKv {
     const grantLogHandle = attachService(node, network, createGrantLogService({
       resource: this.#resource,
       founder,
-      onGrantChange: ({ pubKey, after, removed }) => {
+      onGrantChange: ({ pubKey, after, removed, overridden, ignored }) => {
+        if (overridden.length > 0) {
+          this.#events.emit('mesh-kv:revocation-overridden', {
+            storeId: store,
+            pubKey,
+            scopes: overridden.map(({ scope }) => scope.slice(this.#resource.length + 1)),
+            by: [...new Set(overridden.map(({ by }) => by))],
+          })
+        }
+        if (ignored.length > 0) {
+          this.#events.emit('mesh-kv:revocation-ignored', { storeId: store, pubKey, scopes: ignored.map((scope) => scope.slice(this.#resource.length + 1)) })
+        }
         // Stop sending it the store, also if another admin took it away. It may keep `read` and lose something else.
         if (removed.length > 0 && !after.has(`${this.#resource}:read`)) this.#kvApi?.unwatch(pubKey)
       },
