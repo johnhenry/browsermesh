@@ -1,5 +1,14 @@
 # @johnhenry/browsermesh-egress
 
+## 0.6.1
+
+### Patch Changes
+
+- 550ea7b: Types: `EgressBackend.resolve()` takes any string as record type, as netway's `Backend` does, so a strict type check without `skipLibCheck` passes. At run time nothing changes: a type other than `'A'` is rejected with `bad-request`.
+- e9a194d: Wisp: a session whose queue is full of data for destinations that do not take it no longer stops for all its streams. Streams whose destinations take data go on, and the provider still sees CONNECT and CLOSE, so a client can free the session by closing the stuck streams.
+
+  For this a session holds up to half of `limits.maxWispQueuedBytes` more while its queue is full: at most 24 MiB with the default, which was 16 MiB. When that is full too, the session reads nothing until a destination takes data or a stream ends, as before.
+
 ## 0.6.0
 
 ### Minor Changes
