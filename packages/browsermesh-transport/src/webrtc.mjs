@@ -354,7 +354,7 @@ export class WebRTCPeerConnection {
   #answeredOffer = null
   /** The ICE generation of the peer in use, and the ones that are over: a description of these came late, see `#isPast()`. */
   #peerGeneration = null
-  /** @type {Map<string, {sent: number, at: number, times: number}>} */
+  /** @type {Map<string, {numbers: Set<number>, at: number, times: number}>} */
   #pastGenerations = new Map()
   /**
    * This side's own ICE generations: those that count, and those from before the last own offer that the peer has answered. For that
@@ -815,7 +815,7 @@ export class WebRTCPeerConnection {
   /** The descriptions and candidates of this generation are old from here on. One that is in use is not: libdatachannel has the same in every offer. */
   #endGeneration(generation) {
     if (generation === null || generation === this.#peerGeneration) return
-    this.#pastGenerations.set(generation, { sent: 0, at: -Infinity, times: 0 })
+    this.#pastGenerations.set(generation, { numbers: new Set(), at: -Infinity, times: 0 })
     if (this.#pastGenerations.size > MAX_PAST_GENERATIONS) this.#pastGenerations.delete(this.#pastGenerations.keys().next().value)
   }
 
@@ -823,14 +823,15 @@ export class WebRTCPeerConnection {
    * An offer of a generation that is over. If the peer goes on sending it, it does still wait with it and this side was wrong
    * (messages out of order, or fields that the signalling left out): it counts again then. Copies that the signalling makes are
    * no sign of that: `sent` is the same in them. Without that number, they count if they come as far apart as a peer sends them.
+   * Every new number counts, not only a higher one: a single wrong one must not shut the peer out.
    */
   #isPast({ sdp, sent }) {
     const generation = generationOf(sdp)
     const past = this.#pastGenerations.get(generation)
     if (!past || past.times >= SENT_AGAIN) return false
     const now = performance.now()
-    if (Number.isSafeInteger(sent) ? sent <= past.sent : now - past.at < RESEND_OFFER_MS * 0.9) return true
-    if (Number.isSafeInteger(sent)) past.sent = sent
+    if (Number.isSafeInteger(sent) ? past.numbers.has(sent) : now - past.at < RESEND_OFFER_MS * 0.9) return true
+    if (Number.isSafeInteger(sent)) past.numbers.add(sent)
     past.at = now
     past.times += 1
     return past.times < SENT_AGAIN

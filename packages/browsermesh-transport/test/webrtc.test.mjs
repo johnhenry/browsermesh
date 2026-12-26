@@ -1827,6 +1827,20 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     assert.deepEqual(refused, ['old', 'old', 'both', 'both', 'both', 'both'])
   })
 
+  it('a copy with wrong fields that comes first does not shut the peer out', async () => {
+    for (const sent of [Number.MAX_SAFE_INTEGER, 1, undefined]) {
+      const { low, high } = await pair()
+      const old = await restart(high)
+      await low.conn.handleAnswer(await high.conn.handleOffer(await restart(low)))
+      const offer = await restart(high)
+      await assert.rejects(low.conn.handleOffer({ ...offer, after: old.after, sent }), isIgnored)
+      let answer = null
+      for (let n = 1; n <= 4 && !answer; n += 1) answer = await low.conn.handleOffer({ ...offer, sent: n }).catch(() => null)
+      await high.conn.handleAnswer(answer)
+      assert.deepEqual([low.pc.signalingState, high.pc.signalingState], ['stable', 'stable'])
+    }
+  })
+
   it('an offer that comes twice gets the same answer, and an own offer made since stays', async () => {
     const { low, high } = await pair()
     const offer = await restart(low)
