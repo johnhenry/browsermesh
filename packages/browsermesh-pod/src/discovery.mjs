@@ -23,6 +23,7 @@ import {
   createHello, createHelloAck, createGoodbye,
 } from './messages.mjs'
 import { admitDiscovery } from './signed-message.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 // ---------------------------------------------------------------------------
 // TransportDiscovery
@@ -137,7 +138,7 @@ export class TransportDiscovery {
 
     // Wait for discovery period
     return new Promise((resolve) => {
-      setTimeout(resolve, this.#timeout)
+      setTimeout(resolve, timerMs(this.#timeout))
     })
   }
 

@@ -29,6 +29,7 @@
 import { encodeBase64url } from '@johnhenry/browsermesh-primitives';
 import { WshLinkError, resolveCredential, fingerprintToPodId, podIdToFingerprint } from './wsh-links.mjs';
 import { loadWatchPairing, waitingHalf } from './wsh-pairing.mjs';
+import { timerMs } from './internal/timer-ms.mjs';
 
 const RENDEZVOUS_LABEL = 'browsermesh-wsh-services/1:';
 
@@ -91,9 +92,9 @@ async function loadWsh() {
 }
 
 const realmTimers = () => ({
-  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, timerMs(ms)),
   clearTimeout: (id) => globalThis.clearTimeout(id),
-  setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
+  setInterval: (fn, ms) => globalThis.setInterval(fn, timerMs(ms)),
   clearInterval: (id) => globalThis.clearInterval(id),
 });
 
@@ -623,7 +624,7 @@ export class WshServices {
     const t = setTimeout(() => {
       this.#slotRetry.delete(relay);
       void this.#fillSlots(relay);
-    }, delay);
+    }, timerMs(delay));
     t.unref?.();
     this.#slotRetry.set(relay, t);
   }

@@ -200,6 +200,9 @@
  *     `'submit-request'` rejected before ever calling `submitTask()`.
  *   - `swarm:task-assigned` `{podId, taskId, task}` -- this node, as
  *     submitter, notified a remote assignee.
+ *   - `swarm:task-assign-failed` `{podId, taskId, error}` -- that
+ *     notification could not be sent, for example because the task is larger
+ *     than one message may be. The assignee knows nothing of the task.
  *   - `swarm:task-received` `{from, task}` -- this node, as assignee,
  *     received a task notification from a remote submitter.
  *
@@ -223,6 +226,8 @@
 import { optionalPeer } from './internal/optional-peers.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
+import { sendAnswer } from './internal/send-answer.mjs'
 
 const DEFAULT_SWIM_ENVELOPE_TYPE = 'swarm-swim'
 const DEFAULT_HEARTBEAT_ENVELOPE_TYPE = 'swarm-heartbeat'
@@ -412,7 +417,7 @@ export function createSwarmService(opts = {}) {
         }
       }
       heartbeatTick()
-      let heartbeatTimer = setInterval(heartbeatTick, heartbeatMs)
+      let heartbeatTimer = setInterval(heartbeatTick, timerMs(heartbeatMs))
 
       const unsubscribeHeartbeat = ctx.onIncomingData(heartbeatEnvelopeType, (fromPubKey, msg) => {
         coordinator.election.receiveHeartbeat(fromPubKey, msg?.timestamp)
@@ -502,7 +507,7 @@ export function createSwarmService(opts = {}) {
           const timer = setTimeout(() => {
             pendingJoinRequests.delete(requestId)
             reject(new Error(`mesh-swarm: join request to ${targetPodId} timed out after ${timeoutMs}ms`))
-          }, timeoutMs)
+          }, timerMs(timeoutMs))
           pendingJoinRequests.set(requestId, { peer: targetPodId, resolve, reject, timer })
         })
         try {
@@ -540,7 +545,9 @@ export function createSwarmService(opts = {}) {
           ctx.sendTo(podId, taskEnvelopeType, {
             kind: 'assign', meshType: SWARM_TASK_ASSIGN, task: task.toJSON(),
           }).catch((err) => {
-            log('mesh-swarm:task-assign-send-failed', { podId, taskId: task.taskId, error: err?.message || String(err) })
+            const error = err?.message || String(err)
+            log('mesh-swarm:task-assign-send-failed', { podId, taskId: task.taskId, error })
+            ctx.emit('swarm:task-assign-failed', { podId, taskId: task.taskId, error })
           })
           ctx.emit('swarm:task-assigned', { podId, taskId: task.taskId, task: task.toJSON() })
         }
@@ -574,7 +581,12 @@ export function createSwarmService(opts = {}) {
         } catch (err) {
           response = { kind: 'submit-response', requestId: msg.requestId, error: err?.message || String(err) }
         }
-        await ctx.sendTo(fromPubKey, taskEnvelopeType, response).catch((err) => {
+        await sendAnswer(
+          (message) => ctx.sendTo(fromPubKey, taskEnvelopeType, message),
+          response,
+          (error) => ({ kind: 'submit-response', requestId: msg.requestId, error }),
+          response.task ? `task ${response.task.taskId} was submitted` : undefined,
+        ).catch((err) => {
           log('mesh-swarm:submit-response-send-failed', { to: fromPubKey, error: err?.message || String(err) })
         })
       }
@@ -616,7 +628,7 @@ export function createSwarmService(opts = {}) {
           const timer = setTimeout(() => {
             pendingSubmitRequests.delete(requestId)
             reject(new Error(`mesh-swarm: submit-task request to ${targetPodId} timed out after ${timeoutMs}ms`))
-          }, timeoutMs)
+          }, timerMs(timeoutMs))
           pendingSubmitRequests.set(requestId, { peer: targetPodId, resolve, reject, timer })
         })
         try {

@@ -41,6 +41,7 @@ import {
   readBoundedBody,
   responseLeftOrigin,
 } from './internal/request-target.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -261,7 +262,7 @@ export class MeshRouter {
     this.#onKeyWanted = typeof onKeyWanted === 'function' ? onKeyWanted : null
     this.#fetchKey = typeof fetchKey === 'function' ? fetchKey : null
     this.#schedule = typeof schedule === 'function' ? schedule : (fn, ms) => {
-      const t = setTimeout(fn, ms)
+      const t = setTimeout(fn, timerMs(ms))
       t.unref?.()
       return () => clearTimeout(t)
     }
@@ -950,7 +951,7 @@ export class ServerSharing {
         // A redirect is returned to the peer as it is; it is never followed,
         // so the request cannot leave the configured origin.
         redirect: 'manual',
-        signal: AbortSignal.timeout(this.#limits.requestTimeoutMs),
+        signal: AbortSignal.timeout(timerMs(this.#limits.requestTimeoutMs)),
       }
       if (bodyCheck.body !== undefined) init.body = bodyCheck.body
       const response = await this.#fetchFn(target.url.href, init)
@@ -1250,7 +1251,7 @@ export function createMeshRoutingService(opts = {}) {
       const clockNow = sealingOptions.now ?? Date.now
       /** Timer for the bounded waits: `sealingOptions.schedule(fn, ms)` returning a cancel function (tests inject one). */
       const schedule = sealingOptions.schedule ?? ((fn, ms) => {
-        const t = setTimeout(fn, ms)
+        const t = setTimeout(fn, timerMs(ms))
         t.unref?.()
         return () => clearTimeout(t)
       })
@@ -1494,7 +1495,7 @@ export function createMeshRoutingService(opts = {}) {
               pendingProxyRequests.delete(requestId)
               ctx.emit('mesh-routing:server-share-timeout', { to: podId, name, method, path })
               reject(new Error(`mesh-routing: proxy request ${method} ${path} (server "${name}") to ${podId} timed out after ${proxyTimeoutMs}ms`))
-            }, proxyTimeoutMs)
+            }, timerMs(proxyTimeoutMs))
             pendingProxyRequests.set(requestId, { resolve, reject, timer, podId })
           })
 

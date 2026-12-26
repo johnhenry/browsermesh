@@ -8,6 +8,8 @@
  * @module chaos
  */
 
+import { timerMs } from './internal/timer-ms.mjs';
+
 /**
  * Fault injection engine with global and per-scope configuration.
  */
@@ -90,7 +92,7 @@ export class ChaosEngine {
     if (this.#clock) {
       await this.#clock.sleep(config.latencyMs);
     } else {
-      await new Promise(resolve => setTimeout(resolve, config.latencyMs));
+      await new Promise(resolve => setTimeout(resolve, timerMs(config.latencyMs)));
     }
   }
 

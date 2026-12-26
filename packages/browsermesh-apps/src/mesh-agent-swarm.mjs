@@ -148,6 +148,8 @@
 import { AgentSwarmCoordinator } from './peer-agent-swarm.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
+import { sendAnswer } from './internal/send-answer.mjs'
 
 /** Shared envelope `type` for both request/response directions (tagged by `kind`), mirroring `mesh-compute.mjs`'s `'mesh-compute'` shape. */
 const DEFAULT_AGENT_SWARM_ENVELOPE_TYPE = 'mesh-agent-swarm'
@@ -226,7 +228,7 @@ export function createAgentSwarmService({
             const timer = setTimeout(() => {
               pendingDispatches.delete(requestId)
               reject(new Error(`mesh-agent-swarm: dispatch to ${podId} timed out after ${dispatchTimeoutMs}ms`))
-            }, dispatchTimeoutMs)
+            }, timerMs(dispatchTimeoutMs))
             pendingDispatches.set(requestId, { peer: podId, resolve, reject, timer })
           })
 
@@ -282,7 +284,11 @@ export function createAgentSwarmService({
         }
 
         try {
-          await ctx.sendTo(fromPubKey, envelopeType, response)
+          await sendAnswer(
+            (message) => ctx.sendTo(fromPubKey, envelopeType, message),
+            response,
+            (error) => ({ kind: 'agent-swarm-response', requestId, error }),
+          )
           ctx.emit('agent-swarm:execute-served', { from: fromPubKey, requestId, ok: !response.error })
         } catch (err) {
           log('mesh-agent-swarm:response-send-failed', { to: fromPubKey, requestId, error: err?.message || String(err) })

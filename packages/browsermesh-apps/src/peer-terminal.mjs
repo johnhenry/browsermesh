@@ -127,6 +127,9 @@
  *   node --import ./test/_setup-globals.mjs --test test/peer-terminal.test.mjs
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+import { sendAnswer } from './internal/send-answer.mjs'
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -476,7 +479,7 @@ export class TerminalClient {
           this.#emit('error', { requestId, error: err.message })
           reject(err)
         }
-      }, timeoutMs)
+      }, timerMs(timeoutMs))
 
       // Register pending request
       this.#pendingRequests.set(requestId, { resolve, reject, timer, pubKey })
@@ -736,7 +739,12 @@ export function createTerminalService(opts = {}) {
         }
 
         try {
-          await ctx.sendTo(fromPubKey, responseEnvelopeType, response)
+          await sendAnswer(
+            (message) => ctx.sendTo(fromPubKey, responseEnvelopeType, message),
+            response,
+            (error) => ({ requestId: response.requestId, output: `Error: ${error}`, exitCode: 1 }),
+            response.denied ? undefined : `the command ended with exit code ${response.exitCode}`,
+          )
         } catch (err) {
           log('terminal:response-send-failed', { to: fromPubKey, requestId: response.requestId, error: err?.message || String(err) })
         }

@@ -3,6 +3,7 @@
  * interface the shared core's server takes (`createWispServer(...).serve(transport)`).
  */
 import { createLengthPrefixedReader, encodeLengthPrefixed } from './wisp-frames.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const unref = (t) => { t?.unref?.(); return t }
 
@@ -61,7 +62,7 @@ export function framedStreamTransport({ down, up, client, maxMessageBytes = 6553
     pauseReceive() { if (!paused) { let resolve; const promise = new Promise((r) => { resolve = r }); paused = { promise, resolve } } },
     resumeReceive() { const p = paused; paused = null; p?.resolve() },
     /** Resolves once every frame sent so far has been taken by the stream (or `ms` passes): what a graceful end waits for. */
-    flush(ms = 1000) { let timer; return Promise.race([chain, new Promise((r) => { timer = unref(setTimeout(r, ms)) })]).finally(() => clearTimeout(timer)) },
+    flush(ms = 1000) { let timer; return Promise.race([chain, new Promise((r) => { timer = unref(setTimeout(r, timerMs(ms))) })]).finally(() => clearTimeout(timer)) },
     start() { readLoop() },
     close(info = {}) { const p = paused; paused = null; p?.resolve(); closeOnce(info) },
   }

@@ -214,6 +214,7 @@ import { MAX_LINK_MESSAGE_BYTES, SEAL_BYTES, STORED_CHUNK_BYTES } from './intern
 import { remoteErrorText } from './internal/remote-error.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
 import { createReplicaCatchUp } from './internal/replica-catch-up.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route chunk-replication payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
@@ -405,7 +406,7 @@ export function createChunkReplicationService({
        * `LOST_AFTER` times per peer: no more than that can be ahead of an answer.
        */
       function limit(peers, ms, end) {
-        const wait = { peers: new Set(peers), ms: Math.max(ms, fetchTimeoutMs), signs: new Map(), end, timer: setTimeout(end, ms) }
+        const wait = { peers: new Set(peers), ms: Math.max(ms, fetchTimeoutMs), signs: new Map(), end, timer: setTimeout(end, timerMs(ms)) }
         limits.add(wait)
         return { stop() { clearTimeout(wait.timer); limits.delete(wait) } }
       }
@@ -418,7 +419,7 @@ export function createChunkReplicationService({
           if (!wait.peers.has(pubKey) || signs > LOST_AFTER) continue
           wait.signs.set(pubKey, signs)
           clearTimeout(wait.timer)
-          wait.timer = setTimeout(wait.end, wait.ms)
+          wait.timer = setTimeout(wait.end, timerMs(wait.ms))
         }
       }
 
@@ -638,7 +639,7 @@ export function createChunkReplicationService({
           const left = lane.lastSign + STALL_MS - Date.now()
           if (left <= 0) throw new Error(`no acknowledgement within ${STALL_MS}ms`)
           let timer
-          await new Promise((resolve) => { lane.wake.add(resolve); timer = setTimeout(resolve, left) })
+          await new Promise((resolve) => { lane.wake.add(resolve); timer = setTimeout(resolve, timerMs(left)) })
           clearTimeout(timer)
           if (detached) throw new Error('the store was closed')
         }
@@ -720,7 +721,7 @@ export function createChunkReplicationService({
         })
 
         let timer
-        await Promise.race([all, new Promise((resolve) => { timer = setTimeout(resolve, replicationTimeoutMs) })])
+        await Promise.race([all, new Promise((resolve) => { timer = setTimeout(resolve, timerMs(replicationTimeoutMs)) })])
         clearTimeout(timer)
 
         const replicatedTo = [...complete] // what is complete later does not count
@@ -750,7 +751,7 @@ export function createChunkReplicationService({
           await new Promise((resolve, reject) => {
             let timer
             const over = () => { clearTimeout(timer); searches.delete(over); for (const queryId of queries.keys()) pendingHaveQueries.delete(queryId); resolve() }
-            const wait = () => { clearTimeout(timer); timer = setTimeout(over, haveQueryTimeoutMs) }
+            const wait = () => { clearTimeout(timer); timer = setTimeout(over, timerMs(haveQueryTimeoutMs)) }
             searches.add(over)
             wait()
             let open = some.length
@@ -958,7 +959,7 @@ export function createChunkReplicationService({
             }
             if (open.size === 0 && holders.done()) break
             let timer
-            await new Promise((resolve) => { wakeUp = resolve; if (next) timer = setTimeout(resolve, wait) })
+            await new Promise((resolve) => { wakeUp = resolve; if (next) timer = setTimeout(resolve, timerMs(wait)) })
             clearTimeout(timer)
           }
           if (result) return outcome(result)

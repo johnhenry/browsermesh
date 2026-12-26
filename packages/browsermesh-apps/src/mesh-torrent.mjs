@@ -183,6 +183,7 @@ import {
   createByteBucket,
 } from './internal/torrent-store.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route all mesh-torrent wire traffic. */
 const DEFAULT_ENVELOPE_TYPE = 'mesh-torrent'
@@ -406,7 +407,7 @@ export function createTorrentService({
   maxRemoteManifests = DEFAULT_MAX_REMOTE_MANIFESTS,
   webtorrent,
   now = Date.now,
-  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  sleep = (ms) => new Promise((r) => setTimeout(r, timerMs(ms))),
 } = {}) {
   const log = onLog || (() => {})
 
@@ -826,7 +827,7 @@ export function createTorrentService({
           const timer = setTimeout(() => {
             pendingManifestRequests.delete(requestId)
             resolve(null)
-          }, manifestTimeoutMs)
+          }, timerMs(manifestTimeoutMs))
           pendingManifestRequests.set(requestId, { resolve, timer, magnetURI, targets: new Set(targets), expected: targets.length })
         })
 
@@ -857,7 +858,7 @@ export function createTorrentService({
           const timer = setTimeout(() => {
             pendingChunkFetches.delete(requestId)
             reject(new Error(`mesh-torrent: chunk ${cid} fetch from ${pubKey} timed out after ${chunkTimeoutMs}ms`))
-          }, chunkTimeoutMs)
+          }, timerMs(chunkTimeoutMs))
           pendingChunkFetches.set(requestId, { resolve, reject, timer, peer: pubKey })
         })
 

@@ -293,6 +293,19 @@ describe('mesh-rpc: timeout when the target never responds', () => {
     assert.ok(elapsed >= 90 && elapsed < 1000, `expected a timeout around 100ms, took ${elapsed}ms`)
   })
 
+  it('a timeout that is longer than a timer can wait does not end the request at once, on either side', async () => {
+    const alice = await createPeer('alice')
+    const bob = await createPeer('bob')
+    const { nodeA, nodeB } = wireNodes(alice, bob)
+    for (const requestTimeoutMs of [2 ** 31, 1e12]) {
+      const b = attachService(nodeB, undefined, createMeshRpcService({ requestTimeoutMs, onRequest: async () => { await new Promise((r) => setTimeout(r, 30)); return { status: 200 } } }))
+      const a = attachService(nodeA, undefined, createMeshRpcService({ requestTimeoutMs }))
+      assert.equal((await a.api.request(bob.podId, { path: '/' })).status, 200)
+      a.teardown()
+      b.teardown()
+    }
+  })
+
   it('times out cleanly when onRequest is attached but never resolves', async () => {
     const alice = await createPeer('alice')
     const bob = await createPeer('bob')

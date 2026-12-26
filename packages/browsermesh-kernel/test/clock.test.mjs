@@ -21,6 +21,13 @@ describe('Clock', () => {
     assert.ok(after >= before);
   });
 
+  it('a sleep that is longer than a timer can wait does not end at once', async (t) => {
+    const delays = [];
+    t.mock.method(globalThis, 'setTimeout', (_, ms) => { delays.push(ms); });
+    for (const ms of [2 ** 31 - 1, 2 ** 31, Infinity]) void new Clock().sleep(ms);
+    assert.deepEqual(delays, [2 ** 31 - 1, 2 ** 31 - 1, 2 ** 31 - 1]);
+  });
+
   it('fixed clock returns deterministic values', () => {
     const clock = Clock.fixed(1000, 2000);
     assert.equal(clock.nowMonotonic(), 1000);

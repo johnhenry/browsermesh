@@ -26,6 +26,7 @@
  */
 
 import { PROXY_LIMITS_DEFAULTS, resolveTarget } from './internal/request-target.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Request headers unsafe/meaningless to forward to the proxy target as-is -- `fetch()` recomputes these itself. */
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
@@ -166,7 +167,7 @@ export function createProxyHandler({
 
   // A redirect is returned to the caller as it is and never followed, so a
   // request cannot leave the target origin.
-  const fetchOptions = (init) => ({ ...init, redirect: 'manual', signal: AbortSignal.timeout(requestTimeoutMs) })
+  const fetchOptions = (init) => ({ ...init, redirect: 'manual', signal: AbortSignal.timeout(timerMs(requestTimeoutMs)) })
 
   return async function handleProxy({ fromPubKey, path = '/', method = 'GET', headers = {}, body } = {}) {
     if (!mayRequest(fromPubKey)) {

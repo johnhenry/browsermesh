@@ -20,6 +20,7 @@
 import { DiscoveryRecord, DiscoveryStrategy } from './discovery.mjs'
 import { withReceivedTtl } from './received-ttl.mjs'
 import { canonicalJson, isDhtAuth, verifyDhtStore, podIdOfPublicKey, classifyStoreKey, stealthPlainId, looksLikePodId } from './dht-auth.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const MAX_KEY_LENGTH = 1024
 const OWNED_DEFAULTS = { maxValueBytes: 65536, maxEntries: 4096, maxEntriesPerWriter: 256, maxLifetimeMs: 7 * 24 * 3600 * 1000, rate: { max: 120, windowMs: 60_000 } }
@@ -917,7 +918,7 @@ export class GossipProtocol {
     this.#active = true
     this.#timer = setInterval(() => {
       this.#gossipRound()
-    }, this.#interval)
+    }, timerMs(this.#interval))
     if (this.#timer && typeof this.#timer === 'object' && this.#timer.unref) {
       this.#timer.unref()
     }

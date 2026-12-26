@@ -19,6 +19,7 @@ import {
   BYE_METHOD, CAPABILITIES_METHOD, FETCH_METHOD, HTTP_PROTOCOL, HTTP_VERSIONS, KIND_RESPONSE, KIND_REQUEST, SERVICES_METHOD, SERVICE_NAME_RE, STANDARD_ALLOW, STREAMING_VERSION, WIRE_METHODS,
   isMethodToken, normalizeMethod, parseMethodPolicy, signedBytes, signedRequestBytes, sha256Hex, validateCapabilities, validateResponseHead, validateStreamMeta,
 } from './wire.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const unref = (t) => { t?.unref?.(); return t }
 const randomHex = (n) => Array.from(globalThis.crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('')
@@ -33,7 +34,7 @@ function deferred() {
 /** Reject with `make()` if `promise` has not settled within `ms`. */
 function within(promise, ms, make) {
   let timer
-  const guard = new Promise((_, reject) => { timer = unref(setTimeout(() => reject(make()), ms)) })
+  const guard = new Promise((_, reject) => { timer = unref(setTimeout(() => reject(make()), timerMs(ms))) })
   return Promise.race([promise, guard]).finally(() => clearTimeout(timer))
 }
 
@@ -45,7 +46,7 @@ const UPLOAD_COALESCE_MS = 5
 /** `promise`'s result, or null if it has not settled within `ms` (the promise is not cancelled: the caller keeps it). */
 function raceTick(promise, ms) {
   let timer
-  const tick = new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); timer.unref?.() })
+  const tick = new Promise((resolve) => { timer = setTimeout(() => resolve(null), timerMs(ms)); timer.unref?.() })
   return Promise.race([promise, tick]).finally(() => clearTimeout(timer))
 }
 
@@ -205,7 +206,7 @@ export function createMeshIngress({
       const onAbort = () => finish(false)
       entry.waiters.add(onUp)
       signal?.addEventListener('abort', onAbort, { once: true })
-      timer = unref(setTimeout(() => finish(false), ms))
+      timer = unref(setTimeout(() => finish(false), timerMs(ms)))
       if (signal?.aborted) onAbort()
     })
   }
@@ -226,7 +227,7 @@ export function createMeshIngress({
         return
       } catch { /* not yet: below */ }
       if (closed || (!e.persist && now() >= e.windowUntil)) { e.running = false; if (!e.persist && expected.get(peer) === e) expected.delete(peer); return }
-      e.timer = unref(setTimeout(attempt, e.delay))
+      e.timer = unref(setTimeout(attempt, timerMs(e.delay)))
       e.delay = Math.min(e.delay * 2, 15_000)
     }
     attempt()
@@ -267,7 +268,7 @@ export function createMeshIngress({
       const check = () => { if (readiness().ready) finish(true) }
       const finish = (v) => { clearTimeout(timer); readyWaiters.delete(check); resolve(v) }
       readyWaiters.add(check)
-      timer = unref(setTimeout(() => finish(false), timeoutMs))
+      timer = unref(setTimeout(() => finish(false), timerMs(timeoutMs)))
     })
   }
 
@@ -541,7 +542,7 @@ export function createMeshIngress({
           // The whole request is bounded from here: the client's body, the provider's head and its body. A request with a body
           // has the longer upload deadline.
           const hasBody = !!request.body && shape.contentLength !== 0
-          deadline = unref(setTimeout(() => ac.abort(new IngressError(504, 'provider-timeout', 'The provider did not answer in time.')), hasBody ? limits.uploadTimeoutMs : limits.timeoutMs))
+          deadline = unref(setTimeout(() => ac.abort(new IngressError(504, 'provider-timeout', 'The provider did not answer in time.')), timerMs(hasBody ? limits.uploadTimeoutMs : limits.timeoutMs)))
           request.signal?.addEventListener('abort', () => ac.abort(new IngressError(499, 'client-aborted', 'The client went away.')), { once: true })
           // A declared length over the cap is refused before a byte of the body is read.
           if (hasBody && shape.contentLength !== null && shape.contentLength > limits.maxRequestBodyBytes) throw new IngressError(413, 'body-too-large', `The request body is larger than ${limits.maxRequestBodyBytes} bytes.`)

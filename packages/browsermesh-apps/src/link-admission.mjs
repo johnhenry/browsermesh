@@ -15,6 +15,8 @@
  * No browser-only imports.
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+
 const VERDICTS = new Set(['allow', 'deny', 'restrict'])
 const DEFAULT_MAX_RESTRICTED = 8
 const DEFAULT_DEADLINE_MS = 10_000
@@ -167,7 +169,7 @@ export function createLinkAdmission({
     channel.onClose((reason) => {
       if (finish(String(reason ?? 'peer-closed'), { fromPeer: true })) notifyClosed(String(reason ?? 'peer-closed'))
     })
-    rec.timer = setTimeout(() => { if (finish('deadline')) notifyClosed('deadline') }, deadlineMs)
+    rec.timer = setTimeout(() => { if (finish('deadline')) notifyClosed('deadline') }, timerMs(deadlineMs))
     rec.timer.unref?.()
 
     emit({ type: 'restricted', peerKey, transport })

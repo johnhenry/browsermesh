@@ -59,6 +59,7 @@
 import { MESH_TYPE } from '@johnhenry/browsermesh-primitives';
 import { createEventBus, attachService } from './mesh-service.mjs';
 import { createMeshRpcService } from './mesh-rpc.mjs';
+import { timerMs } from './internal/timer-ms.mjs';
 
 // ---------------------------------------------------------------------------
 // Wire constants (re-exported from canonical registry)
@@ -867,7 +868,7 @@ function withTimeout(promise, timeoutMs) {
   return Promise.race([
     promise,
     new Promise((_, reject) => {
-      setTimeout(() => reject(new Error(`marketplace network request timed out after ${timeoutMs}ms`)), timeoutMs);
+      setTimeout(() => reject(new Error(`marketplace network request timed out after ${timeoutMs}ms`)), timerMs(timeoutMs));
     }),
   ]);
 }

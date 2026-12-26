@@ -21,6 +21,7 @@
 // unexpected-frame, descriptor-rejected. After it settles it ignores the channel: the caller owns the link.
 import { parseFrame } from "./frames.mjs";
 import { need } from "./validate.mjs";
+import { timerMs } from "./internal/timer-ms.mjs";
 
 let proverCount = 0;
 
@@ -45,7 +46,7 @@ export function createRealmProver({ pinnedId, store, credential = null, channel,
   const linkId = `prover:${++proverCount}`;
   return new Promise((resolve) => {
     const st = { done: false, sawRealm: false, hello: null, asked: false, expectAsk: false, credentialSent: false };
-    const timer = setTimeout(() => finish({ ok: false, reason: st.sawRealm ? "timeout" : "peer-does-not-speak-realms" }), timeoutMs);
+    const timer = setTimeout(() => finish({ ok: false, reason: st.sawRealm ? "timeout" : "peer-does-not-speak-realms" }), timerMs(timeoutMs));
 
     function finish(result) {
       if (st.done) return;

@@ -24,9 +24,10 @@ import { createObjectsServer } from '@johnhenry/wsh/objects'
 import { OBJECT_ACTIONS, actionFor } from './actions.mjs'
 import { whoFor, podIdOf } from './who.mjs'
 import { duplexOverChannel } from './duplex.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const defaultRandom = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n))
-const defaultTimers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id) }
+const defaultTimers = { setTimeout: (fn, ms) => setTimeout(fn, timerMs(ms)), clearTimeout: (id) => clearTimeout(id) }
 
 /**
  * @param {object|Function} target - a mesh service (`attachService(node, undefined, createMeshProtocolService())`, or its `.api`):

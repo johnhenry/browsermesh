@@ -25,6 +25,7 @@ import {
 import { BroadcastChannelTransport, NullTransport } from './transport.mjs'
 import { TransportDiscovery, NullDiscovery } from './discovery.mjs'
 import { MessageSigner, ReplayGuard, verifyMessage, admitDiscovery, DROP_REASONS } from './signed-message.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const POD_RUNTIME_KEY = Symbol.for('pod.runtime')
 const DEFAULT_HANDSHAKE_TIMEOUT = 1000
@@ -378,7 +379,7 @@ export class Pod {
     const hello = this.#signer ? await this.#signer.sign(unsigned) : unsigned
 
     return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(), timeout)
+      const timer = setTimeout(() => resolve(), timerMs(timeout))
 
       const handler = (event) => {
         const data = event.data
