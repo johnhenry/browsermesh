@@ -8,7 +8,7 @@ import { test, expect } from './fixtures.mjs'
 //
 // The public key has to be read through an EXTRACTABLE import first: a non-extractable key cannot give it up. The key that
 // is kept is the non-extractable one. The expected values were produced by Node 26's WebCrypto and are pinned here as the
-// first test vector; Ed25519 signatures are deterministic, so the signature is pinned too.
+// first test vector. A signature is not one of them: WebCrypto promises one that verifies, not the same bytes each time.
 
 const SEED_HEX = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0')).join('') // 00 01 .. 1f
 const REALM_ID = 'realm-test-vector-0000000000000000000000000' // fixed text, not a real realm id
@@ -17,12 +17,19 @@ const DOMAIN = 'browsermesh/realm/v1'
 const VECTOR = {
   derivedSeedHex: '0da1010425a78f9783e802c9109d3899cdb281f4a1cd5079cec7878a0a8d1235',
   publicKeyX: 'iAZS2VHtgLy47Huzd17k93TsC8HDwmHZCJNJhX7Ejng',
-  signatureHex: 'cd3879ce06ce5d6cc9089851c6cf309519ec4bf6bcb1ea41eb00d89e8a03490eeb3e01f185fa8f966d96dcfdab12ab9aeff56f7b91288849416ce199d036500d',
 }
+
+const ALG = { name: 'Ed25519' }
+const MESSAGE = new TextEncoder().encode('realm exchange') // what the pages sign
+/** Whether the raw public key `key` verifies `signature` of `MESSAGE`, by Node. */
+const verifies = async (key, signature) => crypto.subtle.verify(ALG, await crypto.subtle.importKey('raw', Uint8Array.from(key), ALG, true, ['verify']), Uint8Array.from(signature), MESSAGE)
 
 test('realm identity: HKDF from a seed to a non-extractable Ed25519 key matches the pinned vector in this browser', async ({ servers, open }) => {
   const page = await open(servers.a, { isolated: true })
-  const got = await page.evaluate(async ([seedHex, realmId, domain]) => {
+  // Node signs with the same key, so that the page and Node each verify what the other one signed.
+  const pkcs8 = Buffer.from(`302e020100300506032b657004220420${VECTOR.derivedSeedHex}`, 'hex')
+  const ofNode = [...new Uint8Array(await crypto.subtle.sign(ALG, await crypto.subtle.importKey('pkcs8', pkcs8, ALG, false, ['sign']), MESSAGE))]
+  const got = await page.evaluate(async ([seedHex, realmId, domain, nodeSignature]) => {
     const hex = (u8) => [...u8].map((b) => b.toString(16).padStart(2, '0')).join('')
     const seed = Uint8Array.from(seedHex.match(/../g).map((h) => parseInt(h, 16)))
     const out = { isSecureContext: globalThis.isSecureContext }
@@ -41,11 +48,12 @@ test('realm identity: HKDF from a seed to a non-extractable Ed25519 key matches 
     const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, key, msg))
     const pub = await crypto.subtle.importKey('jwk', { kty: 'OKP', crv: 'Ed25519', x: jwk.x }, { name: 'Ed25519' }, true, ['verify'])
     out.verifies = await crypto.subtle.verify({ name: 'Ed25519' }, pub, sig, msg)
+    out.verifiesNode = await crypto.subtle.verify({ name: 'Ed25519' }, pub, Uint8Array.from(nodeSignature), msg)
     out.derivedSeedHex = hex(bits)
     out.publicKeyX = jwk.x
-    out.signatureHex = hex(sig)
+    out.signature = [...sig]
     return out
-  }, [SEED_HEX, REALM_ID, DOMAIN])
+  }, [SEED_HEX, REALM_ID, DOMAIN, ofNode])
 
   expect(got.isSecureContext).toBe(true)
   expect(got.keyExtractable).toBe(false)
@@ -53,7 +61,8 @@ test('realm identity: HKDF from a seed to a non-extractable Ed25519 key matches 
   expect(got.verifies).toBe(true)
   expect(got.derivedSeedHex).toBe(VECTOR.derivedSeedHex)
   expect(got.publicKeyX).toBe(VECTOR.publicKeyX)
-  expect(got.signatureHex).toBe(VECTOR.signatureHex)
+  expect(got.verifiesNode).toBe(true)
+  expect(await verifies(Buffer.from(VECTOR.publicKeyX, 'base64url'), got.signature)).toBe(true)
 })
 
 // The same through the package (#479): what an app does to come back as the same member. `MeshIdentityManager` keeps neither the seed nor
@@ -72,7 +81,7 @@ test('realm identity: the seed, stored sealed, gives the same identity after a r
     const derived = await manager.deriveRealmIdentity(realmId)
     const other = await manager.deriveRealmIdentity(`${realmId.slice(0, -1)}1`)
     const signature = await manager.sign(derived.podId, new TextEncoder().encode('realm exchange'))
-    return { marker: window.bmReloadMarker ?? null, podId: derived.podId, other: other.podId, signature: [...signature].join(',') }
+    return { marker: window.bmReloadMarker ?? null, podId: derived.podId, other: other.podId, publicKey: [...await manager.getPublicKeyBytes(derived.podId)], signature: [...signature] }
   })()
 
   await page.evaluate(() => { window.bmReloadMarker = 'before' })
@@ -86,6 +95,10 @@ test('realm identity: the seed, stored sealed, gives the same identity after a r
   const after = await page.evaluate(inPage, [REALM_ID, 'a passphrase for this test', false])
   expect(before.marker).toBe('before')
   expect(after.marker, 'nothing of the first page is left').toBe(null)
-  // Ed25519 signatures are deterministic: the same signature means the same private key.
-  expect({ podId: after.podId, other: after.other, signature: after.signature }).toEqual({ podId: before.podId, other: before.other, signature: before.signature })
+  expect({ podId: after.podId, other: after.other, publicKey: after.publicKey }).toEqual({ podId: before.podId, other: before.other, publicKey: before.publicKey })
+  // The private key is the same one: each public key verifies what the other page signed.
+  expect(await verifies(before.publicKey, after.signature)).toBe(true)
+  expect(await verifies(after.publicKey, before.signature)).toBe(true)
+  // And the check can fail.
+  expect(await verifies(Buffer.from(VECTOR.publicKeyX, 'base64url').fill(0, 0, 1), after.signature).catch(() => false)).toBe(false)
 })

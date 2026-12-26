@@ -144,6 +144,6 @@ const { content, toolCalls } = await pod.sendMessage('Summarize this page')
 - If the container exists when the pod is constructed, the widget mounts by itself. Otherwise call `pod.mount()` once it does.
 - With no `containerId` the widget renders into `#browsermesh`.
 - `sendMessage()` throws if no agent is attached. Pass `agent`, or call `pod.setAgent(agent)`.
-- `BrowsermeshEmbed` is exported as an alias of `EmbeddedPod`. An alias under the package's earlier name is still exported and is deprecated. See [Upgrading](upgrading.md).
+- `BrowsermeshEmbed` is exported as an alias of `EmbeddedPod`. The alias under the package's earlier name was removed in 0.2.0. See [Upgrading](upgrading.md).
 
 Full reference: [packages/browsermesh-embed](../../packages/browsermesh-embed/README.md). Every export, by name: [`docs/api/embed.md`](../api/embed.md).
