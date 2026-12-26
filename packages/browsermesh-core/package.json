@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-core",
-  "version": "0.16.2",
+  "version": "0.16.3",
   "description": "Identity, crypto, peer management, and trust primitives for BrowserMesh",
   "keywords": [
     "identity",

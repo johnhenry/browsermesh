@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.35.0
+
+### Minor Changes
+
+- 2c05e71: `CloudStorage`, `MeshKv` and `GrantLog`: an event tells an admin that a newer grant has overridden its revocation.
+
+  If the clocks of two admins differ, `revoke()` can take an earlier time than a grant of the other admin that has not arrived yet. When that grant arrives, the peer has access again, and until now nobody was told. The event is `cloud-storage:revocation-overridden`, `mesh-kv:revocation-overridden` or `grant-log:revocation-overridden`, with the peer, the scopes and who signed the grant; call `revoke()` again if the revocation should hold. `onGrantChange` gets the same as `overridden`.
+
+  An admin that revoked and had itself been removed before, without knowing it yet, gets `cloud-storage:revocation-ignored`, `mesh-kv:revocation-ignored` or `grant-log:revocation-ignored` with the peer and the scopes: its revocation does not count (`ignored` in `onGrantChange`).
+
+### Patch Changes
+
+- fc81927: WebRTC negotiator: a dial no longer rejects with "Superseded" when the peer starts over while its answer is being applied.
+
+  The peer's new offer replaces the connection and opens; the dial now comes back with that one. Before, the side with the higher pod id got the error and a working session, and the side with the lower one ignored the offer, so the peer's own dial timed out.
+
+- 35c97de: Grant log of `CloudStorage`, `MeshKv` and `createGrantLogService()`: a message that never goes out does not hold up the ones after it.
+
+  A link that is up can keep a message for as long as its peer does not read. The node waited for that without a limit, and then did not send that peer any grant or revocation, not even after a new connection. Now a new connection ends the wait, and otherwise it ends after 30 seconds and the message is sent again as after any failure. `grant()` and `syncWith()` reject then, with the code `GRANT_LOG_NOT_CONFIRMED`.
+
+- 283745e: `CloudStorage` and `MeshKv`: a grant by one admin reaches the other admins.
+
+  `grant()` told only the peer it is for. Another admin did not know of the grant until it was sent the grant log for another reason, and refused that peer's changes and requests until then. Now `grant()` also tells the other admins, in the background: it does not wait for them and does not fail if one is away. Admins compare their logs when they connect, so one that was away hears of what was granted meanwhile.
+
+  - An admin sends another one a short digest of its log, and the other fetches only what it lacks. Releases before this one ignore these messages; such an admin is sent the whole log once and then what is new.
+  - An admin that does not take it is tried six times, with growing waits, and then again when something changes. The new event `grant-log:admin-not-told` (`{ resource, to }`) names it.
+  - An admin that is removed while a transfer to it is under way or waits is not sent the rest, and nothing that is granted later.
+
+- 8296bad: `CloudStorage`: a change to a bucket with many objects takes about half the computing time, and less memory.
+
+  Each change read the stored list of objects before it wrote it, so that two tabs do not lose each other's entries. Now it is read only if another tab has written since. That needs `IndexedDBSyncStorage` with the new method `loadOne(id)`; with another storage, or an earlier `browsermesh-sync`, it is read each time as before. The README says for how many objects a bucket is meant.
+
+- 50fb576: `GrantLog` and `createGrantLogService()`: the documentation of `onGrantChange` lists `overridden` and `ignored`.
+
 ## 0.34.0
 
 ### Minor Changes

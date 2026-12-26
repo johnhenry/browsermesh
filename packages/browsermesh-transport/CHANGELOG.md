@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.16.3
+
+### Patch Changes
+
+- 843a053: A dial connects when the connection of the side that answers closes by itself before its answer is sent, whichever side dials.
+
+  The side that offered waited for that answer until the dial timed out. Now the other side tells it which offer failed (`SignalingClient.sendOfferFailed()` and `onOfferFailed()`), and it offers once more at once. `offeredIceUfrag` of a `WebRTCTransport` names the offer that it sent.
+
+- 2eba6ba: An ICE restart offer that arrives with a wrong `after` or `sent` no longer makes the receiver refuse the right one for good: it counts again after the peer has sent it three times.
+- 28f469c: `WebRTCPeerConnection`: an ICE restart offer that the signalling delivers twice, or late, no longer ends the connection in Firefox.
+
+  - `handleOffer()` gives the same answer again for the offer it answered last (with `repeated: true`), and refuses an older one: the error has `ignored: true`, and there is nothing to send back. It took both for new offers.
+  - `handleAnswer()` refuses an answer to an earlier offer in the same way. Answers say in `answers` which offer they are for.
+  - Offers say in `after` which description of the other side they were made after, and in `sent` how often they were sent. So an offer that the peer has given up is recognised, and one that only overtook an answer is not refused for good.
+  - When both sides restart at once and the signalling takes more than 5 s each way, one of the two offers is still used if `onResendOffer()` is registered. `WebRTCMeshManager` registers it once `onReconnectOffer()` is used. Without it an offer counts as lost after 5 s, as before.
+  - After an offer that cannot be applied, the answer to the own offer is still accepted.
+
+  The signalling has to pass on every field of an offer and an answer; the README says what they are for.
+
+- 9a07419: `WebRTCPeerConnection.reconnect()` in Node works on the side that answered the connection, and always settles.
+
+  `createOffer()` of `node-datachannel` never settles on that side, so `reconnect()` stayed open for good, and every later one there declined. Now the offer is made. When the peer's offer comes while the own one is made, `reconnect()` resolves with `null` at once. Nothing changes in browsers.
+
 ## 0.16.2
 
 ### Patch Changes

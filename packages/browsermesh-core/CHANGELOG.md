@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.16.3
+
+### Patch Changes
+
+- 843a053: A dial connects when the connection of the side that answers closes by itself before its answer is sent, whichever side dials.
+
+  The side that offered waited for that answer until the dial timed out. Now the other side tells it which offer failed (`SignalingClient.sendOfferFailed()` and `onOfferFailed()`), and it offers once more at once. `offeredIceUfrag` of a `WebRTCTransport` names the offer that it sent.
+
+- c2ad8df: A dial connects also when the connection of the side that answers closes by itself just after its answer was sent. The side that offered hears of it and offers once more at once, instead of waiting until ICE gives up.
+
 ## 0.16.2
 
 ### Patch Changes
