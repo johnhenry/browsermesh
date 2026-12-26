@@ -216,13 +216,74 @@ describeIfReal('WebRTC renegotiation against real peers', () => {
       other.createDataChannel('mesh')
       const { sdp } = await other.createOffer()
       for (const conn of [alice, bob]) await assert.rejects(() => conn.handleOffer({ type: 'offer', sdp, renegotiation: true }), /other-certificate/)
-      // Only from the side that made the first offer: node-datachannel does not make one on the other side.
       await alice.handleAnswer(older(await bob.handleOffer(older(await alice.reconnect({ force: true })))))
+      await bob.handleAnswer(older(await alice.handleOffer(older(await bob.reconnect({ force: true })))))
       assert.deepEqual([alice.bound, bob.bound, alice.isOpen, bob.isOpen], [true, true, true, true])
       alice.send({ n: 1 }); bob.send({ n: 2 })
       await waitFor(() => received.length === 2, 10_000, 'traffic after the renegotiation')
     } finally {
       alice.close(); bob.close(); other.close()
+    }
+  })
+
+  /** The result, or 'pending' if there is none after `ms`. */
+  const within = (promise, ms) => Promise.race([promise, new Promise((r) => { setTimeout(r, ms, 'pending') })])
+
+  /** Both directions carry a message. */
+  async function carries(peers, received, n) {
+    received.length = 0
+    peers.alice.send({ n, from: 'alice' }); peers.bob.send({ n, from: 'bob' })
+    await waitFor(() => received.length === 2, 10_000, `traffic in round ${n}`)
+  }
+
+  function collect({ alice, bob }) {
+    const received = []
+    alice.onMessage((m) => received.push(m)); bob.onMessage((m) => received.push(m))
+    return received
+  }
+
+  it('the side that answered can restart too (#624)', async () => {
+    const peers = pair()
+    try {
+      await connect(peers)
+      const received = collect(peers)
+      for (let round = 1; round <= 3; round += 1) {
+        for (const [from, to] of [[peers.bob, peers.alice], [peers.alice, peers.bob]]) {
+          const offer = await within(from.reconnect({ force: true }), 5000)
+          assert.equal(offer.type, 'offer')
+          await from.handleAnswer(await to.handleOffer(offer))
+          await carries(peers, received, round)
+        }
+      }
+    } finally {
+      peers.alice.close(); peers.bob.close()
+    }
+  })
+
+  it('reconnect() of both sides finishes when both restart at once (#650)', async () => {
+    const peers = pair()
+    try {
+      await connect(peers)
+      const received = collect(peers)
+      // The offer of the first side is there while the second one still makes its own: that one gives way.
+      const own = peers.bob.reconnect({ force: true })
+      const answer = await peers.bob.handleOffer(await peers.alice.reconnect({ force: true }))
+      assert.equal(await within(own, 5000), null)
+      await peers.alice.handleAnswer(answer)
+      await carries(peers, received, 0)
+
+      for (let round = 1; round <= 3; round += 1) {
+        // Both offers are there: one of them is used.
+        const offers = await within(Promise.all([peers.alice.reconnect({ force: true }), peers.bob.reconnect({ force: true })]), 5000)
+        assert.deepEqual(offers.map((o) => o?.type), ['offer', 'offer'])
+        const [byBob, byAlice] = await Promise.allSettled([peers.bob.handleOffer(offers[0]), peers.alice.handleOffer(offers[1])])
+        assert.equal([byBob, byAlice].filter((r) => r.reason?.ignored).length, 1)
+        if (byBob.value) await peers.alice.handleAnswer(byBob.value)
+        else await peers.bob.handleAnswer(byAlice.value)
+        await carries(peers, received, round)
+      }
+    } finally {
+      peers.alice.close(); peers.bob.close()
     }
   })
 

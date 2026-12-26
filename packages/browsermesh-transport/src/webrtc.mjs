@@ -193,6 +193,8 @@ const GLARE_VERSION = 1
 const RESEND_OFFER_MS = 1000
 /** An offer that has no answer after this long counts as lost: it gives way, and `reconnect()` gives it out again. */
 const LOST_OFFER_MS = 5000
+/** How long `createOffer()` may take on the side that answered before it is asked in another way, see `#makeOffer()`. */
+const MAKE_OFFER_MS = 200
 
 // ---------------------------------------------------------------------------
 // Dual data channels: control + bulk
@@ -1055,10 +1057,11 @@ export class WebRTCPeerConnection {
     }
 
     this.#dropOwnOffer()
-    const own = this.#ownOffer = { offer: null, at: 0, resend: null }
+    const own = this.#ownOffer = { offer: null, at: 0, resend: null, stop: () => {} }
+    const stopped = new Promise((resolve) => { own.stop = resolve })
     const gaveWay = () => this.#ownOffer !== own
     try {
-      const offer = await this.#step(pc, () => pc.createOffer({ iceRestart: true }))
+      const offer = await this.#step(pc, () => Promise.race([this.#makeOffer(pc, gaveWay), stopped]))
       if (gaveWay()) return null
       await this.#step(pc, () => pc.setLocalDescription(offer))
       if (gaveWay()) return null
@@ -1119,7 +1122,27 @@ export class WebRTCPeerConnection {
 
   #dropOwnOffer() {
     clearTimeout(this.#ownOffer?.resend)
+    this.#ownOffer?.stop()
     this.#ownOffer = null
+  }
+
+  /**
+   * `createOffer()` of node-datachannel (0.33.7) only waits for the offer that
+   * `setLocalDescription()` makes. On the side that answered there was none
+   * yet, so it never settles by itself. In a browser this does no harm: it
+   * applies the offer that is being made.
+   */
+  async #makeOffer(pc, gaveWay) {
+    const offer = Promise.resolve(pc.createOffer({ iceRestart: true }))
+    if (pc.localDescription?.type !== 'answer') return offer
+    let timer
+    const asked = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (this.#pc !== pc || gaveWay()) return
+        Promise.resolve(pc.setLocalDescription({ type: 'offer' })).catch(reject)
+      }, MAKE_OFFER_MS)
+    })
+    try { return await Promise.race([offer, asked]) } finally { clearTimeout(timer) }
   }
 
   /**
