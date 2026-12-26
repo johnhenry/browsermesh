@@ -144,7 +144,7 @@ export function attachRealm(node, prepared, { servicesNetwork } = {}) {
       send: (frame) => channel.send(frame),
       onFrame: (cb) => { channel.onMessage((frame) => cb(frame)) },
       onClose: (cb) => { channel.onClose(() => cb('closed')) },
-      promote: () => { setImmediate(() => channel.close()); return false },
+      promote: () => { setTimeout(() => channel.close(), 0); return false }, // not `setImmediate`: a page has none
       close: (reason) => { channel.close(typeof reason === 'string' ? reason : undefined); return true },
     }
     return verifier.handler(link)

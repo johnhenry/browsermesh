@@ -327,6 +327,27 @@ describe('renewal over the realm protocol', () => {
     assert.equal(alice.realm.status().peers.find((p) => p.podId === bob.podId).notAfter, res.notAfter)
   })
 
+  it('the host ends the renewal without setImmediate, which a page does not have', async () => {
+    const env = await createInProcessPipeRelay()
+    cleanups.push(() => env.close())
+    const realm = await makeRealm()
+    const { bob, alice } = await granted(env, realm)
+    const { handler } = bob.realm.verifier
+    const ends = []
+    bob.realm.verifier.handler = (link) => handler({
+      ...link,
+      promote: () => {
+        const kept = globalThis.setImmediate
+        globalThis.setImmediate = undefined
+        try { ends.push(link.promote()) } catch (err) { ends.push(err) } finally { globalThis.setImmediate = kept }
+        return false
+      },
+    })
+    const res = await alice.realm.renew(bob.podId, await realm.credential(alice.podId, { serial: 2 }))
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.deepEqual(ends, [false])
+  })
+
   it('an OLDER serial is refused (stale-serial) and the newer grant stands', async () => {
     const env = await createInProcessPipeRelay()
     cleanups.push(() => env.close())
