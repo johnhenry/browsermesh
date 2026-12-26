@@ -9,7 +9,7 @@ npm install @johnhenry/browsermesh-apps @johnhenry/browsermesh-primitives @johnh
 `apps` has no regular dependencies, only peers.
 
 - **Required peers**: `primitives` (`>=0.5.0`), `pod` (`>=0.2.0`) and `sync`. `pod` is imported at load.
-- **Optional peers**, installed when you use what needs them: `transport` (`>=0.13.1`) for real WebRTC, WebSocket and wsh wires; `core` (`>=0.5.0`) for identity and trust; `discovery` for the DHT and the `mesh://` router; `kernel`; `netway` for the relay and the network-backed store; `realm` for realms; `@johnhenry/andbox` for the light serverless function executor.
+- **Optional peers**, installed when you use what needs them: `transport` (`>=0.16.0`) for real WebRTC, WebSocket and wsh wires; `core` (`>=0.5.0`) for identity and trust; `discovery` for the DHT and the `mesh://` router; `kernel`; `netway` for the relay and the network-backed store; `realm` for realms; `@johnhenry/andbox` for the light serverless function executor.
 
 `createMeshNode()` needs `core`, `transport` and `discovery`, so a real node installs all of them:
 

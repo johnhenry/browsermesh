@@ -152,6 +152,26 @@ describe('a connection closed because the peer did not prove its identity says w
   })
 })
 
+describe('an ICE candidate that cannot be used', () => {
+  it('is logged, whether the connection rejects it or throws', async () => {
+    const conn = fakeConnection()
+    const signaling = fakeSignaling()
+    const logs = []
+    createWebRTCTransportFactory({
+      localPodId: 'local',
+      meshManager: { async connectToPeer() { return conn }, getConnection() { return conn } },
+      signaling,
+      onLog: (kind, detail) => logs.push([kind, detail]),
+    })
+    conn.addIceCandidate = () => { throw new Error('No peer connection') }
+    signaling.handlers.ice[0]('remote', { candidate: 'x' }, 'default')
+    conn.addIceCandidate = async () => { throw new Error('refused') }
+    signaling.handlers.ice[0]('remote', { candidate: 'x' }, 'default')
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(logs, ['No peer connection', 'refused'].map((error) => ['webrtc-negotiator:ice-add-failed', { from: 'remote', connectionId: 'default', error }]))
+  })
+})
+
 describe('PeerNode.reportBindingFailure', () => {
   it('announces the failure as a node event the application can listen to', async () => {
     const wallet = new IdentityWallet({ identityManager: new MeshIdentityManager({}) })
