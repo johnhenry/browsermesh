@@ -128,6 +128,40 @@ describe('stop({ graceMs }): what is being answered may finish first', () => {
     assert.equal(t.served.stats().open, 0, 'every channel is closed')
   })
 
+  for (const [name, body] of [['a short answer', 'x'.repeat(1000)], ['200 kB', 'x'.repeat(200_000)]]) {
+    it(`stop() waits until the ingress has the answer: ${name}, the link cut as soon as it resolves (#603)`, async () => {
+      const release = deferred()
+      const t = await rig({ names: false, handler: async () => { await release.promise; return new Response(body) } })
+      const answer = t.get('/slow')
+      await until(() => t.served.stats().inflight === 1, 'the request to reach the pod')
+      const stopping = t.served.stop({ graceMs: 60_000 }).then(() => { t.link.cut = true; t.p.teardown() })
+      release.resolve()
+      const r = await orHung(answer, 10_000)
+      assert.deepEqual([r.status, r.text?.length], [200, body.length])
+      assert.notEqual(await orHung(stopping), 'hung')
+    })
+  }
+
+  it('a visitor that reads slowly gets the whole answer: what the ingress still holds for it is not dropped', async () => {
+    const t = await rig({ names: false, handler: () => new Response('x'.repeat(200_000)) })
+    const res = await t.mesh.handle(new Request(`http://app.${ZONE}/`))
+    await until(() => t.served.stats().inflight === 0, 'the pod to have sent it all')
+    let stopped = false
+    const stopping = t.served.stop({ graceMs: 60_000 }).then(() => { stopped = true })
+    await new Promise((r) => setTimeout(r, 100))
+    assert.equal(stopped, false)
+    assert.equal((await res.text()).length, 200_000)
+    assert.notEqual(await orHung(stopping), 'hung')
+  })
+
+  it('a visitor that never reads holds stop() for the grace and no longer', async () => {
+    const t = await rig({ names: false, handler: () => new Response('x'.repeat(200_000)) })
+    const res = await t.mesh.handle(new Request(`http://app.${ZONE}/`))
+    await until(() => t.served.stats().inflight === 0, 'the pod to have sent it all')
+    assert.notEqual(await orHung(t.served.stop({ graceMs: 150 })), 'hung')
+    await assert.rejects(res.text())
+  })
+
   it('a request still being answered when the grace runs out is ended, with the same named failure as an immediate stop', async () => {
     const t = await rig({ names: false })
     const answer = t.get('/slow')
