@@ -62,37 +62,11 @@
  */
 
 /** Default `envelope.type` used to route relay payloads on the shared `onIncomingData()` bus. */
+import { toBase64, fromBase64Strict } from './internal/base64.mjs'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { CreditReceiver, CreditSender, RELAY_FLOW_DEFAULTS, resolveFlowOptions } from './internal/relay-flow.mjs'
 
 const DEFAULT_ENVELOPE_TYPE = 'mesh-relay'
-
-// ---------------------------------------------------------------------------
-// Base64 helpers (mirrors peer-encrypted-store.mjs's Buffer-first, btoa/atob
-// fallback -- PeerNode.sendTo() JSON-serializes envelopes, so raw byte
-// payloads must travel as base64 strings, not Uint8Array).
-// ---------------------------------------------------------------------------
-
-/** @param {Uint8Array} bytes @returns {string} */
-function toBase64(bytes) {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64')
-  }
-  let bin = ''
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
-  return btoa(bin)
-}
-
-/** @param {string} str @returns {Uint8Array} */
-function fromBase64(str) {
-  if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(str, 'base64'))
-  }
-  const bin = atob(str)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return bytes
-}
 
 // ---------------------------------------------------------------------------
 // MeshRelayHost
@@ -465,8 +439,11 @@ export class MeshRelayHost {
    * @param {*} base64Data
    */
   async #handleData(key, conn, base64Data) {
-    if (typeof base64Data !== 'string') return
     if (conn.remoteEnded) return // the peer said it was done sending: nothing more is taken from it
+    if (typeof base64Data !== 'string') {
+      this.#closeConnection(key, conn, { notifyPeer: true, reason: 'data that is not base64' })
+      return
+    }
     conn.lastActive = Date.now()
     const approx = Math.floor((base64Data.length * 3) / 4)
     if (approx > this.#flow.maxBufferedBytesPerConnection) {
@@ -477,7 +454,11 @@ export class MeshRelayHost {
       this.#closeConnection(key, conn, { notifyPeer: true, reason: 'flow control violation' })
       return
     }
-    const bytes = fromBase64(base64Data)
+    const bytes = fromBase64Strict(base64Data)
+    if (!bytes) { // going on without them would leave a hole in the stream
+      this.#closeConnection(key, conn, { notifyPeer: true, reason: 'data that is not base64' })
+      return
+    }
     const n = bytes.length
 
     const peerTotal = this.#peerBuffered.get(conn.fromPubKey) ?? 0

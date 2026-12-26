@@ -209,6 +209,8 @@
 
 import { randomRequestId } from './internal/secure-id.mjs'
 import { MAX_LINK_MESSAGE_BYTES, SEAL_BYTES, STORED_CHUNK_BYTES } from './internal/link-limits.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
+import { afterGrants } from './internal/after-grants.mjs'
 
 /** Default `envelope.type` used to route chunk-replication payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
@@ -225,7 +227,7 @@ const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
  */
 const DEFAULT_REPLICATION_TIMEOUT_MS = 2000
 
-/** How long `queryHave()` waits for the FIRST "have" response (it resolves immediately once one arrives) before giving up on a chunk with no known holder. */
+/** How long `queryHave()` takes "have" responses. The first one is used at once; the time matters only if no peer has the chunk, or the ones that say so do not deliver it. */
 const DEFAULT_HAVE_QUERY_TIMEOUT_MS = 1500
 
 /** How long `fetchFrom()` waits for one specific peer's `chunk-fetch-response` before treating that peer as unreachable and (in `fetchChunk()`) trying the next candidate. */
@@ -272,6 +274,9 @@ const MAX_PARTS = 16
 /** Chunks on the way to one replica, sent and not yet acknowledged, of all puts together. */
 const PUSH_WINDOW = 8
 
+/** Messages that are refused if the sender has no access. */
+const NEEDS_ACCESS = new Set(['chunk-push', 'chunk-have-query', 'chunk-fetch-request'])
+
 /** A replica that acknowledges nothing for this long is given up. `put()` does not wait for it. */
 const STALL_MS = 30_000
 
@@ -308,6 +313,8 @@ function resourceFor(bucketId) {
  *   `createManifestSyncService()`'s API). A replica counts only then: without
  *   the entry it holds chunks that it cannot find. Without this option, the
  *   chunks alone count.
+ * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer sends or asks
+ *   for waits for the grants that arrived before it.
  * @param {number} [opts.replicationTimeoutMs=2000] - See `DEFAULT_REPLICATION_TIMEOUT_MS`'s doc comment.
  * @param {number} [opts.haveQueryTimeoutMs=1500] - See `DEFAULT_HAVE_QUERY_TIMEOUT_MS`'s doc comment.
  * @param {number} [opts.fetchTimeoutMs=3000] - See `DEFAULT_FETCH_TIMEOUT_MS`'s doc comment.
@@ -322,6 +329,7 @@ export function createChunkReplicationService({
   haveQueryTimeoutMs = DEFAULT_HAVE_QUERY_TIMEOUT_MS,
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   entryStored,
+  grantsPending,
   onLog,
 } = {}) {
   if (!bucketId || typeof bucketId !== 'string') {
@@ -354,13 +362,13 @@ export function createChunkReplicationService({
       let detached = false
 
       /**
-       * @type {Map<string, {responders: Set<string>, asked: Set<string>, timer: ReturnType<typeof setTimeout>}>}
+       * @type {Map<string, {responders: string[], asked: Set<string>, ended: boolean, wake: () => void, end: () => void, timer: ReturnType<typeof setTimeout>}>}
        * queryId -> in-flight "who has X" tracking, see `queryHave()`.
        */
       const pendingHaveQueries = new Map()
 
       /**
-       * @type {Map<string, {peer: string, resolve: (bytes: Uint8Array) => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout>}>}
+       * @type {Map<string, {peer: string, cid: string, resolve: (bytes: Uint8Array) => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout>}>}
        * requestId -> in-flight chunk-fetch tracking, see `fetchFrom()`.
        */
       const pendingFetches = new Map()
@@ -381,6 +389,7 @@ export function createChunkReplicationService({
       // -----------------------------------------------------------------
       // Inbound dispatch
       // -----------------------------------------------------------------
+      const whenGrantsAreKnown = afterGrants(grantsPending, (from) => log('chunk-replication:message-dropped', { bucketId, from, reason: 'too many wait for a grant that is being checked' }))
       const handlers = {
         'chunk-push': handleChunkPush,
         'replicate-ack': handleReplicateAck,
@@ -394,9 +403,14 @@ export function createChunkReplicationService({
         if (!msg || msg.bucketId !== bucketId || typeof msg.kind !== 'string') return
         const handler = handlers[msg.kind]
         if (!handler) return
-        Promise.resolve(handler(fromPubKey, msg)).catch((err) => {
-          log('chunk-replication:handler-error', { bucketId, kind: msg.kind, from: fromPubKey, error: err?.message || String(err) })
-        })
+        const handle = () => {
+          if (detached) return
+          Promise.resolve(handler(fromPubKey, msg)).catch((err) => {
+            log('chunk-replication:handler-error', { bucketId, kind: msg.kind, from: fromPubKey, error: err?.message || String(err) })
+          })
+        }
+        if (NEEDS_ACCESS.has(msg.kind)) whenGrantsAreKnown(fromPubKey, handle)
+        else handle()
       })
 
       // -----------------------------------------------------------------
@@ -457,19 +471,15 @@ export function createChunkReplicationService({
 
       /**
        * @param {string} fromPubKey @param {object} msg
-       * The FIRST "have" response resolves `queryHave()`'s wait immediately
-       * (see that function's doc comment for why: a broadcast-and-first-
-       * response design, not "collect every answer within the window") --
-       * `pendingHaveQueries.get()` returning `undefined` on every response
-       * after the first is what makes this a no-op rather than a double-
-       * resolve.
        */
       function handleHaveResponse(fromPubKey, msg) {
         const pending = pendingHaveQueries.get(msg.queryId)
         if (!pending || !msg.has) return
         if (!pending.asked.has(fromPubKey)) return // only a peer that was asked can answer
-        pending.responders.add(fromPubKey)
-        pending.resolveEarly()
+        pending.asked.delete(fromPubKey)
+        pending.responders.push(fromPubKey)
+        if (pending.asked.size === 0) pending.end()
+        else pending.wake()
       }
 
       // -----------------------------------------------------------------
@@ -531,18 +541,16 @@ export function createChunkReplicationService({
         clearTimeout(pending.timer)
 
         if (msg.error) {
-          pending.reject(new Error(`chunk-replication: fetch of ${msg.cid} from ${fromPubKey} failed: ${msg.error}`))
+          pending.reject(new Error(`chunk-replication: fetch of ${pending.cid} from ${fromPubKey} failed: ${remoteErrorText(msg.error)}`))
           return
         }
-        if (Array.isArray(data)) {
-          pending.resolve(concat(data.map(fromBase64)))
-          return
-        }
-        if (typeof data !== 'string') {
-          pending.reject(new Error(`chunk-replication: malformed fetch response from ${fromPubKey}`))
-          return
-        }
-        pending.resolve(fromBase64(data))
+        let bytes = null
+        try {
+          if (Array.isArray(data)) bytes = concat(data.map(fromBase64))
+          else if (typeof data === 'string') bytes = fromBase64(data)
+        } catch { /* not base64: a browser throws */ }
+        if (bytes) pending.resolve(bytes)
+        else pending.reject(new Error(`chunk-replication: malformed fetch response from ${fromPubKey}`))
       }
 
       // -----------------------------------------------------------------
@@ -673,19 +681,15 @@ export function createChunkReplicationService({
 
       /**
        * Broadcast "who has cid X" to every currently-connected peer.
-       * Broadcast-and-first-response, per the module doc comment's stated
-       * design ("doesn't need to be sophisticated"): resolves as soon as
-       * the FIRST "have" response arrives (typically one network round
-       * trip, not the full timeout window) -- `haveQueryTimeoutMs` is only
-       * the upper bound for the "nobody has it" case, where nothing ever
-       * arrives to resolve early.
+       * Yields each peer that says it has the chunk, as soon as it says so,
+       * so the first one can be used after one round trip. If that one fails
+       * to deliver, the caller takes the next: any peer can say "have".
+       * Ends when every peer has said it or after `haveQueryTimeoutMs`; a
+       * peer that does not have the chunk does not answer.
        * @param {string} cid
-       * @returns {Promise<string[]>} pubKeys that responded "have" by the
-       *   time this resolves -- one element in the common case (the first
-       *   responder), possibly more than one if several answers land in
-       *   the same event-loop turn, empty if nobody answered in time.
+       * @returns {AsyncGenerator<string>} pubKeys
        */
-      async function queryHave(cid) {
+      async function* queryHave(cid) {
         // Broadcast to every currently-connected peer, not just ones this
         // requester's own registry already believes hold a grant on this
         // bucket -- requiring the requester to already know who else is
@@ -699,33 +703,37 @@ export function createChunkReplicationService({
         // silent (see the module doc comment's "Known, deliberate
         // limitation" section).
         const candidates = connectedPeers()
-        if (candidates.length === 0) return []
-
         const queryId = nextRequestId()
-        const responders = new Set()
-
-        const donePromise = new Promise((resolve) => {
-          const timer = setTimeout(() => {
+        const query = {
+          asked: new Set(candidates),
+          responders: [],
+          ended: candidates.length === 0,
+          wake() {},
+          end() {
+            clearTimeout(query.timer)
             pendingHaveQueries.delete(queryId)
-            resolve()
-          }, haveQueryTimeoutMs)
-          pendingHaveQueries.set(queryId, {
-            responders,
-            asked: new Set(candidates),
-            timer,
-            resolveEarly() {
-              clearTimeout(timer)
-              pendingHaveQueries.delete(queryId)
-              resolve()
-            },
-          })
-        })
-
-        await Promise.all(candidates.map((pubKey) =>
-          ctx.sendTo(pubKey, envelopeType, { bucketId, kind: 'chunk-have-query', queryId, cid }).catch(() => {}),
-        ))
-        await donePromise
-        return [...responders]
+            query.ended = true
+            query.wake()
+          },
+          timer: undefined,
+        }
+        if (query.ended) return
+        query.timer = setTimeout(query.end, haveQueryTimeoutMs)
+        pendingHaveQueries.set(queryId, query)
+        for (const pubKey of candidates) {
+          Promise.resolve(ctx.sendTo(pubKey, envelopeType, { bucketId, kind: 'chunk-have-query', queryId, cid })).catch(() => {})
+        }
+        try {
+          for (let i = 0; ; i++) {
+            while (query.responders.length <= i) {
+              if (query.ended) return
+              await new Promise((resolve) => { query.wake = resolve })
+            }
+            yield query.responders[i]
+          }
+        } finally {
+          query.end()
+        }
       }
 
       /**
@@ -742,7 +750,7 @@ export function createChunkReplicationService({
             pendingFetches.delete(requestId)
             reject(new Error(`chunk-replication: fetch of ${cid} from ${pubKey} timed out after ${fetchTimeoutMs}ms`))
           }, fetchTimeoutMs)
-          pendingFetches.set(requestId, { peer: pubKey, resolve, reject, timer })
+          pendingFetches.set(requestId, { peer: pubKey, cid, resolve, reject, timer })
         })
 
         try {
@@ -774,14 +782,8 @@ export function createChunkReplicationService({
         const already = await cloudStorageBackend.getChunkRaw(cid)
         if (already) return already
 
-        const responders = await queryHave(cid)
-        if (responders.length === 0) {
-          ctx.emit('chunk-replication:fetch-exhausted', { bucketId, cid })
-          throw new Error(`chunk-replication: no connected peer has chunk ${cid} for bucket ${bucketId}`)
-        }
-
         let lastErr = null
-        for (const pubKey of responders) {
+        for await (const pubKey of queryHave(cid)) {
           try {
             const bytes = await fetchFrom(pubKey, cid)
             await cloudStorageBackend.putChunkRaw(cid, bytes)
@@ -793,7 +795,7 @@ export function createChunkReplicationService({
           }
         }
         ctx.emit('chunk-replication:fetch-exhausted', { bucketId, cid })
-        throw lastErr || new Error(`chunk-replication: failed to fetch chunk ${cid} from any responder`)
+        throw lastErr || new Error(`chunk-replication: no connected peer has chunk ${cid} for bucket ${bucketId}`)
       }
 
       /**
@@ -849,9 +851,11 @@ export function createChunkReplicationService({
 
           detached = true
           for (const lane of lanes.values()) wake(lane)
-          for (const p of pendingHaveQueries.values()) clearTimeout(p.timer)
-          pendingHaveQueries.clear()
-          for (const p of pendingFetches.values()) clearTimeout(p.timer)
+          for (const query of [...pendingHaveQueries.values()]) query.end()
+          for (const p of pendingFetches.values()) {
+            clearTimeout(p.timer)
+            p.reject(new Error('chunk-replication: the store was closed'))
+          }
           pendingFetches.clear()
         },
       }

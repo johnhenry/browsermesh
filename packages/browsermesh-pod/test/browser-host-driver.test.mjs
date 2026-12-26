@@ -208,6 +208,26 @@ function minimalBrowserSpec(overrides = {}) {
 // browser-host-child.mjs
 // ---------------------------------------------------------------------------
 
+it('createInPageDriver: a message is only for a frame that is still at the origin of podUrl', async () => {
+  for (const [podUrl, location, expected] of [
+    ['https://pods.example/child.html', undefined, 'https://pods.example'],
+    ['/child.html', { href: 'https://host.example/page' }, 'https://host.example'],
+    ['/child.html', undefined, '*'],
+  ]) {
+    const BC = makeBus()
+    const harness = makeHostHarness(BC)
+    if (location) harness.globalThis.location = location
+    const driver = createInPageDriver({ globalThis: harness.globalThis, podUrl, timeoutMs: 1000, BCConstructor: BC })
+    await driver.spawn(minimalBrowserSpec())
+    const targets = []
+    harness.createdIframes[0].contentWindow.postMessage = (_data, origin) => targets.push(origin)
+    await driver.send('alpha', { payload: 1 })
+    assert.deepEqual(targets, [expected])
+    driver.close()
+    await harness.flush()
+  }
+})
+
 describe('readPodName', () => {
   it('prefers g.name over the URL hash', () => {
     assert.equal(readPodName({ name: 'from-name', location: { href: 'https://x/#name=from-hash' } }), 'from-name')

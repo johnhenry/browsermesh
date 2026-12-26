@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2
+
+### Patch Changes
+
+- 9a2480d: `FsServiceBackend` reads files of about 120 KB and more. Before, `read` failed with "Maximum call stack size exceeded".
+
 ## 0.4.1
 
 ### Patch Changes

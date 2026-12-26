@@ -380,6 +380,22 @@ describe('MeshKv: end-to-end via the public wrapper surface', () => {
     assert.deepEqual(await kvB.keys(), [])
   })
 
+  it('a set() right after grant() arrives, also when the peer checks the signatures slowly (#577)', async (t) => {
+    const { subtle } = globalThis.crypto
+    const { verify } = subtle
+    const gate = Promise.withResolvers()
+    t.mock.method(subtle, 'verify', async (...args) => { await gate.promise; return Reflect.apply(verify, subtle, args) })
+    await kvA.becomeAdmin()
+    await kvA.grant(bob.podId, ['read'])
+    for (let i = 0; i < 100; i++) await kvA.set('x', i) // more than wait: the last ones have all that the first ones had
+    await kvA.set('y', 1)
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(await kvB.get('x'), undefined, 'not before the grant is checked')
+    gate.resolve()
+    await waitFor(async () => await kvB.get('y') === 1, 1000, 'the last set()')
+    assert.equal(await kvB.get('x'), 99)
+  })
+
   it("an ungranted peer's write is rejected and never reaches the admin's own state", async () => {
     await kvA.becomeAdmin()
     // Deliberately never granting Bob access on Alice's side, and Bob is

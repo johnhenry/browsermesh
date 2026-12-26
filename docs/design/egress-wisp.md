@@ -267,7 +267,7 @@ And for the page author, in the consumer section:
 - **wsh#363 (the core).** Built (#490): the frames, the session and the guard are the core's. Egress keeps the transport
   (`framedStreamTransport`) and a layer that runs one core guard per peer, with egress's grants in `authorizeDestination`, its
   budgets in `reserve` and its checked dial in `dialHost`. The core comes in through the `./node` entry, so a page's entry has no
-  wsh. The `@johnhenry/wsh` peer floor is 0.69.0, the first version with `dialHost`.
+  wsh. The `@johnhenry/wsh` peer floor is 0.70.0 (`dialHost` came with 0.69.0).
 - **wsh#364 (the format).** Section 5 is the egress side of its `streamRules`, and its mapping table is #364's
   "How it maps to browsermesh-egress's `grants.json`".
 
