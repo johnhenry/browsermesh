@@ -352,7 +352,8 @@ export function createWebRTCTransportFactory({
     const mine = dialing.get(key)
     if (mine) {
       const theirsFollowsRule = Number(offer?.glare) >= 1
-      if (!theirsFollowsRule || localPodId < fromPodId) {
+      // Signalling keeps the order, so an offer that comes after the answer to ours was made after it: the peer started over.
+      if (!mine.answered && (!theirsFollowsRule || localPodId < fromPodId)) {
         log('webrtc-negotiator:glare-won', { from: fromPodId, connectionId })
         // The peer answers our offer; its own offer is dropped. Our offer may never have reached it (it was not there
         // when we sent it): if no answer has come by then, it is sent again, and the peer gives way to it (or an older
@@ -471,6 +472,7 @@ export function createWebRTCTransportFactory({
     const sendOffer = () => signaling.send('webrtc-offer', remotePodId, { ...sentOffer, glare: GLARE_VERSION }, connectionId)
     const dial = {
       yield: giveWay,
+      get answered() { return answered },
       resendIfUnanswered() {
         if (resendTimer) return
         resendTimer = setTimeout(() => {
@@ -494,7 +496,14 @@ export function createWebRTCTransportFactory({
       // The answer to our offer, or the peer's offer taking over: then the connection opens through the answering path.
       const outcome = gaveWay ? 'gave-way' : await Promise.race([answerPromise.then((answer) => ({ answer })), gaveWayPromise.then(() => 'gave-way')])
       if (outcome === 'gave-way') stopWaiting()
-      else { answered = true; await conn.handleAnswer(outcome.answer) }
+      else {
+        answered = true
+        try {
+          await conn.handleAnswer(outcome.answer)
+        } catch (err) {
+          if (!gaveWay) throw err // else the peer's offer replaced the connection this answer was for
+        }
+      }
     } catch (err) {
       // The offer never left (the signalling transport is down, or the connection could not make one): stop waiting for an answer to it.
       stopWaiting()
