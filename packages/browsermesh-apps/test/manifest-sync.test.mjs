@@ -31,6 +31,7 @@ import { PeerRegistry } from '../src/peer-registry.mjs'
 import { attachService } from '../src/mesh-service.mjs'
 import { createManifestSyncService } from '../src/manifest-sync.mjs'
 import { MAX_LINK_MESSAGE_BYTES } from '../src/internal/link-limits.mjs'
+import { MAX_AHEAD_MS } from '../src/internal/entry-clock.mjs'
 import { createCloudStorageBackend } from '../src/cloud-storage-backend.mjs'
 import {
   IdentityWallet,
@@ -666,5 +667,78 @@ describe('manifest-sync: a list larger than one message', () => {
     await nodeA.sendTo(bob.podId, { type: 'manifest-sync', docId: `manifest:${BUCKET}`, page: 1, payload: { type: 'lww-map', version: {}, crdt: { entries: { k: entry(alice.podId) } } } })
     await new Promise((r) => setTimeout(r, 50))
     assert.deepEqual((await snapshot()).entries, {})
+  })
+
+  describe('entries whose time is far ahead of the receiver', () => {
+    const FAR = MAX_AHEAD_MS + 100 * 24 * 60 * 60 * 1000
+
+    it('one over the limit is not taken over, the others are, and nothing is sent again', async (t) => {
+      const { a, b, bob, backendB, link } = await setup(t, (id) => ({ ...many(id, 1500), far: entry(id, { timestamp: Date.now() + FAR }), none: entry(id, { timestamp: 1.5 }) }))
+      a.api.watch(bob.podId)
+      await a.api.syncWith(bob.podId)
+      await waitFor(async () => (await keysOf(backendB)).length === 1500, 5000, 'the other entries')
+      const pages = link.sent.length
+      await new Promise((r) => setTimeout(r, 1500)) // a refused page would come again after 1 s
+      assert.equal(link.sent.length, pages)
+      const rejected = b.events.filter(([name]) => name === 'manifest-sync:write-rejected').map(([, { key, reason }]) => [key, reason])
+      assert.deepEqual(rejected.sort(), [['far', 'timestamp-too-far-ahead'], ['none', 'timestamp-too-far-ahead']])
+    })
+
+    it('one that is just over the limit is taken over a little later, if its writer still has access', async (t) => {
+      for (const revoked of [false, true]) {
+        const { a, alice, bob, backendB, backendA } = await setup(t, {})
+        await backendA.mergeManifestEntries({ entries: { soon: entry(alice.podId, { timestamp: Date.now() + MAX_AHEAD_MS + 400 }) } })
+        await a.api.syncWith(bob.podId)
+        assert.deepEqual(await keysOf(backendB), [])
+        if (revoked) bob.registry.revokeCapabilities(alice.podId, [`${RESOURCE}:write`])
+        await new Promise((r) => setTimeout(r, 700))
+        assert.deepEqual(await keysOf(backendB), revoked ? [] : ['soon'])
+      }
+    })
+
+    it('what its writer sends for the same key afterwards counts', async (t) => {
+      const { a, alice, bob, backendA, backendB } = await setup(t, (id) => ({ k: entry(id, { timestamp: Date.now() + MAX_AHEAD_MS + 400 }) }))
+      await a.api.syncWith(bob.podId)
+      const now = Date.now()
+      const snapshot = backendA.getManifestSnapshot.bind(backendA)
+      backendA.getManifestSnapshot = async () => ({ entries: { ...(await snapshot()).entries, k: entry(alice.podId, { timestamp: now }) } })
+      await a.api.syncWith(bob.podId)
+      await waitFor(async () => (await keysOf(backendB)).length === 1, 1000, 'the entry')
+      await new Promise((r) => setTimeout(r, 700))
+      assert.equal((await backendB.getManifestSnapshot()).entries.k.timestamp, now)
+    })
+
+    it('one that is held already, from an earlier release, is replaced by the next put(), delete() or entry of a peer', async (t) => {
+      const { a, alice, bob, backendA, backendB } = await setup(t, {})
+      const lost = (timestamp) => entry('someone', { timestamp })
+      await backendB.mergeManifestEntries({ entries: { put: lost(Number.MAX_SAFE_INTEGER), del: lost(1e300), peer: lost(Number.MAX_SAFE_INTEGER) } })
+      const socket = await backendB.connect()
+      const before = Date.now()
+      await send(socket, { op: 'put', key: 'put', data: toBase64(new Uint8Array(3)) })
+      await send(socket, { op: 'delete', key: 'del' })
+      await backendA.mergeManifestEntries({ entries: { peer: entry(alice.podId, { timestamp: before }) } })
+      await a.api.syncWith(bob.podId)
+      await waitFor(async () => (await backendB.getManifestSnapshot()).entries.peer.nodeId === alice.podId, 1000, "alice's entry")
+      const { entries } = await backendB.getManifestSnapshot()
+      assert.equal(entries.put.nodeId, bob.podId)
+      assert.equal(entries.del.tombstone, true)
+      for (const { timestamp } of Object.values(entries)) assert.ok(timestamp >= before && timestamp <= Date.now(), String(timestamp))
+      assert.deepEqual((await keysOf(backendB)).sort(), ['peer', 'put'])
+    })
+  })
+
+  it('a peer that goes on refusing is asked with one small entry, and gets everything once it accepts', async (t) => {
+    const { a, alice, bob, backendB, link } = await setup(t, (id) => ({ ...many(id, 3000), s: entry(id, { value: { chunks: [] } }) }), { granted: false })
+    a.api.watch(bob.podId)
+    await a.api.syncWith(bob.podId)
+    const first = link.sent.length
+    await waitFor(() => link.sent.length > first, 3000, 'the next try')
+    const { bytes, data } = link.sent[first]
+    assert.deepEqual(Object.keys(data.payload.crdt.entries), ['s'])
+    assert.ok(bytes < 1000, `${bytes} bytes`)
+    await new Promise((r) => setTimeout(r, 200))
+    assert.equal(link.sent.length, first + 1)
+    bob.registry.grantCapabilities(alice.podId, [`${RESOURCE}:write`])
+    await waitFor(async () => (await keysOf(backendB)).length === 3001, 10_000, 'the whole list')
   })
 })

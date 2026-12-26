@@ -1548,6 +1548,223 @@ describe('CloudStorage: what is too large leaves the store usable', () => {
   })
 })
 
+const ALL = ['read', 'write', 'list', 'delete']
+const keys = async (store) => (await store.list()).map((e) => e.key).sort()
+
+/**
+ * Stores of one bucket for `labels`; the first makes it. A node throws for a peer in `away`, as a `PeerNode` without a
+ * session does. `lists` records who sent whom a page of the list.
+ */
+async function rig(t, labels) {
+  const away = new Set()
+  const lists = []
+  const bus = createBus()
+  const peers = {}
+  for (const label of labels) peers[label] = await createPeer(label)
+  const stores = {}
+  const open = (label, dbName = freshDbName(label)) => {
+    const node = bus.nodeFor(peers[label])
+    const id = peers[label].podId
+    const store = new CloudStorage({
+      bucket: BUCKET, dbName, manifestWaitMs: 3000, founder: peers[labels[0]].podId,
+      node: {
+        ...node,
+        sendTo: async (to, data) => {
+          if (away.has(id) || away.has(to)) throw new Error('no session')
+          if (data?.payload?.type === 'lww-map' && Object.keys(data.payload.crdt.entries).length > 0) lists.push({ from: id, to, keys: Object.keys(data.payload.crdt.entries) })
+          await node.sendTo(to, data)
+        },
+      },
+    })
+    stores[label] = store
+    return { store, dbName }
+  }
+  for (const a of labels) for (const b of labels) if (a !== b) markConnected(peers[a], peers[b])
+  t.after(async () => { for (const store of Object.values(stores)) await store.close() })
+  for (const label of labels) open(label)
+  await stores[labels[0]].becomeAdmin()
+  return { peers, stores, away, lists, open }
+}
+const granted = (store, id) => waitFor(() => store.effectiveGrants().grants[id]?.includes('s3:photos:write'), 3000, 'the grant to arrive')
+
+describe("CloudStorage: a granted peer's changes reach the bucket's admins (#614)", { concurrency: true }, () => {
+  it('a put() and a delete() of a granted peer are in the list of the peer that granted it, which can read the object', async (t) => {
+    const { peers: { bob }, stores } = await rig(t, ['alice', 'bob'])
+    await stores.alice.put('one', '1')
+    await stores.alice.put('three', '3')
+    await stores.alice.grant(bob.podId, ALL)
+    await granted(stores.bob, bob.podId)
+    await waitFor(async () => (await keys(stores.bob)).length === 2, 3000, "bob's list")
+
+    await stores.bob.put('two', '2')
+    await stores.bob.delete('one')
+
+    await waitFor(async () => String(await keys(stores.alice)) === 'three,two', 3000, "bob's changes in alice's list")
+    assert.equal(dec.decode(await stores.alice.get('two')), '2')
+  })
+
+  for (const op of ['put', 'delete']) {
+    it(`a ${op}() while the granting peer is away reaches it when it is back`, async (t) => {
+      const { peers: { alice, bob }, stores, away } = await rig(t, ['alice', 'bob'])
+      await stores.alice.put('one', '1')
+      await stores.alice.grant(bob.podId, ALL)
+      await granted(stores.bob, bob.podId)
+      await waitFor(async () => (await keys(stores.bob)).length === 1, 3000, "bob's list")
+
+      away.add(alice.podId)
+      if (op === 'put') await stores.bob.put('two', '2')
+      else await stores.bob.delete('one')
+      await new Promise((r) => setTimeout(r, 300))
+      assert.deepEqual(await keys(stores.alice), ['one'])
+      away.delete(alice.podId)
+
+      await waitFor(async () => String(await keys(stores.alice)) === (op === 'put' ? 'one,two' : ''), 8000, `bob's ${op}() in alice's list`)
+    })
+  }
+
+  it('changes of a peer that was closed before they arrived are sent when it is opened again', async (t) => {
+    const { peers: { alice, bob }, stores, away, open } = await rig(t, ['alice', 'bob'])
+    await stores.bob.close()
+    const { dbName } = open('bob')
+    await stores.alice.put('one', '1')
+    await stores.alice.grant(bob.podId, ALL)
+    await granted(stores.bob, bob.podId)
+    away.add(alice.podId)
+    await stores.bob.put('two', '2')
+    await stores.bob.close()
+    away.delete(alice.podId)
+
+    open('bob', dbName)
+    await granted(stores.bob, bob.podId)
+    await waitFor(async () => String(await keys(stores.alice)) === 'one,two', 8000, "bob's put() in alice's list")
+  })
+
+  it('goes to every admin that may read, and to no other peer', async (t) => {
+    const { peers: { alice, bob, carol, dave }, stores, lists } = await rig(t, ['alice', 'bob', 'carol', 'dave'])
+    await stores.alice.put('one', '1')
+    await stores.alice.grant(carol.podId, [...ALL, 'admin'])
+    await stores.alice.grant(dave.podId, ALL)
+    await stores.alice.grant(bob.podId, ALL)
+    await granted(stores.bob, bob.podId)
+    await granted(stores.carol, carol.podId)
+    await stores.alice.grant(carol.podId, 'list') // sends carol the log, with bob's grant
+    await waitFor(() => stores.carol.effectiveGrants().grants[bob.podId] !== undefined, 5000, "bob's grant at carol")
+
+    await stores.bob.put('two', '2')
+    await waitFor(async () => (await keys(stores.alice)).includes('two') && (await keys(stores.carol)).includes('two'), 5000, "bob's put() at both admins")
+    await new Promise((r) => setTimeout(r, 200))
+    assert.deepEqual([...new Set(lists.filter((l) => l.from === bob.podId).map((l) => l.to))].sort(), [alice.podId, carol.podId].sort())
+  })
+
+  it('a peer without access is sent nothing, nor is an admin that lost `read`; a peer that lost `write` stops sending', async (t) => {
+    const { peers: { alice, bob, carol }, stores, lists } = await rig(t, ['alice', 'bob', 'carol'])
+    await stores.alice.put('one', '1')
+    await stores.alice.grant(carol.podId, [...ALL, 'admin'])
+    await stores.alice.grant(bob.podId, ALL)
+    await granted(stores.bob, bob.podId)
+    const grantsOf = (id) => stores.bob.effectiveGrants().grants[id] ?? []
+    const sent = (to) => lists.filter((l) => l.from === bob.podId && l.to === to).length
+    await waitFor(() => grantsOf(carol.podId).includes('s3:photos:admin'), 5000, "carol's grant at bob")
+
+    await stores.alice.revoke(carol.podId, 'read')
+    await waitFor(() => !grantsOf(carol.podId).includes('s3:photos:read'), 5000, 'the revocation at bob')
+    const before = sent(carol.podId)
+    await stores.bob.put('two', '2')
+    await waitFor(async () => (await keys(stores.alice)).includes('two'), 5000, "bob's put() at alice")
+    assert.equal(sent(carol.podId), before, 'an admin without read is sent nothing')
+
+    await stores.alice.revoke(bob.podId, 'write')
+    await waitFor(() => !grantsOf(bob.podId).includes('s3:photos:write'), 5000, "bob's own revocation")
+    const last = sent(alice.podId)
+    await stores.bob.put('three', '3')
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal(sent(alice.podId), last, 'a peer without write sends nothing')
+    assert.equal((await keys(stores.alice)).includes('three'), false)
+  })
+
+  it('an admin that learns of the grant only later gets the changes made before', async (t) => {
+    const { peers: { alice, bob, carol }, stores, away, lists } = await rig(t, ['alice', 'bob', 'carol'])
+    await stores.alice.put('one', '1')
+    await stores.alice.grant(carol.podId, [...ALL, 'admin'])
+    await granted(stores.carol, carol.podId)
+    away.add(alice.podId)
+    await stores.carol.grant(bob.podId, ALL)
+    await granted(stores.bob, bob.podId)
+    await stores.bob.put('two', '2')
+    await waitFor(async () => (await keys(stores.carol)).includes('two'), 5000, "bob's put() at carol")
+    away.delete(alice.podId)
+    const refused = () => lists.filter((l) => l.from === bob.podId && l.to === alice.podId).length
+    await waitFor(() => refused() > 0, 5000, 'bob to send alice his put()')
+    assert.equal((await keys(stores.alice)).includes('two'), false, 'alice does not know of the grant')
+    await stores.carol.grant(alice.podId, 'list') // sends alice the log, with bob's grant
+    await waitFor(async () => (await keys(stores.alice)).includes('two'), 15_000, "bob's put() at alice")
+  })
+})
+
+describe('CloudStorage: peers whose clocks differ', () => { // not concurrent: the clock is that of the process
+  const YEAR = 365 * 24 * 60 * 60 * 1000
+
+  /** `fn` with a clock that is `ms` ahead. */
+  async function withClockAhead(ms, fn) {
+    const real = Date.now
+    Date.now = () => real() + ms
+    try { return await fn() } finally { Date.now = real }
+  }
+
+  for (const [skew, name] of [[5000, '5 s'], [2 * YEAR, '2 years'], [9 * YEAR, '9 years']]) {
+    for (const [fast, slow] of [['bob', 'alice'], ['alice', 'bob']]) {
+      it(`${fast}'s clock is ${name} ahead: what ${slow} puts and deletes afterwards counts, for both`, async (t) => {
+        const { peers: { bob }, stores } = await rig(t, ['alice', 'bob'])
+        await stores.alice.put('one', 'first')
+        await stores.alice.put('gone', 'first')
+        await stores.alice.grant(bob.podId, ALL)
+        await granted(stores.bob, bob.podId)
+        await waitFor(async () => (await keys(stores.bob)).length === 2, 3000, "bob's list")
+
+        await withClockAhead(skew, async () => {
+          await stores[fast].put('one', 'fast')
+          await stores[fast].put('two', 'fast')
+          await stores[fast].delete('gone')
+        })
+        await waitFor(async () => String(await keys(stores[slow])) === 'one,two', 5000, `the changes at ${slow}`)
+        await waitFor(async () => dec.decode(await stores[slow].get('one')) === 'fast', 5000, 'the new content')
+
+        await stores[slow].put('one', 'slow')
+        await stores[slow].put('gone', 'slow')
+        await stores[slow].delete('two')
+        for (const store of [stores[slow], stores[fast]]) {
+          await waitFor(async () => String(await keys(store)) === 'gone,one', 5000, 'the list')
+          await waitFor(async () => dec.decode(await store.get('one')) === 'slow', 5000, 'the content')
+          assert.equal(dec.decode(await store.get('gone')), 'slow')
+        }
+      })
+    }
+  }
+
+  it("a second store on the same storage, which has not read the other peer's entry, replaces it too", async (t) => {
+    const alice = await createPeer('alice')
+    const dbName = freshDbName('tab')
+    const tab = () => new CloudStorage({ bucket: 'tabs', dbName, node: createBus().nodeFor(alice) })
+    const [first, second] = [tab(), tab()]
+    t.after(async () => { await first.close(); await second.close() })
+    await first.becomeAdmin()
+    await second.put('one', 'first')
+    await withClockAhead(YEAR, () => first.put('one', 'ahead'))
+    await second.put('one', 'last')
+    assert.equal(dec.decode(await second.get('one')), 'last')
+  })
+
+  it('a peer whose clock starts in 1970 takes part as the others do', async (t) => {
+    const { peers: { bob }, stores } = await rig(t, ['alice', 'bob'])
+    await stores.alice.put('one', 'first')
+    await stores.alice.grant(bob.podId, ALL)
+    await granted(stores.bob, bob.podId)
+    await waitFor(async () => (await keys(stores.bob)).length === 1, 3000, "bob's list")
+    await withClockAhead(-Date.now(), () => stores.bob.put('one', 'bob'))
+    await waitFor(async () => dec.decode(await stores.alice.get('one').catch(() => new Uint8Array())) === 'bob', 5000, "bob's put() at alice") // the step of the clock can end a transfer
+  })
+})
+
 describe('CloudStorage: "replicated" means that the replica has the data and finds the object', () => {
   const data = (n) => new Uint8Array(n).fill(7)
 

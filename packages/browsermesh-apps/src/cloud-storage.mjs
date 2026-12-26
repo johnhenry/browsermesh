@@ -121,7 +121,13 @@
  *    `revoke()` counts here at once, and a peer that loses `read` (by any
  *    admin's revocation) is sent no more of the manifest from then on. Every
  *    peer the bucket knows is then told, and the result names those that have
- *    not confirmed it. The content-access
+ *    not confirmed it.
+ *    A peer that was granted `write` sends its own `put()`s and `delete()`s
+ *    to the bucket's admins that hold `read`, as soon as its grant log names
+ *    them, although it has granted nobody anything (`#reportToAdmins()`). To
+ *    the other peers it sends nothing: a receiver takes an entry only from
+ *    its writer, so they do not have it from the admins either.
+ *    The content-access
  *    security boundary is `chunk-replication.mjs`'s own per-request
  *    `checkAccess()` gate on `read`/`write`, independent of whether a
  *    manifest broadcast is still being sent.
@@ -414,6 +420,8 @@ export class CloudStorage {
   /** Keeps `put()`/`delete()` in call order while a `put()` waits for the key. */
   #writeOrder = createCallOrder()
 
+  /** The peers that are sent the list, and why: a `grant()` from here, or `#reportToAdmins()`. @type {Map<string, 'granted'|'admin'>} */
+  #listTo = new Map()
   /** Keeps `grant()`/`revoke()` in call order while a `grant()` waits for the key. */
   #grantOrder = createCallOrder()
 
@@ -581,8 +589,13 @@ export class CloudStorage {
       },
       onGrantChange: (change) => {
         // Stop sending it the list, also if another admin took it away. It may keep `read` and lose something else.
-        if (change.removed.length > 0 && !change.after.has(`${this.#resource}:read`)) this.#manifestSyncApi?.unwatch(change.pubKey)
+        if (change.removed.length > 0 && !change.after.has(`${this.#resource}:read`)) {
+          this.#manifestSyncApi?.unwatch(change.pubKey)
+          this.#listTo.delete(change.pubKey)
+        }
         keyDistHandle.api.handleGrantChange(change)
+        // `effective()` is the old state until all changes of a replay are through.
+        queueMicrotask(() => this.#reportToAdmins())
       },
       onReady: (api) => { grantLogApi = api },
       onLog: this.#onLog,
@@ -735,6 +748,33 @@ export class CloudStorage {
   #mayCreateKey() {
     const founder = this.#grantLogApi.founder()
     return founder === null || founder === this.#node.podId
+  }
+
+  /**
+   * Send this peer's own changes to the admins that may read the list, as
+   * long as it holds `write`: a receiver accepts entries only from a writer.
+   * `grant()` covers the peers that were granted from here; a granted peer
+   * has granted nobody, so without this its changes reach no one.
+   */
+  #reportToAdmins() {
+    if (this.#closed || !this.#manifestSyncApi) return
+    const self = this.#node.podId
+    const { admins, grants } = this.#grantLogApi.effective()
+    const may = (pubKey, action) => grants[pubKey]?.includes(`${this.#resource}:${action}`) ?? false
+    const wanted = new Set(may(self, 'write') ? admins.filter((pubKey) => pubKey !== self && may(pubKey, 'read')) : [])
+    for (const [pubKey, why] of this.#listTo) {
+      if (why === 'granted' || wanted.has(pubKey)) continue
+      this.#listTo.delete(pubKey)
+      this.#manifestSyncApi.unwatch(pubKey)
+    }
+    for (const pubKey of wanted) {
+      if (this.#listTo.has(pubKey)) continue
+      this.#listTo.set(pubKey, 'admin')
+      this.#manifestSyncApi.watch(pubKey)
+      this.#manifestSyncApi.syncWith(pubKey).catch((err) => { // it is tried again
+        this.#onLog('cloud-storage:manifest-resend-failed', { bucket: this.#bucket, to: pubKey, error: err?.message || String(err) })
+      })
+    }
   }
 
   /**
@@ -1093,6 +1133,7 @@ export class CloudStorage {
     // It may have been revoked meanwhile, here or by another admin.
     const isGranted = () => this.#grantLogApi.effective().grants[pubKey] !== undefined
     if (!isGranted()) return
+    this.#listTo.set(pubKey, 'granted')
     this.#manifestSyncApi.watch(pubKey)
     // KNOWN RACE, worked around here rather than ignored: the recipient's
     // GrantLog.mergeRemote() (crypto signature verification, genuinely

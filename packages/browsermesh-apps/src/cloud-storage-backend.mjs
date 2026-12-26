@@ -178,6 +178,7 @@ import { readJsonMessage, DEFAULT_MAX_MESSAGE_BYTES } from './internal/json-mess
 import { randomUUID } from './internal/secure-id.mjs'
 import { KEY_NOT_AVAILABLE } from './internal/bucket-key-error.mjs'
 import { STORED_CHUNK_BYTES } from './internal/link-limits.mjs'
+import { isNewer, nextTimestamp } from './internal/entry-clock.mjs'
 
 import { IndexedDBChunkStore, IndexedDBSyncStorage } from '@johnhenry/browsermesh-sync'
 import { LWWMap } from '@johnhenry/browsermesh-primitives'
@@ -358,9 +359,6 @@ function resolveCloudStorageBackendClass() {
   /** @type {string} node id used as the LWWMap tiebreak/attribution for local writes */
   #nodeId
 
-  /** @type {number} monotonic clock backing manifest write timestamps (see #nextTimestamp) */
-  #clock = 0
-
   /** @type {Set<Function>} subscribers to local/merged manifest changes -- see onManifestChange() */
   #manifestChangeListeners = new Set()
 
@@ -506,19 +504,20 @@ function resolveCloudStorageBackendClass() {
     const plaintext = fromBase64(cmd.data)
     const chunks = await this.#encryptAndChunk(plaintext)
 
-    const previous = this.#manifest.get(cmd.key)
     const entry = {
       chunks,
       size: plaintext.length,
       contentType: cmd.contentType ?? null,
       metadata: cmd.metadata ?? {},
-      version: (previous?.version || 0) + 1,
+      version: 1,
       updatedAt: Date.now(),
     }
 
-    const timestamp = this.#nextTimestamp()
-    this.#manifest.set(cmd.key, entry, timestamp, this.#nodeId)
-    await this.#saveManifest()
+    let timestamp
+    await this.#saveManifest(() => {
+      entry.version = (this.#manifest.get(cmd.key)?.version || 0) + 1
+      timestamp = this.#write(cmd.key, (at) => this.#manifest.set(cmd.key, entry, at, this.#nodeId))
+    })
     this.#fireManifestChange()
 
     const response = { stored: true, key: cmd.key, size: entry.size }
@@ -566,8 +565,7 @@ function resolveCloudStorageBackendClass() {
     if (!cmd.key || typeof cmd.key !== 'string') return { error: 'key is required' }
     await this.#ensureReady()
 
-    this.#manifest.delete(cmd.key, this.#nextTimestamp(), this.#nodeId)
-    await this.#saveManifest()
+    await this.#saveManifest(() => this.#write(cmd.key, (at) => this.#manifest.delete(cmd.key, at, this.#nodeId)))
     this.#fireManifestChange()
 
     return { deleted: true }
@@ -698,7 +696,7 @@ function resolveCloudStorageBackendClass() {
     const docs = await this.#manifestStorage.load()
     if (docs && docs.length > 0) {
       const doc = docs.find((d) => d.id === MANIFEST_DOC_ID) || docs[0]
-      this.#manifest = this.#manifest.merge(LWWMap.fromJSON(doc))
+      this.#mergeEntries(doc.entries)
     }
   }
 
@@ -707,10 +705,12 @@ function resolveCloudStorageBackendClass() {
    * instance on the same storage (a second tab) may have stored entries this
    * one has not read: they are merged in first, by the manifest's own
    * last-write-wins rule.
+   * @param {() => void} [change] - Made after that, so that a write knows the entry it replaces.
    */
-  #saveManifest() {
+  #saveManifest(change) {
     return this.#exclusive('manifest', async () => {
       await this.#loadManifest()
+      change?.()
       await this.#manifestStorage.save([{ id: MANIFEST_DOC_ID, ...this.#manifest.toJSON() }])
     })
   }
@@ -1019,22 +1019,41 @@ function resolveCloudStorageBackendClass() {
   }
 
   /**
-   * A monotonic millisecond-ish clock for manifest write timestamps. Plain
-   * `Date.now()` can return the same value for two writes issued in the
-   * same millisecond (very possible under `node --test`'s synchronous test
-   * bodies); `LWWRegister.set()` only accepts a same-timestamp write when
-   * the new writer's nodeId sorts strictly higher than the current one, so
-   * two same-millisecond writes from THIS SAME node/instance would silently
-   * be dropped without this. Not a substitute for the plan's documented
-   * caller-timestamp limitation (still a real limitation across peers) --
-   * only ensures a single backend instance's own sequential writes are
-   * always strictly ordered.
-   * @returns {number}
+   * Write one manifest entry with a timestamp that is later than that of the
+   * entry it replaces: two writes can come in the same millisecond, and the
+   * entry held may be from a peer whose clock is ahead. Without that the
+   * write would be dropped, since the newest one wins.
+   * @param {string} key
+   * @param {(timestamp: number) => void} apply
+   * @returns {number} The timestamp.
    */
-  #nextTimestamp() {
-    const now = Date.now()
-    this.#clock = now > this.#clock ? now : this.#clock + 1
-    return this.#clock
+  #write(key, apply) {
+    const held = this.#manifest.state().get(key)?.state()
+    const timestamp = nextTimestamp(held)
+    if (held && held.timestamp >= timestamp) this.#forget([key])
+    apply(timestamp)
+    return timestamp
+  }
+
+  /** `LWWMap.merge()`, by the rule of `isNewer()`: an entry that nobody could ever replace gives way. */
+  #mergeEntries(entries) {
+    const held = this.#manifest.state()
+    const lost = []
+    const taken = Object.entries(entries).filter(([key, reg]) => {
+      const own = held.get(key)?.state()
+      if (!isNewer(reg, own)) return false
+      if (own && own.timestamp >= reg.timestamp) lost.push(key)
+      return true
+    })
+    if (lost.length > 0) this.#forget(lost)
+    this.#manifest = this.#manifest.merge(LWWMap.fromJSON({ entries: Object.fromEntries(taken) }))
+  }
+
+  /** Take entries out of the manifest, tombstones too: only for ones that are replaced at once. */
+  #forget(keys) {
+    const { entries } = this.#manifest.toJSON()
+    for (const key of keys) delete entries[key]
+    this.#manifest = LWWMap.fromJSON({ entries })
   }
 
   // -----------------------------------------------------------------------
@@ -1074,8 +1093,7 @@ function resolveCloudStorageBackendClass() {
    */
   async mergeManifestEntries(sanitizedCrdtJSON) {
     await this.#ensureReady()
-    const remote = LWWMap.fromJSON(sanitizedCrdtJSON)
-    this.#manifest = this.#manifest.merge(remote)
+    this.#mergeEntries(sanitizedCrdtJSON.entries)
     await this.#saveManifest()
     this.#fireManifestChange()
   }
