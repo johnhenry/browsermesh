@@ -38,6 +38,7 @@ import assert from 'node:assert/strict'
 import { PeerRegistry } from '../src/peer-registry.mjs'
 import { attachService } from '../src/mesh-service.mjs'
 import { createMeshKvService, MeshKv } from '../src/mesh-kv.mjs'
+import { MAX_AHEAD_MS } from '../src/internal/entry-clock.mjs'
 import {
   IdentityWallet,
   MeshIdentityManager,
@@ -451,5 +452,96 @@ describe('MeshKv: end-to-end via the public wrapper surface', () => {
     await waitFor(() => rejected.length > 0, 1000, "bob's MeshKv emits write-rejected for alice's unauthorized write")
     assert.equal(rejected[0].reason, 'unauthorized')
     assert.equal(await kvB.get('y'), undefined)
+  })
+})
+
+describe('MeshKv: peers whose clocks differ', () => { // not concurrent: the clock is that of the process
+  const YEAR = 365 * 24 * 60 * 60 * 1000
+
+  /** `fn` with a clock that is `ms` ahead. */
+  async function withClockAhead(ms, fn) {
+    const real = Date.now
+    Date.now = () => real() + ms
+    try { return await fn() } finally { Date.now = real }
+  }
+
+  /** Two stores that have granted each other `write`, so that both hear what the other one writes. */
+  async function pair(t) {
+    const alice = await createPeer('alice')
+    const bob = await createPeer('bob')
+    const { nodeA, nodeB } = wireNodes(alice, bob)
+    const stores = { alice: new MeshKv({ store: STORE, node: nodeA }), bob: new MeshKv({ store: STORE, node: nodeB }) }
+    t.after(async () => { await stores.alice.close(); await stores.bob.close() })
+    await stores.alice.becomeAdmin()
+    await stores.alice.grant(bob.podId, ['read', 'write', 'admin'])
+    await waitFor(() => stores.bob.effectiveGrants().admins.includes(bob.podId), 2000, "bob's grant")
+    await stores.bob.grant(alice.podId, ['read', 'write'])
+    const rejected = []
+    // A store sends all it has, so also what it got from the other one: that is refused as before.
+    stores.alice.on('mesh-kv:write-rejected', (data) => { if (data.reason !== 'attribution-mismatch') rejected.push(data) })
+    /** A message of bob's with these entries, as his store sends it. */
+    const fromBob = (entries, version = {}) => nodeB.sendTo(alice.podId, {
+      type: 'mesh-kv', docId: `kv:${STORE}`,
+      payload: { id: `kv:${STORE}`, type: 'lww-map', version, crdt: { entries: Object.fromEntries(Object.entries(entries).map(([key, reg]) => [key, { nodeId: bob.podId, tombstone: false, ...reg }])) } },
+    })
+    return { alice, bob, stores, rejected, fromBob }
+  }
+
+  for (const [skew, name] of [[5000, '5 s ahead'], [9 * YEAR, '9 years ahead'], [-Date.now(), 'in 1970']]) {
+    for (const [fast, slow] of [['bob', 'alice'], ['alice', 'bob']]) {
+      it(`${fast}'s clock is ${name}: what ${slow} sets and deletes afterwards counts, for both`, async (t) => {
+        const { stores } = await pair(t)
+        await stores[slow].set('one', 'first')
+        await waitFor(async () => (await stores[fast].get('one')) === 'first', 2000, 'the first value')
+        await withClockAhead(skew, async () => {
+          await stores[fast].set('one', 'fast')
+          await stores[fast].set('two', 'fast')
+          await stores[fast].set('gone', 'fast')
+          await stores[fast].delete('gone')
+        })
+        await waitFor(async () => (await stores[slow].get('one')) === 'fast' && (await stores[slow].get('two')) === 'fast', 2000, 'the changes')
+        await stores[slow].set('one', 'slow')
+        await stores[slow].set('gone', 'slow')
+        await stores[slow].delete('two')
+        for (const store of [stores[slow], stores[fast]]) {
+          await waitFor(async () => String((await store.keys()).sort()) === 'gone,one', 2000, 'the keys')
+          assert.equal(await store.get('one'), 'slow')
+          assert.equal(await store.get('gone'), 'slow')
+        }
+      })
+    }
+  }
+
+  it('an entry over the limit is not taken over, the others of the message are, and the key can be written', async (t) => {
+    const { stores, rejected, fromBob } = await pair(t)
+    await stores.alice.set('far', 'mine')
+    await fromBob({ far: { value: 'x', timestamp: Date.now() + 2 * MAX_AHEAD_MS }, limit: { value: 'x', timestamp: Number.MAX_SAFE_INTEGER }, none: { value: 'x', timestamp: 1e300 }, ok: { value: 'ok', timestamp: Date.now() } })
+    await waitFor(async () => (await stores.alice.get('ok')) === 'ok', 1000, 'the other entry')
+    assert.deepEqual(rejected.map(({ key, reason }) => [key, reason]), ['far', 'limit', 'none'].map((key) => [key, 'timestamp-too-far-ahead']))
+    assert.equal(await stores.alice.get('far'), 'mine')
+    assert.deepEqual((await stores.alice.keys()).sort(), ['far', 'ok'])
+    await stores.alice.set('limit', 'mine')
+    assert.equal(await stores.alice.get('limit'), 'mine')
+  })
+
+  it('one that is just over the limit is taken over a little later, if its writer still has access', async (t) => {
+    for (const revoked of [false, true]) {
+      const { alice, bob, stores, fromBob } = await pair(t)
+      await fromBob({ soon: { value: 'x', timestamp: Date.now() + MAX_AHEAD_MS + 400 } })
+      await new Promise((r) => setTimeout(r, 50))
+      assert.equal(await stores.alice.get('soon'), undefined)
+      if (revoked) alice.registry.revokeCapabilities(bob.podId, [`${RESOURCE}:write`])
+      await new Promise((r) => setTimeout(r, 650))
+      assert.equal(await stores.alice.get('soon'), revoked ? undefined : 'x')
+    }
+  })
+
+  it('a store whose own clock was decades ahead and is right again can write its keys, and takes those of others', async (t) => {
+    const { stores, fromBob } = await pair(t)
+    await withClockAhead(40 * YEAR, async () => { await stores.alice.set('own', 'old'); await stores.alice.set('theirs', 'old') })
+    await stores.alice.set('own', 'new')
+    assert.equal(await stores.alice.get('own'), 'new')
+    await fromBob({ theirs: { value: 'new', timestamp: Date.now() } })
+    await waitFor(async () => (await stores.alice.get('theirs')) === 'new', 1000, "bob's value")
   })
 })

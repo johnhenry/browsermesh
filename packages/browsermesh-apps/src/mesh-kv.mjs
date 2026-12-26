@@ -135,8 +135,9 @@
  *     tombstoned, same "local or authorized remote" `from` convention as
  *     above.
  *   - `mesh-kv:write-rejected` `{storeId, from, key, reason}` -- one remote
- *     entry was dropped BEFORE merge (`reason` is `'attribution-mismatch'`
- *     or `'unauthorized'`), the exact security-relevant transition this
+ *     entry was dropped BEFORE merge (`reason` is `'attribution-mismatch'`,
+ *     `'unauthorized'`, or `'timestamp-too-far-ahead'` for one that waits,
+ *     see `internal/early-entries.mjs`), the exact security-relevant transition this
  *     file's ACL gate exists to enforce.
  *   - `mesh-kv:watching` `{storeId, pubKey}` -- `api.watch()` started
  *     broadcasting this store's changes to `pubKey`.
@@ -153,10 +154,13 @@
  */
 
 import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync'
+import { LWWMap } from '@johnhenry/browsermesh-primitives'
 import { attachService, createEventBus } from './mesh-service.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
 import { LIST_PAGE_BYTES } from './internal/link-limits.mjs'
 import { createGrantLogService } from './grant-log.mjs'
+import { isNewer, nextTimestamp } from './internal/entry-clock.mjs'
+import { createEarlyEntries } from './internal/early-entries.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route mesh-kv sync payloads on the shared `onIncomingData()` bus. */
@@ -263,32 +267,41 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
       /** @type {Set<string>} pubKeys this service broadcasts local/merged changes to. */
       const watchTargets = new Set()
 
-      /** @type {number} monotonic clock backing local write timestamps -- see #nextTimestamp() below. */
-      let clock = 0
-
       let closed = false
 
       /**
-       * A monotonic millisecond-ish clock for local `set()`/`delete()`
-       * timestamps, duplicated from `cloud-storage-backend.mjs`'s own
-       * `#nextTimestamp()` (same problem, same fix): plain `Date.now()` can
-       * return the same value for two writes issued in the same
-       * millisecond, and `LWWRegister.set()` only accepts a same-timestamp
-       * write when the new writer's nodeId sorts strictly higher than the
-       * current one -- so two same-millisecond LOCAL writes (e.g. `set()`
-       * immediately followed by `delete()`, very possible under `node
-       * --test`'s synchronous test bodies) would otherwise be silently
-       * dropped, since both carry this same peer's own `nodeId`. Not a
-       * substitute for the plan's documented caller-timestamp limitation
-       * (still a real limitation across peers/instances) -- only ensures
-       * THIS instance's own sequential writes are always strictly ordered.
-       * @returns {number}
+       * Make a local write with a timestamp that is later than that of the
+       * entry it replaces: two writes can come in the same millisecond, and
+       * the entry held may be from a peer whose clock is ahead. Without that
+       * the write would be dropped, since the newest one wins.
+       * @param {string} key
+       * @param {(crdt: LWWMap, timestamp: number) => void} apply
        */
-      function nextTimestamp() {
-        const now = Date.now()
-        clock = now > clock ? now : clock + 1
-        return clock
+      function write(key, apply) {
+        const held = engine.get(docId).crdt.state().get(key)?.state()
+        const timestamp = nextTimestamp(held)
+        if (held && held.timestamp >= timestamp) forget([key])
+        engine.update(docId, (crdt) => apply(crdt, timestamp))
       }
+
+      /** Take entries out of the store, tombstones too: only for ones that are replaced at once. */
+      function forget(keys) {
+        const { entries } = engine.get(docId).crdt.toJSON()
+        for (const key of keys) delete entries[key]
+        engine.get(docId).crdt = LWWMap.fromJSON({ entries })
+      }
+
+      const early = createEarlyEntries({
+        onDue: (from, entries) => {
+          handleIncoming(from, { id: docId, type: 'lww-map', crdt: { entries }, version: {} }).catch((err) => {
+            log('mesh-kv:merge-failed', { storeId, from, error: err?.message || String(err) })
+          })
+        },
+        onEarly: (from, key, { timestamp }, kept) => {
+          log('mesh-kv:entry-too-far-ahead', { storeId, key, from, timestamp, kept })
+          ctx.emit('mesh-kv:write-rejected', { storeId, from, key, reason: 'timestamp-too-far-ahead' })
+        },
+      })
 
       /**
        * @param {string} key
@@ -393,11 +406,21 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
             continue
           }
 
+          if (early.hold(fromPubKey, key, regState)) continue
+
           sanitizedEntries[key] = regState
         }
 
         const mergedKeys = Object.keys(sanitizedEntries)
         if (mergedKeys.length === 0) return
+
+        // Newer by `isNewer()` and not by the timestamp: the one held is one that nobody could ever replace.
+        const held = engine.get(docId).crdt.state()
+        const lost = mergedKeys.filter((key) => {
+          const own = held.get(key)?.state()
+          return own && own.timestamp > sanitizedEntries[key].timestamp && isNewer(sanitizedEntries[key], own)
+        })
+        if (lost.length > 0) forget(lost)
 
         const sanitizedPayload = { ...payload, crdt: { entries: sanitizedEntries } }
         engine.merge(docId, sanitizedPayload)
@@ -419,13 +442,13 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
 
         /** @param {string} key @param {*} value */
         set(key, value) {
-          engine.update(docId, (crdt) => crdt.set(key, value, nextTimestamp(), peerNode.podId))
+          write(key, (crdt, at) => crdt.set(key, value, at, peerNode.podId))
           emitEntryChange(key, false, peerNode.podId)
         },
 
         /** @param {string} key */
         delete(key) {
-          engine.update(docId, (crdt) => crdt.delete(key, nextTimestamp(), peerNode.podId))
+          write(key, (crdt, at) => crdt.delete(key, at, peerNode.podId))
           emitEntryChange(key, true, peerNode.podId)
         },
 
@@ -454,6 +477,7 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
         api,
         teardown() {
           closed = true
+          early.close()
           unsubscribeBroadcast()
           unsubscribeIncoming()
         },
