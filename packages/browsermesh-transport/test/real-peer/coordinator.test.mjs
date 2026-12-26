@@ -47,6 +47,7 @@ function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1, described 
       sendAnswer: (to, answer) => send(to, 'answer', { answer: plain(answer) }),
       sendIceCandidate: (to, c) => send(to, 'ice', { candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex } }),
       requestOffer: (to) => send(to, 'ask', {}),
+      onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => send(to, 'failed', { iceUfrag }),
     }
     // Every peer connection that is made, to count those that are open.
     const pcs = []
@@ -128,6 +129,20 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
   it('only the answering side loses the first connection, and it dials: the dial connects all the same (#570)', async () => {
     const p = pair({ described: (me, n, pc) => { if (me === HI && n === 1) setTimeout(() => ndc.RTCPeerConnection.prototype.close.call(pc), 0) } })
     await p.hi.coord.connectToPeer(LO, { timeout: 15_000 })
+    await talk(p)
+    await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
+  })
+
+  it('the answering side loses the first connection before its answer is sent, and it dials: the dial connects all the same (#662)', async () => {
+    const p = pair({ described: (me, n, pc) => { if (me === HI && n === 1) ndc.RTCPeerConnection.prototype.close.call(pc) } })
+    await p.hi.coord.connectToPeer(LO, { timeout: 15_000 })
+    await talk(p)
+    await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
+  })
+
+  it('the answering side loses the first connection before its answer is sent, and the other one dials: the dial connects (#664)', async () => {
+    const p = pair({ described: (me, n, pc) => { if (me === HI && n === 1) ndc.RTCPeerConnection.prototype.close.call(pc) } })
+    await p.lo.coord.connectToPeer(HI, { timeout: 15_000 })
     await talk(p)
     await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
   })

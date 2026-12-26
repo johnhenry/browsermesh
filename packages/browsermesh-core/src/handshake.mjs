@@ -155,6 +155,9 @@ const ANSWER_TIMEOUT_MS = DEFAULT_TIMEOUT_MS + 5_000
  */
 const REQUEST_OFFER = 'request-offer'
 
+/** Sent in the same way: the connection of the sender ended before it could answer the offer with this ICE user name fragment. */
+const OFFER_FAILED = 'offer-failed'
+
 // ---------------------------------------------------------------------------
 // Signalling protocol 2 (authenticated registration) and the ICE-server fetch
 // ---------------------------------------------------------------------------
@@ -613,6 +616,26 @@ export class SignalingClient {
   onRequestOffer(cb) {
     return this.on('signal', (data, fromPodId) => {
       if (data.signal === REQUEST_OFFER) cb(data, fromPodId)
+    })
+  }
+
+  /**
+   * Tell a remote peer that its offer gets no answer: the connection for it closed by itself before the answer was sent.
+   * @param {string} remotePodId
+   * @param {string} iceUfrag - The ICE user name fragment of that offer
+   */
+  sendOfferFailed(remotePodId, iceUfrag) {
+    this.send(remotePodId, 'signal', { signal: OFFER_FAILED, iceUfrag })
+  }
+
+  /**
+   * Register callback for a peer that cannot answer our offer.
+   * @param {Function} cb - Receives (data, fromPodId); `data.iceUfrag` says which offer
+   * @returns {() => void} Unsubscribe
+   */
+  onOfferFailed(cb) {
+    return this.on('signal', (data, fromPodId) => {
+      if (data.signal === OFFER_FAILED) cb(data, fromPodId)
     })
   }
 
@@ -1221,6 +1244,9 @@ export class HandshakeCoordinator {
    * @property {object} [replaceTimer] - Answering side: runs until `next` takes over.
    * @property {boolean} [answered] - Offering side: an answer has come.
    * @property {number} [answeredAt] - Offering side: when it came.
+   * @property {number} [since] - Offering side: when the dial began.
+   * @property {object} [failed] - Offering side: the timer that ends it, as the peer could not answer the last offer either.
+   * @property {boolean} [askedAgain] - Offering side: the peer has asked for another offer since.
    * @property {boolean} [retried] - Offering side: it has offered once more, as a connection closed by itself. It does so only once.
    * @property {object} [deserted] - Offering side: the transport that the peer has given up, see `#handleOfferRequest()`.
    * @property {(err: Error) => void} [abort] - Answering side: end the attempt that is under way.
@@ -1286,6 +1312,7 @@ export class HandshakeCoordinator {
         this.#fire('incoming', { remotePodId: fromPodId, offer: data.offer })
       })
       this.#signalingClient.onRequestOffer?.((_data, fromPodId) => this.#handleOfferRequest(fromPodId))
+      this.#signalingClient.onOfferFailed?.((data, fromPodId) => this.#handleOfferFailed(fromPodId, data?.iceUfrag))
       this.#signalingClient.onAnswer?.((_data, fromPodId) => {
         const entry = this.#peerConnections.get(fromPodId)
         if (entry && !entry.answered) Object.assign(entry, { answered: true, answeredAt: Date.now() })
@@ -1396,7 +1423,7 @@ export class HandshakeCoordinator {
 
     const endpointOpts = opts.endpoints || { webrtc: this.#iceOpts(opts) }
 
-    const entry = { transport: null, connected: false }
+    const entry = { transport: null, connected: false, since: Date.now() }
     const offerOnce = async () => {
       const transport = await this.#transportFactory.negotiate(
         this.#localPodId,
@@ -1437,7 +1464,7 @@ export class HandshakeCoordinator {
           if (!(early || err?.code === TWO_ANSWERS) || left <= 0 || this.#signalingClient.connected === false) throw err
           // The close of that transport has just taken this entry out. If somebody has dialled since, that dial goes on instead.
           const newer = this.#peerConnections.get(remotePodId)
-          if (newer) return this.#upTo(newer, left)
+          if (newer && newer !== entry) return this.#upTo(newer, left)
           this.#onLog(2, `Offering to ${remotePodId} again: ${early ? 'the connection closed by itself' : 'the answer was not for our offer'}`)
           Object.assign(entry, { transport: null, answered: false })
           this.#peerConnections.set(remotePodId, entry)
@@ -1544,6 +1571,7 @@ export class HandshakeCoordinator {
         } catch (err) {
           if (!entry.next) {
             this.#answerAgainFrom(remotePodId, from)
+            if (err?.code === CLOSED_EARLY && err.answerSent === false) this.#sayOfferFailed(remotePodId, entry.offer)
             throw err
           }
         } finally {
@@ -1583,6 +1611,17 @@ export class HandshakeCoordinator {
       else entry.abort(REPLACED)
     }
     replaceAfter(time)
+  }
+
+  /** The peer waits for an answer that will not come. A dial that waits here still asks for an offer, in case the peer has given up. */
+  #sayOfferFailed(remotePodId, offer) {
+    const iceUfrag = /^a=ice-ufrag:(\S+)/m.exec(offer?.sdp)?.[1]
+    if (!iceUfrag || this.#signalingClient.connected === false) return
+    try {
+      this.#signalingClient.sendOfferFailed?.(remotePodId, iceUfrag)
+    } catch (e) {
+      this.#onLog(1, `Could not tell ${remotePodId} that its offer failed: ${e?.message ?? e}`)
+    }
   }
 
   /** Do not answer a peer again before `time`. Entries that have passed are dropped here. */
@@ -1810,12 +1849,39 @@ export class HandshakeCoordinator {
     const existing = this.#current(remotePodId)
     if (existing) {
       this.#onLog(2, `Ignoring offer request from ${remotePodId}: already negotiating or connected`)
+      if (existing.failed) existing.askedAgain = true
       // Before its answer, the peer asks for the offer that is on its way (glare). After it, it has closed and dials again.
       if (existing.connected || existing.answered) existing.next = { offer: { type: REQUEST_OFFER }, at: Date.now() }
       if (existing.answered && !existing.connected && !existing.retried) this.#replaceIfDeserted(remotePodId, existing)
       return
     }
     this.#fire('incoming', { remotePodId, offer: { type: REQUEST_OFFER } })
+  }
+
+  /**
+   * The peer's side of the connection ended before it could answer our offer, so no answer comes (#662, #664). Offer once more; when
+   * this dial has done that already, it fails, but not within 3 s from its start: a peer cannot make this side offer without a
+   * pause. A message about an earlier offer changes nothing.
+   * @param {string} remotePodId
+   * @param {string} [iceUfrag] - Of the offer
+   */
+  #handleOfferFailed(remotePodId, iceUfrag) {
+    const entry = this.#peerConnections.get(remotePodId)
+    if (!entry?.transport || 'offer' in entry || entry.connected || entry.answered) return
+    if (typeof iceUfrag !== 'string' || entry.transport.offeredIceUfrag !== iceUfrag) return
+    const { transport } = entry
+    if (!entry.retried) {
+      entry.deserted = transport
+      closeQuietly(transport)
+      // The close has taken this entry out. The dial goes on, so a request that comes right now is not for a new one.
+      if (!this.#peerConnections.has(remotePodId)) this.#peerConnections.set(remotePodId, entry)
+      return
+    }
+    entry.failed ??= setTimeout(() => {
+      if (entry.connected || entry.transport !== transport || this.#peerConnections.get(remotePodId) !== entry) return
+      closeQuietly(transport)
+      if (entry.askedAgain) this.#handleOfferRequest(remotePodId)
+    }, Math.max(0, entry.since + SLOW_ANSWER_MS - Date.now()))
   }
 
   /**

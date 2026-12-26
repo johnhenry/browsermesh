@@ -10,12 +10,12 @@ import { HandshakeCoordinator } from '../src/handshake.mjs'
 const LO = 'pod-aaaa'
 const HI = 'pod-bbbb'
 /** What the coordinator looks for in an offer; `id` makes it a different one. */
-const sdpOf = (id) => ['v=0', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'a=ice-ufrag:u', 'a=ice-pwd:p', 'a=fingerprint:sha-256 AA', `a=x-id:${id}`, ''].join('\r\n')
+const sdpOf = (id) => ['v=0', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', `a=ice-ufrag:u${id}`, 'a=ice-pwd:p', 'a=fingerprint:sha-256 AA', `a=x-id:${id}`, ''].join('\r\n')
 const flush = async () => { for (let i = 0; i < 50; i++) await null }
 afterEach(() => mock.timers.reset())
 
 /** Two pods, and signalling that delivers at once. `drop(kind, n)` loses the n-th message of a kind. */
-function world({ drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS', random } = {}) {
+function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS', random } = {}) {
   const pods = {}
   const counts = {}
   const sent = []
@@ -23,7 +23,11 @@ function world({ drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS',
     const n = counts[kind] = (counts[kind] ?? 0) + 1
     sent.push({ from, kind, n, data })
     if (drop(kind, n)) return
-    for (let i = 0; i < (twice && kind === 'offer' ? 2 : 1); i++) queueMicrotask(() => { for (const cb of [...(pods[to]?.on[kind] ?? [])]) cb(data, from) })
+    for (let i = 0; i < (twice && kind === 'offer' ? 2 : 1); i++) {
+      const arrive = () => { for (const cb of [...(pods[to]?.on[kind] ?? [])]) cb(data, from) }
+      if (delay) setTimeout(arrive, delay)
+      else queueMicrotask(arrive)
+    }
   }
   let sdp = 0
 
@@ -44,6 +48,7 @@ function world({ drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS',
     connect() {
       return this.#handshake((opened) => {
         const offer = { type: 'offer', sdp: sdpOf(++sdp) }
+        this.offeredIceUfrag = `u${sdp}`
         const onAnswer = ({ answer }) => {
           if (this.state !== 'connecting') return
           // The first answer is used. One to another offer connects nothing, and 2 s after the next one the transport gives up.
@@ -82,9 +87,9 @@ function world({ drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS',
   }
 
   const pod = (me) => {
-    pods[me] = { on: { offer: new Set(), answer: new Set(), ask: new Set() }, made: [] }
+    pods[me] = { on: { offer: new Set(), answer: new Set(), ask: new Set(), failed: new Set() }, made: [] }
     const on = (kind) => (cb) => { pods[me].on[kind].add(cb); return () => pods[me].on[kind].delete(cb) }
-    const signalingClient = { connected: true, onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to) => deliver(me, to, 'ask', {}) }
+    const signalingClient = { connected: true, onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to) => deliver(me, to, 'ask', {}), onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => deliver(me, to, 'failed', { iceUfrag }) }
     const transportFactory = {
       async negotiate(_me, other) { return new Transport(me, other) },
       async create(_type, { remotePodId }) { return new Transport(me, remotePodId) },
@@ -856,6 +861,113 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
     assert.equal(result()?.session?.transport.state, 'connected')
     assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
   })
+
+  /** The first `times` connections of hi close before the answer is sent; with `both`, those of lo too. */
+  async function closedBeforeAnswer(diallers, { times = 1, both = false, answerSent = false } = {}) {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    let n = 0
+    const w = world({ drop: (kind) => {
+      if (kind !== 'answer' || ++n > times) return false
+      queueMicrotask(() => {
+        const t = w.hi.live()[0]
+        t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY', answerSent }))
+        t.over(false)
+        if (both) w.lo.live()[0].over(false)
+      })
+      return true
+    } })
+    const results = diallers.map((dialler) => {
+      const r = {}
+      w[dialler].coord.connectToPeer(dialler === 'lo' ? HI : LO, { timeout: 15_000 }).then((session) => { r.session = session }, (error) => { r.error = error })
+      return r
+    })
+    await flush()
+    const run = async (ms) => { for (let i = 0; i < ms / 50; i++) { mock.timers.tick(50); await flush() } }
+    return { w, run, results, said: () => w.sent.filter(({ kind }) => kind === 'failed').length }
+  }
+
+  for (const diallers of [['lo'], ['hi'], ['lo', 'hi'], ['hi', 'lo'], ['hi', 'hi']]) {
+    it(`${diallers.join(' and ')} dial, and hi closes before its answer is sent: lo offers again, and it connects (#662, #664)`, async () => {
+      const { w, run, results } = await closedBeforeAnswer(diallers)
+      await run(1000)
+      for (const { session } of results) assert.equal(session?.transport.state, 'connected')
+      await run(10_000)
+      assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
+      mock.timers.reset()
+    })
+
+    it(`${diallers.join(' and ')} dial, and it happens every time: the dial fails soon, and nothing stays open`, async () => {
+      for (const both of [false, true]) {
+        const { w, run, results } = await closedBeforeAnswer(diallers, { times: Infinity, both })
+        await run(5000)
+        for (const { error } of results) assert.ok(error)
+        const offers = w.lo.made.length
+        assert.ok(offers <= 4, `${offers} offers`)
+        await run(60_000)
+        assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [offers, 0, 0])
+        mock.timers.reset()
+      }
+    })
+  }
+
+  it('hi dials again after two failures: it gets an offer once lo has given up, and lo does not offer without a pause', async () => {
+    const { w, run, results } = await closedBeforeAnswer(['lo'], { times: 2 })
+    await run(500)
+    let session = null
+    w.hi.coord.connectToPeer(LO, { timeout: 15_000 }).then((s) => { session = s }, () => {})
+    await run(2000)
+    assert.deepEqual([w.lo.made.length, results[0].error, session], [2, undefined, null])
+    await run(1500)
+    assert.ok(results[0].error)
+    assert.equal(session?.transport.state, 'connected')
+    assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [3, 1, 1])
+
+    mock.timers.reset()
+    const flood = await closedBeforeAnswer([], { times: Infinity })
+    for (let i = 0; i < 600; i++) { flood.w.hi.signalingClient.requestOffer(LO); await flood.run(50) }
+    assert.ok(flood.w.lo.made.length <= 24, `${flood.w.lo.made.length} offers in 30 s`)
+  })
+
+  it('hi says nothing when its answer was sent, or its transport does not say: lo may have closed on purpose', async () => {
+    for (const answerSent of [true, null]) {
+      const { run, said } = await closedBeforeAnswer(['lo'], { answerSent })
+      await run(5000)
+      assert.equal(said(), 0)
+      mock.timers.reset()
+    }
+  })
+
+  it('word of an earlier offer, of none, or after the answer changes nothing', async () => {
+    const { w, results } = await closedBeforeAnswer(['lo'])
+    const say = (ufrag) => w.hi.signalingClient.sendOfferFailed(LO, ufrag)
+    for (let i = 0; i < 3; i++) { say('u1'); say(undefined); say('u9') }
+    await flush()
+    mock.timers.tick(1000)
+    await flush()
+    say('u2')
+    await flush()
+    assert.equal(results[0].session?.transport.state, 'connected')
+    assert.equal(w.lo.made.length, 2)
+  })
+
+  for (const delay of [2000, 2500, 4000, 6000]) {
+    for (const second of ['hi', 'lo']) {
+      it(`signalling that takes ${delay} ms, hi dials and ${second} dials 1 s later: one offer, and both connect after three ways`, async () => {
+        mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+        const w = world({ delay })
+        const done = []
+        const dial = (who) => w[who].coord.connectToPeer(who === 'lo' ? HI : LO, { timeout: 30_000 }).then(() => done.push(who), (e) => done.push(e))
+        const run = async (ms) => { for (let i = 0; i < ms / 50; i++) { mock.timers.tick(50); await flush() } }
+        dial('hi')
+        await run(1000)
+        dial(second)
+        await run(3 * delay)
+        assert.deepEqual(done.sort(), ['hi', second].sort())
+        await run(20_000)
+        assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [1, 1, 1])
+      })
+    }
+  }
 
   it('requests after the answer replace an attempt once, however many come, and none that has connected', async () => {
     const { w, run } = await dialled('lo', [], { times: Infinity })

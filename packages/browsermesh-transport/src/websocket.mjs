@@ -634,6 +634,8 @@ export class WebRTCTransport {
 
   /** When the remote description came, for #closedEarly(). @type {number|null} */
   #describedAt = null;
+  #answerSent = null; // the side that answers: whether its answer went out
+  #offeredIceUfrag = null;
 
   /** Rejects the handshakes under way, see #unlessClosed(). @type {Set<Function>} */
   #abortHandshake = new Set();
@@ -761,7 +763,7 @@ export class WebRTCTransport {
         if (!this.#isCurrent(pc)) return reject(err);
         // An RTCPeerConnection that has just closed by itself may refuse the answer before it says so.
         const code = this.#closedEarly();
-        reject(code ? Object.assign(new Error(`WebRTC connection to ${this.#remotePodId} closed before the data channel opened: ${err?.message ?? err}`, { cause: err }), { code }) : err);
+        reject(code ? Object.assign(new Error(`WebRTC connection to ${this.#remotePodId} closed before the data channel opened: ${err?.message ?? err}`, { cause: err }), this.#earlyInfo(code)) : err);
         this.#shutDown('failed');
       });
     });
@@ -776,7 +778,7 @@ export class WebRTCTransport {
     this.#secondAnswerTimer = null;
     if (!aborts.length) return;
     const err = new Error(`WebRTC connection to ${this.#remotePodId} ${reason} before the data channel opened`);
-    if (code) err.code = code;
+    if (code) Object.assign(err, this.#earlyInfo(code));
     for (const reject of aborts) reject(err);
   }
 
@@ -802,6 +804,11 @@ export class WebRTCTransport {
   #closedEarly() {
     if (!['closed', 'failed'].includes(this.#pc.connectionState) || this.#describedAt === null) return undefined;
     return Date.now() - this.#describedAt < CLOSED_EARLY_MS ? 'WEBRTC_CLOSED_EARLY' : undefined;
+  }
+
+  /** What the error of such a connection says. The side that answers: whether its answer went out; the peer waits for one otherwise. */
+  #earlyInfo(code) {
+    return this.#answerSent === null ? { code } : { code, answerSent: this.#answerSent };
   }
 
   /**
@@ -855,6 +862,9 @@ export class WebRTCTransport {
 
   // -- Public API ------------------------------------------------------------
 
+  /** The ICE user name fragment of the offer that connect() sent, or null. */
+  get offeredIceUfrag() { return this.#offeredIceUfrag; }
+
   /**
    * Connect as the offerer: create data channel, SDP offer, and wait
    * for answer + data channel open.
@@ -872,6 +882,8 @@ export class WebRTCTransport {
     this.#heldCandidates = [];
     this.#remoteDescribed = false;
     this.#describedAt = null;
+    this.#answerSent = null;
+    this.#offeredIceUfrag = null;
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
     // Listen for local ICE candidates
@@ -933,6 +945,7 @@ export class WebRTCTransport {
       this.#track(offAnswer);
     });
 
+    this.#offeredIceUfrag = /^a=ice-ufrag:(\S+)/m.exec(offer.sdp)?.[1] ?? null;
     await this.#signaler.sendOffer(this.#remotePodId, offer);
     if (!this.#isCurrent(pc)) return;
 
@@ -970,6 +983,8 @@ export class WebRTCTransport {
     this.#heldCandidates = [];
     this.#remoteDescribed = false;
     this.#describedAt = null;
+    this.#answerSent = false;
+    this.#offeredIceUfrag = null;
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
     // Mirror connect()'s wiring, which this answerer path was missing
@@ -1041,6 +1056,7 @@ export class WebRTCTransport {
     if (!this.#isCurrent(pc)) return;
     await pc.setLocalDescription(answer);
     if (!this.#isCurrent(pc)) return;
+    this.#answerSent = true;
     await this.#signaler.sendAnswer(this.#remotePodId, answer);
     await opened;
     if (this.#pc === pc) this.#opened();
