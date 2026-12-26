@@ -1,0 +1,287 @@
+/**
+ * How the admins of a resource keep their grant logs the same
+ * (`src/internal/admin-sync.mjs`): what it costs with many admins, and that it
+ * ends with one that is removed, that takes nothing, or that runs an earlier
+ * release. Real identities and services on simulated links, each with a delay
+ * and a rate.
+ *
+ * Run:
+ *   node --import ./test/_setup-globals.mjs --test test/grant-log-admins.test.mjs
+ */
+
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+
+import { createGrantLogService } from '../src/grant-log.mjs'
+import { attachService } from '../src/mesh-service.mjs'
+import { MAX_LINK_MESSAGE_BYTES } from '../src/internal/link-limits.mjs'
+import { PeerRegistry } from '../src/peer-registry.mjs'
+import { IdentityWallet, MeshIdentityManager, MeshPeerManager, TrustGraph, MeshACL } from '@johnhenry/browsermesh-core'
+
+const RESOURCE = 's3:photos'
+const DELAY_MS = 5
+const BYTES_PER_MS = 5_000
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function waitFor(fn, what, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await fn()) return
+    await sleep(10)
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${what}`)
+}
+
+/** `drop(from, to, data)`: a message that is lost without an error. `'refuse'`: the receiver does not take it, and says so. */
+function createLinks({ drop } = {}) {
+  const nodes = new Map()
+  const down = new Set()
+  const busyUntil = new Map()
+  const pair = (a, b) => [a, b].sort().join()
+  const links = {
+    bytes: 0,
+    /** @type {Array<{from: string, to: string, data: object, size: number}>} */
+    sent: [],
+    node({ podId, wallet }) {
+      const listeners = new Set()
+      const registry = new PeerRegistry({ localPodId: podId, peerManager: new MeshPeerManager({}), trustGraph: new TrustGraph(), acl: new MeshACL({ owner: podId }) })
+      const node = {
+        podId,
+        wallet,
+        registry,
+        on(event, cb) { if (event === 'peer:connect') registry.onPeerConnect(cb) },
+        off() {},
+        onIncomingData(cb) { listeners.add(cb); return () => listeners.delete(cb) },
+        async sendTo(to, data) {
+          const link = `${podId}>${to}`
+          if (!nodes.has(to) || down.has(pair(podId, to))) throw new Error('no connection to the peer')
+          const text = JSON.stringify(data)
+          const size = text.length
+          if (size > MAX_LINK_MESSAGE_BYTES) throw new Error(`message of ${size} bytes is over the limit`)
+          links.bytes += size
+          const copy = JSON.parse(text)
+          links.sent.push({ from: podId, to, data: copy, size })
+          const lost = drop?.(podId, to, copy)
+          if (lost === 'refuse') setTimeout(() => { for (const cb of listeners) cb(to, { type: data.type, resource: RESOURCE, answer: { id: data.page.id, i: data.page.i, epoch: 'refuses', taken: false } }) }, 2 * DELAY_MS)
+          if (lost) return
+          const at = Math.max(busyUntil.get(link) ?? 0, performance.now()) + size / BYTES_PER_MS
+          busyUntil.set(link, at)
+          setTimeout(() => {
+            if (!down.has(pair(podId, to))) for (const cb of nodes.get(to).listeners) cb(podId, copy)
+          }, Math.max(0, at + DELAY_MS - performance.now()))
+        },
+      }
+      nodes.set(podId, { node, listeners })
+      return node
+    },
+    disconnect(a, b) {
+      down.add(pair(a, b))
+      nodes.get(a).node.registry.disconnect(b)
+      nodes.get(b).node.registry.disconnect(a)
+    },
+    connect(a, b) {
+      down.delete(pair(a, b))
+      for (const [x, y] of [[a, b], [b, a]]) {
+        const { registry } = nodes.get(x).node
+        registry.addPeer(y)
+        registry.connect(y)
+      }
+    },
+  }
+  return links
+}
+
+/** `count` admins; the first one made the log, with `records` grants more. All are connected, and have the log. */
+async function createAdmins(t, count, { records = 0, ...opts } = {}) {
+  const links = createLinks(opts)
+  const admins = []
+  for (let i = 0; i < count; i += 1) {
+    const wallet = new IdentityWallet({ identityManager: new MeshIdentityManager({}) })
+    const { podId } = await wallet.createIdentity(`admin-${i}`)
+    const node = links.node({ podId, wallet })
+    const admin = { podId, node, api: null, handle: null, notTold: [] }
+    admin.open = () => {
+      admin.handle = attachService(node, null, createGrantLogService({
+        resource: RESOURCE,
+        founder: admins[0]?.podId ?? podId,
+        onReady: (api) => { admin.api = api },
+        onLog: (kind, detail) => { if (kind === 'grant-log-service:admin-not-told') admin.notTold.push(detail.to) },
+      }))
+    }
+    admin.open()
+    t.after(() => admin.handle.teardown())
+    admins.push(admin)
+  }
+  const [first, ...others] = admins
+  for (const [i, a] of admins.entries()) for (const b of admins.slice(i + 1)) links.connect(a.podId, b.podId)
+  await first.api.bootstrapAdmin()
+  if (records > 0) await first.api.grant('someone', Array.from({ length: records }, (_, i) => `extra-${i}`))
+  for (const { podId } of others) await first.api.grant(podId, 'admin')
+  for (const { podId } of others) await first.api.syncWith(podId)
+  await waitFor(() => admins.every(({ api }) => api.effective().admins.length === count), 'all are admins', 60_000)
+  await sleep(500)
+  return { links, admins, logBytes: JSON.stringify(first.api.toJSON()).length }
+}
+
+const knows = (podId, scope) => ({ api }) => api.effective().grants[podId]?.includes(`${RESOURCE}:${scope}`) ?? false
+const isNew = ({ have, want, gave }) => Boolean(have || want || gave)
+
+describe('many admins', { concurrency: true }, () => {
+  it('a grant, and all that connect again, cost much less than one log for each', { timeout: 120_000 }, async (t) => {
+    const { links, admins, logBytes } = await createAdmins(t, 12, { records: 600 })
+
+    links.bytes = 0
+    await admins[3].api.grant('dave', 'read')
+    await waitFor(() => admins.every(knows('dave', 'read')), 'all know of the grant')
+    await sleep(500)
+    assert.ok(links.bytes < logBytes, `${links.bytes} bytes for one grant, the log has ${logBytes}`)
+
+    // One was away while something was granted.
+    const back = admins[11]
+    for (const { podId } of admins.slice(0, 11)) links.disconnect(podId, back.podId)
+    await admins[4].api.grant('erin', 'read')
+    await back.api.grant('frank', 'read')
+    await waitFor(() => admins.slice(0, 11).every(knows('erin', 'read')), 'the others know of the grant')
+    assert.equal(knows('erin', 'read')(back), false)
+    links.bytes = 0
+    for (const { podId } of admins.slice(0, 11)) links.connect(podId, back.podId)
+    await waitFor(() => admins.every((admin) => knows('erin', 'read')(admin) && knows('frank', 'read')(admin)), 'all know of both')
+    await sleep(500)
+    assert.ok(links.bytes < logBytes, `${links.bytes} bytes when one came back, the log has ${logBytes}`)
+
+    // Everybody connects again, and nothing is new.
+    for (const [i, a] of admins.entries()) for (const b of admins.slice(i + 1)) links.disconnect(a.podId, b.podId)
+    links.bytes = 0
+    for (const [i, a] of admins.entries()) for (const b of admins.slice(i + 1)) links.connect(a.podId, b.podId)
+    await sleep(1500)
+    assert.ok(links.bytes < 2 * logBytes, `${links.bytes} bytes when all connected again, the log has ${logBytes}`)
+  })
+
+  it('an admin that opened its store again gets the log once', { timeout: 60_000 }, async (t) => {
+    const { links, admins, logBytes } = await createAdmins(t, 8, { records: 600 })
+    const again = admins[7]
+    await again.handle.teardown()
+    links.bytes = 0
+    again.open()
+    for (const { podId } of admins.slice(0, 7)) { links.disconnect(podId, again.podId); links.connect(podId, again.podId) }
+    await waitFor(() => knows('someone', 'extra-599')(again), 'it has the log')
+    await sleep(1500)
+    assert.ok(links.bytes < 2.5 * logBytes, `${links.bytes} bytes, the log has ${logBytes}`)
+  })
+
+  it('what is over the limit of one transfer comes in several', { timeout: 120_000 }, async (t) => {
+    const { links, admins: [alice, bob] } = await createAdmins(t, 2)
+    links.disconnect(alice.podId, bob.podId)
+    // Both have much that the other one lacks, so that nearly every part of the two logs differs until the end.
+    await alice.api.grant('someone', Array.from({ length: 12_000 }, (_, i) => `extra-${i}`))
+    await alice.api.revoke('someone', 'extra-11999')
+    await bob.api.grant('another', Array.from({ length: 6000 }, (_, i) => `extra-${i}`))
+    links.sent.length = 0
+    links.connect(alice.podId, bob.podId)
+    const has = ({ api }) => api.effective().grants.someone?.length === 11_999 && api.effective().grants.another?.length === 6000
+    await waitFor(() => has(alice) && has(bob), 'both have all of it', 90_000)
+    const bytes = links.sent.reduce((sum, { data }) => sum + JSON.stringify(data).length, 0)
+    assert.ok(bytes < 20e6, `${(bytes / 1e6).toFixed(1)} MB`)
+  })
+})
+
+describe('an admin that is removed', { concurrency: true }, () => {
+  for (const release of ['this release', 'an earlier release']) {
+    it(`gets no grant that is made later, also while the log is being sent to it (${release})`, { timeout: 60_000 }, async (t) => {
+      const isOld = release !== 'this release'
+      let removed
+      const { links, admins: [alice, bob, carol] } = await createAdmins(t, 3, {
+        records: 2500,
+        drop: (from, to, data) => isOld && (from === removed || to === removed) && isNew(data),
+      })
+      removed = carol.podId
+      links.disconnect(alice.podId, carol.podId)
+      links.disconnect(bob.podId, carol.podId)
+      await alice.api.grant('someone', Array.from({ length: 2500 }, (_, i) => `more-${i}`))
+      links.sent.length = 0
+      links.connect(alice.podId, carol.podId)
+      links.connect(bob.podId, carol.podId)
+      const isPage = ({ to, data }) => to === carol.podId && data.orSet?.elements.length > 100
+      await waitFor(() => links.sent.some(isPage), 'pages are being sent', 30_000)
+      alice.api.syncWith(carol.podId).catch(() => {})
+      await alice.api.grant('dave', 'read')
+      await alice.api.revoke(carol.podId, 'admin')
+      await alice.api.grant('erin', 'read')
+      await waitFor(() => knows('erin', 'read')(bob), 'bob knows of it')
+      await sleep(3000)
+      assert.equal(links.sent.filter(({ to, data }) => to === carol.podId && JSON.stringify(data).includes('erin')).length, 0)
+      assert.equal(knows('erin', 'read')(carol), false)
+    })
+  }
+})
+
+describe('an admin that cannot be told', { concurrency: true }, () => {
+  it('one that takes nothing is given up, with one warning, until something changes', { timeout: 180_000 }, async (t) => {
+    let refuses = null
+    const { links, admins: [alice, bob] } = await createAdmins(t, 2, {
+      records: 600,
+      drop: (from, to, data) => {
+        if (refuses === null || (from !== refuses && to !== refuses)) return false
+        return to === refuses && data.page ? 'refuse' : isNew(data)
+      },
+    })
+    refuses = bob.podId
+    const transfers = () => new Set(links.sent.filter(({ to, data }) => to === bob.podId && data.page).map(({ data }) => data.page.id)).size
+    links.sent.length = 0
+    await alice.api.grant('dave', 'read')
+    await waitFor(() => alice.notTold.length > 0, 'it is given up', 150_000)
+    assert.deepEqual(alice.notTold, [bob.podId])
+    const before = transfers()
+    assert.ok(before <= 6, `${before} transfers`)
+    await sleep(3000)
+    assert.equal(transfers(), before)
+
+    refuses = null
+    await alice.api.grant('erin', 'read')
+    await waitFor(() => knows('dave', 'read')(bob) && knows('erin', 'read')(bob), 'it is told again')
+    assert.equal(alice.notTold.length, 1)
+  })
+
+  it('one that asks and then takes nothing gives up too', { timeout: 120_000 }, async (t) => {
+    let refuses = null
+    const { links, admins: [alice, bob] } = await createAdmins(t, 2, {
+      records: 600,
+      drop: (_from, to, data) => (to === refuses && data.page ? 'refuse' : false),
+    })
+    refuses = bob.podId
+    links.sent.length = 0
+    await alice.api.grant('dave', 'read')
+    await waitFor(() => bob.notTold.length > 0, 'it gives up', 110_000)
+    assert.deepEqual([bob.notTold, alice.notTold], [[alice.podId], []])
+    assert.equal(links.sent.filter(({ data }) => data.want).length, 6)
+  })
+})
+
+describe('admins with an earlier release', () => {
+  it('one hears of a grant, and gets the whole log at most once from each', { timeout: 120_000 }, async (t) => {
+    let old = null
+    const { links, admins, logBytes } = await createAdmins(t, 10, {
+      records: 600,
+      drop: (from, to, data) => (from === old || to === old) && isNew(data),
+    })
+    old = admins[9].podId
+    for (const { podId } of admins.slice(0, 9)) links.disconnect(podId, old)
+    await admins[2].api.grant('dave', 'read')
+    await waitFor(() => admins.slice(0, 9).every(knows('dave', 'read')), 'the others know of it')
+    links.sent.length = 0
+    for (const { podId } of admins.slice(0, 9)) links.connect(podId, old)
+    await waitFor(() => knows('dave', 'read')(admins[9]), 'it knows of the grant', 20_000)
+    await sleep(8000)
+    // What it sends itself is not counted: here it runs this release, and takes the others for earlier ones.
+    const got = links.sent.reduce((sum, { to, size }) => sum + (to === old ? size : 0), 0)
+    assert.ok(got < 10 * logBytes, `${got} bytes, the log has ${logBytes}`)
+
+    links.bytes = 0
+    await admins[5].api.grant('erin', 'read')
+    await waitFor(() => knows('erin', 'read')(admins[9]), 'it knows of the second grant')
+    await sleep(500)
+    assert.ok(links.bytes < logBytes, `${links.bytes} bytes for one grant, the log has ${logBytes}`)
+    assert.deepEqual(admins.flatMap(({ notTold }) => notTold), [])
+  })
+})

@@ -261,10 +261,11 @@
  * memory: if every admin that holds a revocation is closed before a peer was
  * told, that peer is not told.
  *
- * Grants go to the other admins too, in the background: `grant()` sends them
- * the whole log, and so does an admin that connects to another one, which may
- * have been away. `grant()` does not wait for them and does not fail if one
- * cannot be told.
+ * Grants go to the other admins too, in the background (`internal/admin-sync.mjs`):
+ * admins compare their logs when they connect and after a `grant()`, and each
+ * fetches what it lacks. `grant()` does not wait for them and does not fail if
+ * one cannot be told. An admin that is away hears of it when it connects to one
+ * that knows.
  *
  * ---------------------------------------------------------------------------
  * Observability events (`ctx.emit()`, Phase 1 of the mesh-KV-and-
@@ -286,6 +287,9 @@
  *
  *   - `grant-log:revocations-confirmed` `{resource, by}` -- the peer `by` has
  *     confirmed every revocation held here.
+ *   - `grant-log:admin-not-told` `{resource, to}` -- the logs of this admin and
+ *     the admin `to` could not be made the same, after several tries. The next
+ *     one is made when it connects or when something is granted.
  *
  * These are a deliberately small, curated set -- not a mechanical
  * conversion of this file's `onLog` calls (which stay exactly what they are:
@@ -295,6 +299,7 @@
  */
 
 import { encodeBase64url, decodeBase64url } from '@johnhenry/browsermesh-primitives'
+import { createAdminSync, encodeTable, hashOf, partsFor, tableOf } from './internal/admin-sync.mjs'
 import { LIST_PAGE_BYTES } from './internal/link-limits.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { guardVerifyMethod, isVerifyOrderError } from './internal/verify-order.mjs'
@@ -327,6 +332,8 @@ const STALE_MS = 30_000
 const MAX_SPEAKS_FOR = 4
 /** What is kept of records that no admin's complete log has vouched for. Beyond it, only one that takes away something in effect is. */
 const MAX_UNVOUCHED_BYTES = 1024 * 1024
+/** What another admin gets in one transfer when it asks for what it lacks. The rest follows in more of them. */
+const MAX_SHARED_BYTES = 1024 * 1024
 /** What may wait to be checked, per sender. */
 const MAX_QUEUED_BYTES = 4 * 1024 * 1024
 
@@ -496,6 +503,10 @@ export class GrantLog {
 
   /** `seq` of the newest record that others must be told of: a revocation, or a grant of what was revoked before. */
   #newsSeq = 0
+  /** `seq` of the last grant. */
+  #grantsSeq = 0
+  /** @type {{version: number, hashes: Array<[number, number]>, digest: string}} The hashes of what `outgoing()` gives. */
+  #hashed = { version: -1, hashes: [], digest: '' }
 
   /** @type {Set<string>} `keyOf()` of every revocation held. */
   #revoked = new Set()
@@ -711,11 +722,16 @@ export class GrantLog {
   #add(element, record, vouched) {
     const held = this.#records.get(element)
     if (held) {
-      if (vouched && !held.vouched) this.#unvouchedBytes -= element.length
-      held.vouched ||= vouched
+      if (vouched && !held.vouched) {
+        this.#unvouchedBytes -= element.length
+        held.vouched = true
+        held.seq = ++this.#seq // it is sent from now on
+        if (record.action === 'grant') this.#grantsSeq = this.#seq
+      }
       return
     }
     this.#records.set(element, { record, seq: ++this.#seq, vouched })
+    if (record.action === 'grant') this.#grantsSeq = this.#seq
     if (!vouched) this.#unvouchedBytes += element.length
     if (record.action === 'revoke') this.#revoked.add(keyOf(record))
     if (this.#revoked.has(keyOf(record))) this.#newsSeq = this.#seq
@@ -1343,6 +1359,11 @@ export class GrantLog {
     return this.#seq
   }
 
+  /** `seq` of the last grant. */
+  get grantsSeq() {
+    return this.#grantsSeq
+  }
+
   /** `seq` of the newest record that others must be told of: a revocation, or a grant of what was revoked before. */
   get newsSeq() {
     return this.#newsSeq
@@ -1356,6 +1377,16 @@ export class GrantLog {
   /** @returns {boolean} Whether this node is an admin, or was one, under any identity of its wallet: then it tells others of revocations. */
   tellsOthers() {
     return [...this.#effective.everAdmins].some((podId) => this.isOwn(podId))
+  }
+
+  /** @returns {string[]} The admins. */
+  admins() {
+    return [...this.#effective.admins]
+  }
+
+  /** @param {string} pubKey @returns {boolean} Whether it has any access. */
+  hasAccess(pubKey) {
+    return this.#effective.grants.has(pubKey)
   }
 
   /** @returns {boolean} Whether one of these identities is an admin. */
@@ -1376,9 +1407,18 @@ export class GrantLog {
    * revocations, then the grants. A grant that is not in effect here is left out.
    * @param {object} [opts]
    * @param {number} [opts.since] - Only what others must be told of and is newer than this `seq`: the revocations, and the grants that came after one.
+   * @param {number} [opts.grantsSince] - Only the grants that are newer than this `seq`, with all revocations of the same, and the records about admins.
    * @returns {string[]} elements
    */
-  outgoing({ since } = {}) {
+  outgoing({ since, grantsSince } = {}) {
+    if (grantsSince !== undefined) {
+      const fresh = new Set()
+      for (const { record, seq } of this.#records.values()) if (record.action === 'grant' && seq > grantsSince) fresh.add(keyOf(record))
+      return this.outgoing().filter((element) => {
+        const { record, seq } = this.#records.get(element)
+        return record.scope === this.adminScope || (fresh.has(keyOf(record)) && (record.action === 'revoke' || seq > grantsSince))
+      })
+    }
     const { everAdmins, grants: effective } = this.#effective
     const isNew = ({ seq }) => since === undefined || seq > since
     const newlyRevoked = new Set()
@@ -1399,6 +1439,53 @@ export class GrantLog {
       }
     }
     return [admin, revocations, grants].flatMap((part) => part.sort(([, a], [, b]) => GrantLog.#compareRecords(a, b)).map(([element]) => element))
+  }
+
+  #hashes() {
+    if (this.#hashed.version !== this.#version) {
+      const hashes = this.outgoing().map((element) => {
+        const held = this.#records.get(element)
+        return held.hash ??= hashOf(element)
+      })
+      this.#hashed = { version: this.#version, hashes, digest: `${hashes.length}-${encodeTable(tableOf(hashes, 1))}` }
+    }
+    return this.#hashed
+  }
+
+  /** @returns {string} The same for two logs that give the same `outgoing()`. */
+  digest() {
+    return this.#hashes().digest
+  }
+
+  /** @returns {Uint32Array} The digests of the parts of `outgoing()`: see `internal/admin-sync.mjs`. */
+  table() {
+    const { hashes } = this.#hashes()
+    return tableOf(hashes, partsFor(hashes.length))
+  }
+
+  /**
+   * What a log with this `table()` may lack. Its other parts are the same, so
+   * it does not get a grant without a revocation of it that is known here: it
+   * has it, or it comes before the grant.
+   * @param {Uint32Array} theirs
+   * @returns {string[][]} In the order of `outgoing()`, what is to be sent in one transfer together.
+   */
+  lackedBy(theirs) {
+    const parts = theirs.length / 2
+    const own = tableOf(this.#hashes().hashes, parts)
+    const transfers = []
+    let bytes = 0
+    for (const element of this.outgoing()) {
+      const at = (this.#records.get(element).hash[0] & (parts - 1)) * 2
+      if (own[at] === theirs[at] && own[at + 1] === theirs[at + 1]) continue
+      bytes += element.length
+      if (transfers.length === 0 || bytes > MAX_SHARED_BYTES) {
+        transfers.push([])
+        bytes = element.length
+      }
+      transfers.at(-1).push(element)
+    }
+    return transfers
   }
 }
 
@@ -1561,7 +1648,10 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
       const unsubscribe = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
         if (!data || data.resource !== resource) return
         if (data.answer) return handleAnswer(fromPubKey, data.answer)
-        if (data.ask) return handleAsk(fromPubKey)
+        if (data.ask) return handleAsk(fromPubKey, data.ask)
+        if (data.have) return admins.handleHave(fromPubKey, data.have)
+        if (data.want) return admins.handleWant(fromPubKey, data.want)
+        if (data.gave) return admins.handleGave(fromPubKey, data.gave)
         if (!Array.isArray(data.orSet?.elements)) return
         const page = readPage(data.page)
         if (page === undefined) return
@@ -1590,7 +1680,9 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
 
       async function receive(from, { orSet, speaksFor }, page) {
         if (closed) return
+        admins.touch(from)
         const before = grantLog.newsSeq
+        const wasAdmin = adminNodes().size > 0
         const speakers = await grantLog.speakersOf(from, speaksFor)
         const taken = await grantLog.mergeFrom(from, orSet, page, speakers)
         if (!grantLog.isStranger(speakers)) answer(from, page, taken)
@@ -1600,6 +1692,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           for (const podId of speakers.slice(1)) if (grantLog.hasAdmin([podId])) spokenFor.set(podId, from)
         }
         if (grantLog.newsSeq > before) tellAll()
+        if (!wasAdmin) for (const pubKey of adminNodes()) admins.tell(pubKey)
       }
 
       /** @param {boolean|null} taken - See `GrantLog.mergeFrom()`. */
@@ -1619,11 +1712,9 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
        * `starts` counts its connections, and how often it opened a store: an answer from before the last one confirms nothing.
        * `turn`: the end of the complete transfers that were asked for; `syncing`: the one among them that has not begun.
        * `sent`: the last transfers, by id; `basis`: the one that `confirmed` is from.
-       * `sharing`: the log is being sent to it as to another admin, `shareAgain`: and once more after that. `shareTimer`, `shareMs`, `shareTries`: when it is tried again.
        * @type {Map<string, {confirmed: number, stores: Map<string, number>, starts: number, answers: boolean|null, answeredAt: number, waiting: Map<string, (answer: boolean|'refused'|'busy'|null) => void>,
        *   turn: Promise<void>, syncing: Promise<void>|null, sent: Map<string, {since: number, seq: number, last: number, at: number, starts: number, order: number}>, basis: object|null,
-       *   telling: Promise<void>|null, again: boolean, told: number, toldAt: number, newsTimer: any, timer: any, askTimer: any, askedAt: number, retryMs: number, silentTries: number, reason: string|null,
-       *   sharing: boolean, shareAgain: boolean, shareTimer: any, shareMs: number, shareTries: number}>}
+       *   telling: Promise<void>|null, again: boolean, told: number, toldAt: number, newsTimer: any, timer: any, askTimer: any, askedAt: number, retryMs: number, silentTries: number, reason: string|null}>}
        */
       const peers = new Map()
 
@@ -1638,7 +1729,6 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           peer = {
             confirmed: 0, stores: new Map(), starts: 0, answers: null, answeredAt: 0, waiting: new Map(), turn: Promise.resolve(), syncing: null, sent: new Map(), basis: null,
             telling: null, again: false, told: 0, toldAt: 0, newsTimer: null, timer: null, askTimer: null, askedAt: -Infinity, retryMs: RETRY_MS, silentTries: 0, reason: null,
-            sharing: false, shareAgain: false, shareTimer: null, shareMs: RETRY_MS, shareTries: 0,
           }
           peers.set(pubKey, peer)
         }
@@ -1678,18 +1768,22 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
        * all, with a pause between them.
        * @param {string} pubKey
        * @param {number} [since] - See `GrantLog.outgoing()`.
-       * @returns {Promise<boolean>} Whether the peer has confirmed that it has them all; `false` if it does not answer.
+       * @param {object} [opts]
+       * @param {string[]} [opts.elements] - Send these: a part of the log, which says nothing about the revocations that the peer has.
+       * @param {() => boolean} [opts.may] - Asked before each page: `false` ends the transfer with an error, `code: 'GRANT_LOG_NO_ACCESS'`.
+       * @returns {Promise<{store: string}|false>} The transfer, if the peer has confirmed that it has all pages; `false` if it does not answer.
        */
-      async function sendPages(pubKey, since) {
+      async function sendPages(pubKey, since, { elements, may } = {}) {
         const peer = peerFor(pubKey)
         const speaksFor = await grantLog.speaksFor()
         const id = randomRequestId()
-        const pages = pagesFor(since)
-        const transfer = { since: since ?? 0, seq: grantLog.seq, last: pages.length - 1, at: 0, starts: peer.starts, order: ++transfers }
+        const pages = elements ? paginate(elements) : pagesFor(since)
+        const transfer = { store: '', since: elements ? Infinity : since ?? 0, seq: grantLog.seq, last: pages.length - 1, at: 0, starts: peer.starts, order: ++transfers }
         peer.sent.set(id, transfer)
         if (peer.sent.size > MAX_SENT) peer.sent.delete(peer.sent.keys().next().value)
         for (const [i, some] of pages.entries()) {
           if (closed) throw new Error('grant-log: detached')
+          if (may?.() === false) throw Object.assign(new Error('grant-log: the peer has no access any more'), { code: 'GRANT_LOG_NO_ACCESS' })
           transfer.at = i
           const key = `${id}/${i}`
           const answered = new Promise((resolve) => {
@@ -1721,7 +1815,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           if (answer === null) throw new Error('grant-log: the connection was closed, or the peer opened its store again')
           if (answer === 'refused' || answer === 'busy') throw notConfirmed(pubKey, `page ${i + 1} of ${pages.length} was not taken`, { refused: true, busy: answer === 'busy' })
           if (answer) {
-            if (i === transfer.last) return true
+            if (i === transfer.last) return transfer
             continue
           }
           if (peer.answers) throw notConfirmed(pubKey, `page ${i + 1} of ${pages.length} was not answered`)
@@ -1749,6 +1843,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         const peer = peerFor(pubKey)
         if (closed) return
         const transfer = peer.sent.get(id)
+        transfer.store = store
         let has = peer.stores.get(store) ?? 0
         if (transfer.since <= has) has = Math.max(has, transfer.seq)
         peer.stores.delete(store)
@@ -1769,21 +1864,29 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         if (wasBehind) ctx.emit('grant-log:revocations-confirmed', { resource, by: pubKey })
       }
 
+      /** Whether the node, or an admin identity that it has, has any access. */
+      const hasAccess = (pubKey) => grantLog.hasAccess(pubKey) || [...spokenFor].some(([podId, node]) => node === pubKey && grantLog.hasAccess(podId))
+
       /**
        * Send `pubKey` the whole log. Calls that come while one is waiting for
-       * its turn share that one, as it sends the log as it is then.
-       * @returns {Promise<boolean>} Whether the peer has confirmed it. Rejects if it could not be sent, or if a peer
+       * its turn share that one, as it sends the log as it is then. A peer
+       * that loses its access meanwhile gets no more of it.
+       * @returns {Promise<void>} Rejects if it could not be sent, or if a peer
        *   that answers does not confirm it (`code: 'GRANT_LOG_NOT_CONFIRMED'`).
        */
       function syncWith(pubKey) {
         const peer = peerFor(pubKey)
+        const hadAccess = hasAccess(pubKey)
+        const may = () => !hadAccess || hasAccess(pubKey)
         peer.syncing ??= inTurn(peer, async () => {
           peer.syncing = null
           for (let tries = 1; ; tries++) {
             const { starts } = peer
             try {
-              return await sendPages(pubKey)
+              await sendPages(pubKey, undefined, { may })
+              return
             } catch (err) {
+              if (err?.code === 'GRANT_LOG_NO_ACCESS') return
               if (closed || tries >= (err?.busy ? MAX_BUSY_TRIES : MAX_SYNC_TRIES) || !(err?.refused || peer.starts !== starts)) throw err
               // Several stores of this pod send to the peer at once: not all at the same time again.
               if (err.busy) await new Promise((resolve) => setTimeout(resolve, Math.min(BUSY_MS * 2 ** (tries - 1), MAX_BUSY_MS) * (0.5 + randomFraction() / 2)))
@@ -1863,54 +1966,30 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         }
       }
 
-      // -- Grants: the other admins are told, those that are away when they are back --
+      // -- Grants: the other admins are told ---------------------------------
 
       /** The nodes of the other admins, as far as they are known: an admin identity may not be a pod id. */
       function adminNodes() {
-        const { admins } = grantLog.effective()
-        if (!admins.some((podId) => grantLog.isOwn(podId))) return new Set() // only an admin's log shows a grant
-        const nodes = new Set(admins.map((podId) => spokenFor.get(podId) ?? podId))
+        const ids = grantLog.admins()
+        if (!ids.some((podId) => grantLog.isOwn(podId))) return new Set() // only an admin's log shows a grant
+        const nodes = new Set(ids.map((podId) => spokenFor.get(podId) ?? podId))
         nodes.delete(peerNode.podId)
         return nodes
       }
 
-      /**
-       * Send `pubKey` the whole log if it is an admin. One that is not
-       * connected gets it when it connects. One that does not confirm it is
-       * sent it again later, as in `tell()`.
-       */
-      async function share(pubKey, isRetry = false) {
-        if (closed || !adminNodes().has(pubKey)) return
-        const peer = peerFor(pubKey)
-        clearTimeout(peer.shareTimer)
-        peer.shareTimer = null
-        if (!isRetry) Object.assign(peer, { shareMs: RETRY_MS, shareTries: 0 })
-        if (peer.sharing) {
-          peer.shareAgain = true
-          return
-        }
-        peer.sharing = true
-        let again
-        do {
-          peer.shareAgain = false
-          again = false
-          try {
-            again = !await syncWith(pubKey) && ++peer.shareTries < MAX_SILENT_TRIES
-          } catch (err) {
-            again = err?.code === 'GRANT_LOG_NOT_CONFIRMED' // otherwise it is not connected
-            if (!closed) log('grant-log-service:share-failed', { to: pubKey, resource, error: err?.message || String(err) })
-          }
-        } while (peer.shareAgain && !closed)
-        peer.sharing = false
-        if (!again || closed) return
-        peer.shareTimer = setTimeout(share, peer.shareMs, pubKey, true)
-        peer.shareTimer.unref?.()
-        peer.shareMs = Math.min(peer.shareMs * 2, MAX_RETRY_MS)
-      }
-
-      function shareWithAdmins(except) {
-        for (const pubKey of adminNodes()) if (pubKey !== except) share(pubKey)
-      }
+      const admins = createAdminSync({
+        grantLog,
+        adminNodes,
+        send: async (to, message) => { await ctx.sendTo(to, envelopeType, { resource, ...message }) },
+        sendElements: (to, elements, may) => sendPages(to, undefined, { elements, may }),
+        onGivenUp: (to) => {
+          log('grant-log-service:admin-not-told', { to, resource })
+          ctx.emit('grant-log:admin-not-told', { resource, to })
+        },
+        store: epoch,
+        newId: randomRequestId,
+        random: randomFraction,
+      })
 
       /** The peer may have lost what it confirmed, as its log is in memory: it gets all revocations again. */
       function startOver(peer) {
@@ -1929,7 +2008,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         if (!knownPeers().has(pubKey)) return
         startOver(peerFor(pubKey))
         tell(pubKey)
-        share(pubKey)
+        admins.tell(pubKey, { connected: true })
       }
 
       // -- A store that was just opened has no log: it asks for it ----------
@@ -1951,12 +2030,12 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         return whom
       }
 
-      /** Releases up to 0.31.0 ignore it. */
+      /** Releases up to 0.31.0 ignore it. `compares`: this one can fetch what it lacks (see `internal/admin-sync.mjs`). */
       function ask(pubKey) {
-        ctx.sendTo(pubKey, envelopeType, { resource, ask: {} }).catch(() => {}) // not connected: `handleConnect()` asks
+        ctx.sendTo(pubKey, envelopeType, { resource, ask: { compares: true } }).catch(() => {}) // not connected: `handleConnect()` asks
       }
 
-      function handleAsk(pubKey) {
+      function handleAsk(pubKey, { compares }) {
         if (closed || !grantLog.tellsOthers() || !knownPeers().has(pubKey)) return
         const peer = peerFor(pubKey)
         if (peer.askTimer) return
@@ -1965,6 +2044,11 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           peer.askedAt = Date.now()
           if (closed) return
           startOver(peer)
+          if (compares === true && adminNodes().has(pubKey)) {
+            tell(pubKey)
+            admins.tell(pubKey, { connected: true })
+            return
+          }
           // Without access it gets the revocations only.
           if (grantLog.effective().grants[pubKey] === undefined) tell(pubKey)
           else syncWith(pubKey).catch(() => tell(pubKey))
@@ -2008,7 +2092,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           const before = grantLog.newsSeq
           await grantLog.grant(pubKey, actions, opts)
           if (grantLog.newsSeq > before) tellAll()
-          shareWithAdmins(pubKey)
+          for (const other of adminNodes()) if (other !== pubKey) admins.tell(other)
         },
         /** Resolves when it is in effect here. Every known peer is told in the background: see `revocationsConfirmed()`. */
         revoke: async (pubKey, actions, opts) => {
@@ -2016,7 +2100,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         },
         revocationsConfirmed,
         bootstrapAdmin: (pubKey) => grantLog.bootstrapAdmin(pubKey),
-        syncWith: async (pubKey) => { await syncWith(pubKey) },
+        syncWith,
         effective: () => grantLog.effective(),
         founder: () => grantLog.founder(),
         claimFounder: (podId) => grantLog.claimFounder(podId),
@@ -2032,11 +2116,11 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         closed = true
         unsubscribe()
         peerNode.off?.('peer:connect', handleConnect)
+        admins.close()
         for (const peer of peers.values()) {
           clearTimeout(peer.timer)
           clearTimeout(peer.newsTimer)
           clearTimeout(peer.askTimer)
-          clearTimeout(peer.shareTimer)
           for (const settle of [...peer.waiting.values()]) settle(null)
         }
       }
