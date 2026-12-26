@@ -475,6 +475,14 @@ export function createWebRTCTransportFactory({
     let gaveWay = false
     let giveWay = () => {}
     const gaveWayPromise = new Promise((resolve) => { giveWay = () => { gaveWay = true; resolve() } })
+    /** The dial failed with `err`, or because the connection is closed. @returns {Error} What to throw. */
+    const failed = (err) => {
+      const error = !err?.closedEarly && conn.state === 'closed' ? closedEarly(conn) : err
+      if (!error?.closedEarly) return error
+      adapters.delete(conn) // it may have been made after the close, and say that it is connected
+      try { onClosedEarly?.({ remotePodId, connectionId, error }) } catch (e) { log('webrtc-negotiator:closed-early-callback-threw', { error: e?.message || String(e) }) }
+      return error
+    }
     let sentOffer = null
     let answered = false
     let resendTimer = null
@@ -501,14 +509,21 @@ export function createWebRTCTransportFactory({
         else throw err
       }
       if (offer && !gaveWay) { sentOffer = offer; sendOffer() }
+      // No answer helps a connection that is closed meanwhile. (When this dial gives way, the peer's offer makes the connection anew.)
+      const closed = new Promise((resolve, reject) => {
+        const check = (state) => { if (state === 'closed' && !gaveWay) reject(closedEarly(conn)) }
+        conn.onStateChange(check)
+        check(conn.state)
+      })
+      closed.catch(() => {}) // also after the race
       // The answer to our offer, or the peer's offer taking over: then the connection opens through the answering path.
-      const outcome = gaveWay ? 'gave-way' : await Promise.race([answerPromise.then((answer) => ({ answer })), gaveWayPromise.then(() => 'gave-way')])
+      const outcome = gaveWay ? 'gave-way' : await Promise.race([answerPromise.then((answer) => ({ answer })), gaveWayPromise.then(() => 'gave-way'), closed])
       if (outcome === 'gave-way') stopWaiting()
       else { answered = true; await conn.handleAnswer(outcome.answer) }
     } catch (err) {
       // The offer never left (the signalling transport is down, or the connection could not make one): stop waiting for an answer to it.
       stopWaiting()
-      throw err
+      throw failed(err)
     } finally {
       clearTimeout(resendTimer)
       if (dialing.get(key) === dial) dialing.delete(key)
@@ -520,10 +535,7 @@ export function createWebRTCTransportFactory({
       // Closed since: an adapter that is made now would never hear of it.
       if (conn.state === 'closed') throw closedEarly(conn)
     } catch (err) {
-      if (!err?.closedEarly) throw new Error(`WebRTC DataChannel with ${remotePodId} did not open in time`)
-      adapters.delete(conn) // it may have been made after the close, and say that it is connected
-      try { onClosedEarly?.({ remotePodId, connectionId, error: err }) } catch (e) { log('webrtc-negotiator:closed-early-callback-threw', { error: e?.message || String(e) }) }
-      throw err
+      throw failed(err?.closedEarly ? err : new Error(`WebRTC DataChannel with ${remotePodId} did not open in time`))
     }
 
     return adapterFor(conn)
