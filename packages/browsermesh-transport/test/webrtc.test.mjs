@@ -820,6 +820,127 @@ describe('WebRTCPeerConnection early ICE candidates', () => {
     assert.deepEqual(pc._candidates.map((c) => c.candidate), ['late-1'])
   })
 
+  describe('of a renegotiation', () => {
+    const sdp = (ufrag) => `v=0\r\na=ice-ufrag:${ufrag}\r\n`
+    const candidate = (ufrag, name) => ({ candidate: name, sdpMid: '0', usernameFragment: ufrag })
+    const applied = (pc) => pc._candidates.map((c) => c.candidate)
+
+    async function connected() {
+      const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
+      await conn.createOffer()
+      const pc = _lastMockPC
+      await conn.handleAnswer({ type: 'answer', sdp: sdp('one') })
+      return { conn, pc }
+    }
+
+    it('wait for an offer that they overtook, and are applied in order, the end of them last', async () => {
+      const { conn, pc } = await connected()
+      assert.equal(await conn.addIceCandidate(candidate('two', 'first')), true)
+      await conn.addIceCandidate({ candidate: 'candidate:1 1 UDP 1 127.0.0.1 9 typ host ufrag two', sdpMid: '0' })
+      await conn.addIceCandidate(candidate('two', ''))
+      assert.deepEqual(applied(pc), [], 'the description it has is not theirs')
+      await conn.handleOffer({ type: 'offer', sdp: sdp('two'), renegotiation: true })
+      assert.deepEqual(applied(pc), ['first', 'candidate:1 1 UDP 1 127.0.0.1 9 typ host ufrag two', ''])
+      await conn.addIceCandidate(candidate('two', 'late'))
+      assert.equal(applied(pc).at(-1), 'late')
+    })
+
+    it('wait for an answer that they overtook', async () => {
+      const { conn, pc } = await connected()
+      await conn.addIceCandidate(candidate('two', 'first'))
+      assert.deepEqual(applied(pc), [])
+      await conn.handleAnswer({ type: 'answer', sdp: sdp('two') })
+      assert.deepEqual(applied(pc), ['first'])
+    })
+
+    it('one that arrives while those that waited are applied comes after them', async () => {
+      const { conn, pc } = await connected()
+      const add = pc.addIceCandidate.bind(pc)
+      pc.addIceCandidate = async (c) => {
+        add(c)
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      for (const name of ['first', 'second', 'third']) await conn.addIceCandidate(candidate('two', name))
+      const answered = conn.handleAnswer({ type: 'answer', sdp: sdp('two') })
+      await new Promise((r) => setTimeout(r, 2))
+      await conn.addIceCandidate(candidate('two', ''))
+      await answered
+      assert.deepEqual(applied(pc), ['first', 'second', 'third', ''])
+    })
+
+    it('are not applied with an earlier description than their own', async () => {
+      const { conn, pc } = await connected()
+      await conn.addIceCandidate(candidate('three', 'of three'))
+      await conn.addIceCandidate(candidate('two', 'of two'))
+      await conn.handleOffer({ type: 'offer', sdp: sdp('two'), renegotiation: true })
+      assert.deepEqual(applied(pc), ['of two'])
+      await conn.handleOffer({ type: 'offer', sdp: sdp('three'), renegotiation: true })
+      assert.deepEqual(applied(pc), ['of two', 'of three'])
+    })
+
+    it('those of an offer that never came do not keep out the next ones', async () => {
+      const { conn, pc } = await connected()
+      for (let i = 0; i < 100; i++) assert.equal(await conn.addIceCandidate(candidate('lost', `lost-${i}`)), true)
+      await conn.addIceCandidate(candidate('two', 'first'))
+      await conn.addIceCandidate(candidate('two', ''))
+      await conn.handleOffer({ type: 'offer', sdp: sdp('two'), renegotiation: true })
+      assert.deepEqual(applied(pc), ['first', ''])
+    })
+
+    it('go straight through when their ufrag is the one of any m-line', async () => {
+      const { conn, pc } = await connected()
+      await conn.handleOffer({ type: 'offer', sdp: sdp('two') + 'm=audio 9\r\na=ice-ufrag:audio\r\n', renegotiation: true })
+      await conn.addIceCandidate(candidate('two', 'data'))
+      await conn.addIceCandidate(candidate('audio', 'audio'))
+      assert.deepEqual(applied(pc), ['data', 'audio'])
+    })
+
+    it('when both sides offer at once, are used with the description that is applied', async () => {
+      // This side gives way: its own offer is rolled back for the peer's.
+      const polite = await connected()
+      await polite.conn.reconnect({ force: true })
+      await polite.conn.addIceCandidate(candidate('two', 'of the offer'))
+      await polite.conn.handleOffer({ type: 'offer', sdp: sdp('two'), renegotiation: true })
+      assert.deepEqual(applied(polite.pc), ['of the offer'])
+
+      // This side does not: the peer's offer is not applied, and the peer answers with another generation.
+      const other = await connected()
+      await other.conn.reconnect({ force: true })
+      await other.conn.addIceCandidate(candidate('two', 'of the offer'))
+      await other.conn.addIceCandidate(candidate('three', 'of the answer'))
+      await other.conn.handleAnswer({ type: 'answer', sdp: sdp('three') })
+      assert.deepEqual(applied(other.pc), ['of the answer'])
+    })
+
+    it('that make no sense are left to the browser', async () => {
+      const { conn, pc } = await connected()
+      const odd = [{}, { candidate: { toString: 1 } }, { candidate: 1, usernameFragment: 2 }]
+      for (const c of odd) assert.equal(await conn.addIceCandidate(c), true)
+      assert.deepEqual(pc._candidates, odd)
+    })
+
+    it('go straight through when they name no ufrag, or the one of the description', async () => {
+      const { conn, pc } = await connected()
+      await conn.addIceCandidate({ candidate: 'none' })
+      await conn.addIceCandidate(candidate('one', 'same'))
+      assert.deepEqual(applied(pc), ['none', 'same'])
+    })
+  })
+
+  it('ignores a candidate that arrives after the connection has closed', async () => {
+    const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
+    assert.throws(() => conn.addIceCandidate({ candidate: 'before the offer' }), /No peer connection/)
+    await conn.createOffer()
+    await conn.handleAnswer({ type: 'answer', sdp: 'mock-answer-sdp' })
+    const pc = _lastMockPC
+    _lastMockDC.onclose() // the peer closed it
+    assert.equal(conn.state, 'closed')
+    assert.equal(await conn.addIceCandidate({ candidate: 'late' }), false)
+    conn.close()
+    assert.equal(await conn.addIceCandidate({ candidate: 'later' }), false)
+    assert.deepEqual(pc._candidates, [])
+  })
+
   it('bounds the hold, so a peer that never answers cannot grow it without limit', async () => {
     const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
     await conn.createOffer()
