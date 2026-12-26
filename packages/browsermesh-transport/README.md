@@ -109,6 +109,23 @@ also in the `close` handler.
 each other at the same time (glare), choosing one of the offers is not the transport's job: `HandshakeCoordinator` in
 `@johnhenry/browsermesh-core` does it, and gives each negotiation its own transport.
 
+### Restarting ICE, and what the signalling must pass on
+
+`reconnect()` gives an offer for the connection that exists. Send it to the peer, give it to `handleOffer()` there, and the answer to
+`handleAnswer()` here. **Pass both on as they are, with every field.** `renegotiation` says that the offer is for the existing connection,
+`glare` that this side can tell which of two offers counts when both sides make one at once, `answers` which offer an answer is for, and
+`repeated` that it was given before. Without `glare` each side takes the other for an earlier release that gives way; then neither does,
+and in Firefox the connection ends.
+
+`handleOffer()` and `handleAnswer()` refuse what came late or lost against the own offer. The error has `ignored: true`, and there is
+nothing to send back. An offer that comes a second time gets the same answer again.
+
+If both sides may restart at once, register `onResendOffer()` (`WebRTCMeshManager` does it for you when `onReconnectOffer()` is used) and
+send what it gives. An offer that has waited for more than 5 s then still counts, so signalling that is slower than that works too.
+
+Both sides also need each other's new ICE candidates. When a restart cannot reach the peer, Firefox ends the connection after about 5 s
+although the old path still works (seen in 159); Chromium goes on with the old path.
+
 ### The last message before a close
 
 If the last messages before `close()` matter, wait for the other side's answer to them before you close. A peer that runs in Node with
