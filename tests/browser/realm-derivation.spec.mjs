@@ -55,3 +55,37 @@ test('realm identity: HKDF from a seed to a non-extractable Ed25519 key matches 
   expect(got.publicKeyX).toBe(VECTOR.publicKeyX)
   expect(got.signatureHex).toBe(VECTOR.signatureHex)
 })
+
+// The same through the package (#479): what an app does to come back as the same member. `MeshIdentityManager` keeps neither the seed nor
+// the derived identities; the app stores the seed sealed with a passphrase, and derives again. A reload throws everything in memory away.
+test('realm identity: the seed, stored sealed, gives the same identity after a reload, and another one for another realm', async ({ servers, open }) => {
+  const page = await open(servers.a, { isolated: true })
+  const inPage = ([realmId, passphrase, first]) => (async () => {
+    const { MeshIdentityManager } = await import('@johnhenry/browsermesh-core')
+    const manager = new MeshIdentityManager({})
+    if (first) {
+      manager.createSeed()
+      localStorage.setItem('sealed-seed', await manager.exportSeed(passphrase))
+    } else {
+      await manager.importSeed(localStorage.getItem('sealed-seed'), passphrase)
+    }
+    const derived = await manager.deriveRealmIdentity(realmId)
+    const other = await manager.deriveRealmIdentity(`${realmId.slice(0, -1)}1`)
+    const signature = await manager.sign(derived.podId, new TextEncoder().encode('realm exchange'))
+    return { marker: window.bmReloadMarker ?? null, podId: derived.podId, other: other.podId, signature: [...signature].join(',') }
+  })()
+
+  await page.evaluate(() => { window.bmReloadMarker = 'before' })
+  const before = await page.evaluate(inPage, [REALM_ID, 'a passphrase for this test', true])
+  expect(before.podId).toMatch(/^[A-Za-z0-9_-]{43}$/)
+  expect(before.other).not.toBe(before.podId)
+
+  await page.reload()
+  await page.waitForFunction(() => window.bmReady === true)
+  await expect(page.evaluate(inPage, [REALM_ID, 'another passphrase', false]), 'the stored seed is sealed').rejects.toThrow()
+  const after = await page.evaluate(inPage, [REALM_ID, 'a passphrase for this test', false])
+  expect(before.marker).toBe('before')
+  expect(after.marker, 'nothing of the first page is left').toBe(null)
+  // Ed25519 signatures are deterministic: the same signature means the same private key.
+  expect({ podId: after.podId, other: after.other, signature: after.signature }).toEqual({ podId: before.podId, other: before.other, signature: before.signature })
+})
