@@ -114,8 +114,8 @@ each other at the same time (glare), choosing one of the offers is not the trans
 `reconnect()` gives an offer for the connection that exists. Send it to the peer, give it to `handleOffer()` there, and the answer to
 `handleAnswer()` here. **Pass both on as they are, with every field.** `renegotiation` says that the offer is for the existing connection,
 `glare` that this side can tell which of two offers counts when both sides make one at once, `answers` which offer an answer is for, and
-`repeated` that it was given before. Without `glare` each side takes the other for an earlier release that gives way; then neither does,
-and in Firefox the connection ends.
+`repeated` that it was given before. Without `glare` each side takes the other for an earlier release that gives way: when both restart at once,
+neither does until the offers have been sent three times.
 
 `handleOffer()` and `handleAnswer()` refuse what came late or lost against the own offer. The error has `ignored: true`, and there is
 nothing to send back. An offer that comes a second time gets the same answer again.

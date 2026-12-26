@@ -193,6 +193,8 @@ const GLARE_VERSION = 1
 const RESEND_OFFER_MS = 1000
 /** An offer that has no answer after this long counts as lost: it gives way, and `reconnect()` gives it out again. */
 const LOST_OFFER_MS = 5000
+/** An offer without the rule for two offers at once that comes this often is not from an older release, which sends it once. */
+const SENT_AGAIN = 3
 /** How many earlier ICE generations of the peer to remember. */
 const MAX_PAST_GENERATIONS = 32
 
@@ -334,6 +336,7 @@ export class WebRTCPeerConnection {
   #answering = null
   /** The peer's offer that was ignored last: its candidates are of no use. */
   #ignoredOfferSdp = ''
+  #ignoredTimes = 0
   /**
    * The peer's offer that was answered last, for when it comes again.
    * @type {{sdp: string, answer: Promise<object>}|null}
@@ -1206,13 +1209,16 @@ export class WebRTCPeerConnection {
   #keepsOwnOffer(theirs) {
     const own = this.#ownOffer
     if (!own?.offer || (this.#isLost(own) && this.#resendOfferCbs.length === 0)) return false
-    // Marked as a renegotiation, but not with the rule: an older release, which gives way.
-    if (theirs.renegotiation === true && !(Number(theirs.glare) >= GLARE_VERSION)) return true
+    // Marked as a renegotiation, but not with the rule: an older release, which gives way. Or the signalling left the mark
+    // out: then the peer keeps its offer too, and sends it again and again.
+    const comes = theirs.sdp === this.#ignoredOfferSdp ? this.#ignoredTimes + 1 : 1
+    if (theirs.renegotiation === true && !(Number(theirs.glare) >= GLARE_VERSION) && comes < SENT_AGAIN) return true
     return own.offer.sdp < theirs.sdp
   }
 
   #ignoreOffer({ sdp }) {
     this.#log(`Ignored the offer of ${this.#remotePodId}: both sides made one at once`)
+    this.#ignoredTimes = sdp === this.#ignoredOfferSdp ? this.#ignoredTimes + 1 : 1
     this.#ignoredOfferSdp = sdp
     this.#pendingRemoteCandidates = this.#pendingRemoteCandidates.filter((candidate) => !isOfGeneration(candidate, sdp))
     this.#resendOwnOffer()

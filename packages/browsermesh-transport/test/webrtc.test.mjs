@@ -1694,6 +1694,18 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     assert.equal(offers.length, 3)
   })
 
+  it('signalling that leaves `glare` out: one offer is used once they have come again and again', async () => {
+    const { low, high } = await pair()
+    const [offer, other] = [older(await restart(low)), older(await restart(high))]
+    for (let time = 0; time < 2; time += 1) {
+      await assert.rejects(low.conn.handleOffer(other), isIgnored)
+      await assert.rejects(high.conn.handleOffer(offer), isIgnored)
+    }
+    await assert.rejects(low.conn.handleOffer(other), isIgnored)
+    await low.conn.handleAnswer(await high.conn.handleOffer(offer))
+    assert.deepEqual([low.pc.signalingState, high.pc.signalingState], ['stable', 'stable'])
+  })
+
   it('an offer that comes twice gets the same answer, and an own offer made since stays', async () => {
     const { low, high } = await pair()
     const offer = await restart(low)

@@ -204,7 +204,7 @@ for (const older of [false, true]) {
       }
       for (let round = 1; round <= rounds; round += 1) {
         await Promise.all([alice, bob].map((page) => page.evaluate(() => window.bm.rtcRenegotiate())))
-        await expect.poll(answered).toBe(1 + round) // one of the two offers, not both
+        await expect.poll(answered, { timeout: 30_000 }).toBe(1 + round) // one of the two offers, not both
         await carries(round)
         await alice.evaluate((ms) => new Promise((r) => { setTimeout(r, ms) }), pauseMs)
       }
