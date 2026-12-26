@@ -1,5 +1,11 @@
 # @johnhenry/browsermesh-egress
 
+## 0.6.3
+
+### Patch Changes
+
+- a9545b8: README: the `npx` examples name the package, `npx @johnhenry/browsermesh-egress`. The short name works only where the package is installed.
+
 ## 0.6.2
 
 ### Patch Changes
