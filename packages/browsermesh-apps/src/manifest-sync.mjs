@@ -105,7 +105,7 @@
  * Revoked access: an entry with a later time than the revocation of its
  * writer's `write` counts as older than every other one, so nobody can keep a
  * key from being written after that. An entry that lost against one of
- * another writer is kept in memory, in case that one is revoked. See
+ * another writer, or gave way to it, is kept in memory, in case that one is revoked. See
  * `createEntryOrder()` in `internal/entry-clock.mjs`.
  *
  * ---------------------------------------------------------------------------
@@ -155,6 +155,10 @@
  *     `'attribution-mismatch'`, `'unauthorized'` or `'timestamp-too-far-ahead'`); this is the gate this
  *     whole file exists to enforce, so its rejections are exactly the kind
  *     of security-relevant transition worth a dashboard being able to see.
+ *   - `manifest-sync:entry-not-kept` `{bucketId, from, key}` -- `from`'s
+ *     entry lost against one of another writer, and too much of `from` is
+ *     kept already. If that other writer is revoked, it does not come back by
+ *     itself here.
  *   - `manifest-sync:watching` `{bucketId, pubKey}` -- `api.watch()` started
  *     broadcasting this bucket's changes to `pubKey`.
  *   - `manifest-sync:unwatching` `{bucketId, pubKey}` -- `api.unwatch()`
@@ -376,12 +380,17 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       const pending = new Map()
       let storing = false
 
-      const beaten = createBeatenEntries()
       let beatenDropped = false
+      const beaten = createBeatenEntries(order, (from, key) => {
+        beatenDropped = true
+        log('manifest-sync:entry-not-kept', { bucketId, from, key })
+        ctx.emit('manifest-sync:entry-not-kept', { bucketId, from, key })
+      })
+      let reviewDue = false
       const unsubscribeRevocations = revocations?.onChange(() => {
         early.keepOnly((from) => ctx.registry.checkAccess(from, resource, 'write').allowed)
-        // Checked again as if they came now.
-        for (const [from, entries] of beaten.takeAll()) handleIncoming(from, { crdt: { entries } }, null)
+        reviewDue = true
+        storePending()
         // There was no room for some: with another epoch, a peer sends its whole list again with its next change.
         if (beatenDropped) epoch = crypto.randomUUID()
         beatenDropped = false
@@ -475,7 +484,16 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         if (storing) return
         storing = true
         try {
-          while (pending.size > 0 && !closed) {
+          while ((reviewDue || pending.size > 0) && !closed) {
+            if (reviewDue) {
+              reviewDue = false
+              try {
+                await reviewBeaten()
+              } catch (err) {
+                log('manifest-sync:merge-failed', { bucketId, error: err?.message || String(err) })
+              }
+              continue
+            }
             const [from, batch] = pending.entries().next().value
             pending.delete(from)
             try {
@@ -500,9 +518,12 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         const held = engine.get(docId).crdt.state()
         const fresh = !allowed ? [] : [...entries].filter(([key, { reg }]) => {
           const own = held.get(key)?.state()
-          beaten.forget(from, key) // this one is the later word of its writer
-          if (isNewer(reg, own)) return true
-          if (own.nodeId !== from && own.nodeId !== peerNode.podId && !beaten.keep(from, key, reg)) beatenDropped = true
+          if (isNewer(reg, own)) {
+            beaten.replace(key, reg, own)
+            return true
+          }
+          // What was written here is not judged by a revocation, so nothing that it beats can count later.
+          if (own.nodeId !== from && own.nodeId !== peerNode.podId) beaten.keep(key, reg)
           return false
         })
 
@@ -515,9 +536,25 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
           // Persist into the actual source of truth every get/list/head op
           // reads from. The engine's copy is made anew from it, by its rule.
           await cloudStorageBackend.mergeManifestEntries(crdt)
+          if (reviewDue) { // a revocation came meanwhile, and the backend may have refused some because of it
+            await refreshEngineFromBackend()
+            const now = engine.get(docId).crdt.state()
+            for (const [key, { reg }] of fresh) if (now.get(key)?.state().nodeId !== from) beaten.keep(key, reg)
+          }
           ctx.emit('manifest-sync:entry-merged', { bucketId, from, keys: fresh.map(([key]) => key) })
         }
         for (const page of pages) answer(from, page, allowed)
+      }
+
+      /** After a revocation or a grant: take over the entries that count now. */
+      async function reviewBeaten() {
+        await refreshEngineFromBackend()
+        const again = beaten.review(engine.get(docId).crdt.state())
+        if (again.length === 0) return
+        await cloudStorageBackend.mergeManifestEntries({ entries: Object.fromEntries(again) })
+        for (const from of new Set(again.map(([, { nodeId }]) => nodeId))) {
+          ctx.emit('manifest-sync:entry-merged', { bucketId, from, keys: again.filter(([, { nodeId }]) => nodeId === from).map(([key]) => key) })
+        }
       }
 
       /** A peer has stored a page of ours (`ok`), or refused it. */

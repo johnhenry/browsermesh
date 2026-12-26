@@ -15,6 +15,7 @@ import { CloudStorage } from '../src/cloud-storage.mjs'
 import { MeshKv } from '../src/mesh-kv.mjs'
 import { PeerRegistry } from '../src/peer-registry.mjs'
 import { MAX_AHEAD_MS, createEntryOrder } from '../src/internal/entry-clock.mjs'
+import { createBeatenEntries } from '../src/internal/early-entries.mjs'
 import { IdentityWallet, MeshIdentityManager, MeshPeerManager, TrustGraph, MeshACL } from '@johnhenry/browsermesh-core'
 
 const MINUTE = 60_000
@@ -80,6 +81,8 @@ const KINDS = {
     keys: async (store) => [...await store.keys()].sort(),
     message: (entries) => ({ type: 'mesh-kv', docId: 'kv:shared', payload: { id: 'kv:shared', type: 'lww-map', version: {}, crdt: { entries } } }),
     value: (text) => text,
+    /** What each key has, in a form that shows whose entry it is. */
+    shown: async (store) => Object.fromEntries(await Promise.all([...await store.keys()].sort().map(async (key) => [key, await store.get(key)]))),
   },
   CloudStorage: {
     scopes: ALL,
@@ -89,7 +92,8 @@ const KINDS = {
     get: (store, key) => text(store.get(key)),
     keys: async (store) => (await store.list()).map(({ key }) => key).sort(),
     message: (entries) => ({ type: 'manifest-sync', docId: 'manifest:shared', page: 1, payload: { id: 'manifest:shared', type: 'lww-map', version: {}, crdt: { entries } } }),
-    value: () => ({ chunks: [], size: 0, contentType: null, metadata: {}, version: 1, updatedAt: 0 }),
+    value: (text = 0) => ({ chunks: [], size: 0, contentType: null, metadata: {}, version: 1, updatedAt: text }),
+    shown: async (store) => Object.fromEntries((await store.list()).map(({ key, updatedAt }) => [key, updatedAt]).sort(([a], [b]) => (a < b ? -1 : 1))),
   },
 }
 
@@ -101,31 +105,39 @@ function confirming(node) {
   return node
 }
 
-async function rig(t, kind, busOptions) {
+/** `writers` have no store, like bob; `receivers` have one, like carol. */
+async function rig(t, kind, busOptions, { writers = ['bob'], receivers = ['carol'] } = {}) {
   const bus = createBus(busOptions)
   const peers = {}
   const stores = {}
-  for (const name of ['alice', 'bob', 'carol']) {
+  const dbNames = {}
+  for (const name of ['alice', ...writers, ...receivers]) {
     peers[name] = await createPeer(name)
-    if (name !== 'bob') stores[name] = kind.open(bus.nodeFor(peers[name]), kind === KINDS.CloudStorage ? `entries-after-revoke-${count += 1}` : undefined)
+    if (!writers.includes(name)) stores[name] = kind.open(bus.nodeFor(peers[name]), dbNames[name] = `entries-after-revoke-${count += 1}`)
   }
   for (const a of Object.values(peers)) for (const b of Object.values(peers)) if (a !== b) { a.registry.addPeer(b.podId); a.registry.connect(b.podId) }
   t.after(async () => { for (const store of Object.values(stores)) await store.close() })
-  const bobsNode = confirming(bus.nodeFor(peers.bob))
+  const writersNodes = Object.fromEntries(writers.map((name) => [name, confirming(bus.nodeFor(peers[name]))]))
   await stores.alice.becomeAdmin()
-  // carol after bob: a grant is told to the peer it is for, with those before it.
-  await stores.alice.grant(peers.bob.podId, kind.scopes)
-  await stores.alice.grant(peers.carol.podId, kind.scopes)
-  await waitFor(() => peers.carol.registry.checkAccess(peers.bob.podId, resourceOf(kind), 'write').allowed, 'that carol knows of bob\'s grant')
+  // The receivers after the writers: a grant is told to the peer it is for, with those before it.
+  for (const name of [...writers, ...receivers]) await stores.alice.grant(peers[name].podId, kind.scopes)
+  const mayWrite = (at, name) => peers[at].registry.checkAccess(peers[name].podId, resourceOf(kind), 'write').allowed
+  for (const at of receivers) for (const name of writers) await waitFor(() => mayWrite(at, name), `that ${at} knows of ${name}'s grant`)
+  const sends = (from, to, entries) => writersNodes[from].sendTo(peers[to].podId, kind.message(Object.fromEntries(Object.entries(entries).map(([key, { value, ...reg }]) => [key, { value: value === undefined ? undefined : kind.value(value), nodeId: peers[from].podId, tombstone: false, ...reg }]))))
   return {
-    bus, peers, stores,
+    bus, peers, stores, dbNames, mayWrite, sends,
     /** What bob sends to one peer. */
-    bobSends: (to, entries) => bobsNode.sendTo(peers[to].podId, kind.message(Object.fromEntries(Object.entries(entries).map(([key, { value, ...reg }]) => [key, { value: value === undefined ? undefined : kind.value(value), nodeId: peers.bob.podId, tombstone: false, ...reg }])))),
-    revoked: (at) => !peers[at].registry.checkAccess(peers.bob.podId, resourceOf(kind), 'write').allowed,
+bobSends: (to, entries) => sends('bob', to, entries),
+    revoked: (at) => !mayWrite(at, 'bob'),
     /** alice's revocation. It does not wait for the peers. */
     revoke: () => { stores.alice.revoke(peers.bob.podId, kind.scopes).catch(() => {}) },
   }
 }
+function randomFrom(seed) {
+  let state = seed * 1000 + 1
+  return (n) => { state = (state * 48271) % 2147483647; return state % n }
+}
+const shuffled = (all, random) => all.map((one) => [random(1e6), one]).sort(([a], [b]) => a - b).map(([, one]) => one)
 const resourceOf = (kind) => (kind === KINDS.MeshKv ? 'kv:shared' : 's3:shared')
 const isLog = (data) => data.type === 'grant-log'
 
@@ -163,7 +175,7 @@ for (const [name, kind] of Object.entries(KINDS)) {
       for (const key of ['j', 'k']) await waitFor(async () => (await kind.get(stores.carol, key)) === 'alice', `${key} at carol`)
     })
 
-    it('an entry from before the revocation stays, and so does one after it until another comes', async (t) => {
+    it('an entry from before the revocation stays, and so does one after it if there is no other', async (t) => {
       const { stores, bobSends, revoke, revoked } = await rig(t, kind)
       const start = Date.now()
       await bobSends('carol', { before: { value: 'bob', timestamp: start }, after: { value: 'bob', timestamp: start + FAR } })
@@ -224,6 +236,74 @@ for (const [name, kind] of Object.entries(KINDS)) {
       assert.equal(await kind.get(stores.carol, 'j'), 'alice')
     })
 
+    it("what bob replaced only at carol comes back with his revocation, also what carol wrote herself", async (t) => {
+      const { stores, bobSends, revoke } = await rig(t, kind)
+      await kind.set(stores.alice, 'j', 'alice')
+      await kind.set(stores.carol, 'k', 'carol')
+      await waitFor(async () => String(await kind.keys(stores.carol)) === 'j,k', "alice's entry")
+      await bobSends('carol', { j: { value: 'bob', timestamp: Date.now() + FAR }, k: { timestamp: Date.now() + FAR, tombstone: true } })
+      await waitFor(async () => (await kind.get(stores.carol, 'j')) !== 'alice' && !(await kind.keys(stores.carol)).includes('k'), "bob's entries")
+      revoke()
+      for (const [key, value] of [['j', 'alice'], ['k', 'carol']]) await waitFor(async () => (await kind.get(stores.carol, key)) === value, `${key} at carol`)
+      assert.equal(await kind.get(stores.alice, 'j'), 'alice')
+    })
+
+    it('a revocation that is dated too far ahead does not hide the others from a write', async (t) => {
+      const { peers, stores, bobSends, revoke, revoked, mayWrite } = await rig(t, kind, {}, { receivers: ['carol', 'erin'] })
+      await stores.alice.grant(peers.erin.podId, ['admin'])
+      await waitFor(() => stores.erin.effectiveGrants().admins.includes(peers.erin.podId), 'that erin is an admin')
+      const real = Date.now
+      const at = async (ms, fn) => { Date.now = () => real() + ms; try { await fn() } finally { Date.now = real } }
+      await bobSends('carol', { j: { value: 'bob', timestamp: Date.now() + 30 * MINUTE } })
+      await waitFor(async () => (await kind.keys(stores.carol)).includes('j'), "bob's entry")
+      await at(60 * MINUTE, async () => { revoke(); await waitFor(() => revoked('alice'), 'the revocation', 2 * 60 * MINUTE) })
+      await waitFor(() => revoked('carol'), 'the revocation')
+      await at(2 * MAX_AHEAD_MS, () => Promise.race([stores.erin.revoke(peers.erin.podId, kind.scopes), new Promise((r) => setTimeout(r, 200))]))
+      for (const name of ['alice', 'carol']) await waitFor(() => !mayWrite(name, 'erin'), 'that revocation')
+      await kind.set(stores.alice, 'j', 'alice')
+      await waitFor(async () => (await kind.get(stores.carol, 'j')) === 'alice', "alice's write")
+    })
+
+    it('an event tells that there was no room to keep an entry', async (t) => {
+      const { peers, stores, sends } = await rig(t, kind, {}, { writers: ['bob', 'dave'] })
+      const told = []
+      stores.carol.onEvent((event, data) => { if (event.endsWith(':entry-not-kept')) told.push([event, data.from === peers.dave.podId, data.key]) })
+      const keys = ['a', 'b', 'c', 'd', 'e', 'f', 'g']
+      for (const key of keys) await sends('bob', 'carol', { [key]: { value: 'bob', timestamp: Date.now() + MINUTE } })
+      for (const key of keys) await sends('dave', 'carol', { [key]: { value: 'x'.repeat(200_000), timestamp: Date.now() } })
+      const event = kind === KINDS.MeshKv ? 'mesh-kv:entry-not-kept' : 'cloud-storage:entry-not-kept'
+      await waitFor(() => told.length === 2, 'the event')
+      assert.deepEqual(told, [[event, true, 'f'], [event, true, 'g']])
+    })
+
+    it('the same entries in any order, then the revocations: the same at every receiver', async (t) => {
+      const random = randomFrom(Number(process.env.REVOKE_SEED ?? 1))
+      const writers = ['bob', 'dave', 'fay']
+      const receivers = ['carol', 'erin', 'gus']
+      for (let round = 0; round < Number(process.env.REVOKE_ORDER_ROUNDS ?? 1); round += 1) {
+        const { peers, stores, sends, mayWrite } = await rig(t, kind, {}, { writers, receivers })
+        const start = Date.now()
+        const keys = Array.from({ length: 12 }, (_, i) => `k${i}`)
+        const entries = keys.flatMap((key) => writers.filter(() => random(5)).map((from) => ({ from, key, timestamp: start + (random(20) - 10) * MINUTE + 30_000 + random(1000), tombstone: random(8) === 0 })))
+        const seen = Object.fromEntries(receivers.map((name) => [name, []]))
+        for (const to of receivers) for (const { from, key, ...reg } of shuffled(entries, random)) {
+          await sends(from, to, { [key]: { value: `${from} ${reg.timestamp}`, ...reg } })
+        }
+        for (const to of receivers) await sends('fay', to, { end: { value: 'end', timestamp: start } })
+        for (const to of receivers) await waitFor(async () => (await kind.keys(stores[to])).includes('end'), 'all entries')
+        const gone = [['bob'], ['dave'], ['bob', 'dave'], ['dave', 'bob']][random(4)]
+        for (const name of gone) stores.alice.revoke(peers[name].podId, kind.scopes).catch(() => {})
+        for (const to of receivers) for (const name of gone) await waitFor(() => !mayWrite(to, name), 'the revocations')
+        const expected = Object.fromEntries(keys.flatMap((key) => {
+          const of = entries.filter((one) => one.key === key).map((one) => ({ ...one, nodeId: peers[one.from].podId }))
+          const counting = of.filter(({ from, timestamp }) => !gone.includes(from) || timestamp <= start)
+          const [last] = (counting.length > 0 ? counting : of).sort((a, b) => b.timestamp - a.timestamp || (a.nodeId < b.nodeId ? 1 : -1))
+          return last && !last.tombstone ? [[key, `${last.from} ${last.timestamp}`]] : []
+        }).concat([['end', 'end']]).sort(([a], [b]) => (a < b ? -1 : 1)))
+        for (const to of receivers) await waitFor(async () => JSON.stringify(await kind.shown(stores[to])) === JSON.stringify(expected), `round ${round}: ${to} has ${JSON.stringify(expected)}`)
+      }
+    })
+
     it('whatever the order and the delays, all have what alice wrote last', async (t) => {
       const seed = Number(process.env.REVOKE_SEED ?? 1)
       for (let round = 0; round < Number(process.env.REVOKE_ROUNDS ?? 4); round += 1) {
@@ -248,6 +328,69 @@ for (const [name, kind] of Object.entries(KINDS)) {
     })
   })
 }
+
+describe('CloudStorage: a receiver that was restarted before the revocation', () => {
+  const kind = KINDS.CloudStorage
+
+  it("an admin's entry comes back, that of another writer only when that one sends it again", async (t) => {
+    const { bus, peers, stores, dbNames, sends, mayWrite, revoke, revoked } = await rig(t, kind, {}, { writers: ['bob', 'dave'] })
+    const daves = { k: { value: 'dave', timestamp: Date.now() } }
+    await kind.set(stores.alice, 'j', 'alice')
+    await sends('dave', 'carol', daves)
+    await waitFor(async () => String(await kind.keys(stores.carol)) === 'j,k', 'the first entries')
+    await sends('bob', 'carol', { j: { value: 'bob', timestamp: Date.now() + FAR }, k: { value: 'bob', timestamp: Date.now() + FAR } })
+    await waitFor(async () => Object.values(await kind.shown(stores.carol)).every((of) => of === 'bob'), "bob's entries")
+    await new Promise((r) => setTimeout(r, 300))
+    await stores.carol.close()
+    stores.carol = kind.open(bus.nodeFor(peers.carol), dbNames.carol)
+    assert.deepEqual(await kind.shown(stores.carol), { j: 'bob', k: 'bob' })
+    await waitFor(() => stores.carol.effectiveGrants().grants[peers.dave.podId], 'the grants')
+    revoke()
+    await waitFor(() => revoked('carol'), 'the revocation')
+    await waitFor(async () => (await kind.get(stores.carol, 'j')) === 'alice', "alice's entry")
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal((await kind.shown(stores.carol)).k, 'bob')
+    assert.ok(mayWrite('carol', 'dave'))
+    await sends('dave', 'carol', daves)
+    await waitFor(async () => (await kind.shown(stores.carol)).k === 'dave', "dave's entry")
+  })
+})
+
+describe('createBeatenEntries()', () => {
+  it('with the entries and then the revocations in any order, each receiver ends with the same one', () => {
+    const random = randomFrom(7)
+    const writers = ['a', 'b', 'c', 'd']
+    for (let round = 0; round < 500; round += 1) {
+      const now = Date.now()
+      const entries = writers.flatMap((nodeId) => Array.from({ length: random(3) }, () => ({ nodeId, timestamp: now + random(20) - 10 })))
+      const gone = writers.filter(() => random(3) === 0).map((id) => [id, now + random(20) - 10])
+      const ends = [1, 2, 3].map(() => {
+        const at = new Map()
+        const order = createEntryOrder({ revocations: { at: (id) => at.get(id), last: () => undefined } })
+        const beaten = createBeatenEntries(order, () => assert.fail('no room'))
+        let held
+        const state = () => new Map(held ? [['k', { state: () => held }]] : [])
+        for (const reg of shuffled(entries, random)) {
+          if (order.isNewer(reg, held)) { beaten.replace('k', reg, held); held = reg } else if (reg.nodeId !== held.nodeId) beaten.keep('k', reg)
+        }
+        for (const [id, time] of shuffled(gone, random)) {
+          at.set(id, time)
+          for (const [, reg] of beaten.review(state())) held = reg
+        }
+        return held && `${held.nodeId} ${held.timestamp}`
+      })
+      assert.equal(new Set(ends).size, 1, `round ${round}: ${ends.join(', ')}`)
+    }
+  })
+
+  it('tells of an entry that there is no room for', () => {
+    const full = []
+    const beaten = createBeatenEntries(createEntryOrder(), (from, key) => full.push([from, key]))
+    const value = 'x'.repeat(300_000)
+    for (const key of ['a', 'b', 'c', 'd']) beaten.keep(key, { nodeId: 'bob', timestamp: 1, value })
+    assert.deepEqual(full, [['bob', 'd']])
+  })
+})
 
 describe('CloudStorage: entries of a revoked peer, on a storage with several stores', () => {
   const kind = KINDS.CloudStorage

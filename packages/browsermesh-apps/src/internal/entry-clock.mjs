@@ -31,7 +31,7 @@ const isLost = (timestamp) => !Number.isSafeInteger(timestamp) || msUntilUsable(
 /**
  * @typedef {object} Revocations - `revocationsOf('write')` of `createGrantLogService()`'s API.
  * @property {(pubKey: string) => number|undefined} at - The time in the record that took the access of `pubKey` away; `undefined` if none did.
- * @property {() => number|undefined} last - The latest of these times.
+ * @property {() => number|undefined} last - The latest of these times that is not over the limit (`msUntilUsable()`).
  * @property {(cb: () => void) => (() => void)} onChange
  */
 
@@ -49,8 +49,8 @@ const isLost = (timestamp) => !Number.isSafeInteger(timestamp) || msUntilUsable(
  * The time of the revocation is in its signed record, so all peers that have
  * the record decide alike, whatever their own clocks say and whenever it came.
  * For that a write is later than every revocation known where it is made.
- * An entry that counts as older is not deleted: it stays until another comes.
- * If its writer is granted access again, it counts as before.
+ * An entry that counts as older is not deleted: it stays if there is no other.
+ * If its writer is granted access again, one that is held counts as before.
  *
  * @param {object} [opts]
  * @param {string} [opts.self] - The own identity: what was written here is not judged by a revocation.
@@ -67,6 +67,8 @@ export function createEntryOrder({ self, revocations } = {}) {
   }
 
   return {
+    countsLast,
+
     /** Does `a` replace `b`? */
     isNewer(a, b) {
       if (!b) return true

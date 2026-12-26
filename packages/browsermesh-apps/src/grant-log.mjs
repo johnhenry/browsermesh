@@ -290,6 +290,7 @@
  */
 
 import { encodeBase64url, decodeBase64url } from '@johnhenry/browsermesh-primitives'
+import { msUntilUsable } from './internal/entry-clock.mjs'
 import { LIST_PAGE_BYTES } from './internal/link-limits.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { guardVerifyMethod, isVerifyOrderError } from './internal/verify-order.mjs'
@@ -1327,13 +1328,17 @@ export class GrantLog {
     return this.#effective.revoked.get(pubKey)?.get(scopeFor(this.#resource, action))
   }
 
-  /** @param {string} action @returns {number|undefined} The latest `at` that `revokedAt()` gives for any peer. */
+  /**
+   * @param {string} action
+   * @returns {number|undefined} The latest `at` that `revokedAt()` gives for any peer, without those that are too far ahead: a
+   *   single one, for whatever name, would hide all others.
+   */
   lastRevokedAt(action) {
     const scope = scopeFor(this.#resource, action)
     let last
     for (const byScope of this.#effective.revoked.values()) {
       const at = byScope.get(scope)
-      if (Number.isFinite(at) && !(last >= at)) last = at
+      if (Number.isSafeInteger(at) && msUntilUsable(at) === 0 && !(last >= at)) last = at
     }
     return last
   }

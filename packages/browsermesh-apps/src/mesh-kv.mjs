@@ -139,6 +139,9 @@
  *     `'unauthorized'`, or `'timestamp-too-far-ahead'` for one that waits,
  *     see `internal/early-entries.mjs`), the exact security-relevant transition this
  *     file's ACL gate exists to enforce.
+ *   - `mesh-kv:entry-not-kept` `{storeId, from, key}` -- `from`'s entry lost
+ *     against one of another writer, and too much of `from` is kept already.
+ *     If that other writer is revoked, it does not come back by itself here.
  *   - `mesh-kv:watching` `{storeId, pubKey}` -- `api.watch()` started
  *     broadcasting this store's changes to `pubKey`.
  *   - `mesh-kv:unwatching` `{storeId, pubKey}` -- `api.unwatch()` stopped.
@@ -271,7 +274,8 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
 
       let closed = false
 
-      const { isNewer, nextTimestamp } = createEntryOrder({ self: peerNode.podId, revocations })
+      const order = createEntryOrder({ self: peerNode.podId, revocations })
+      const { isNewer, nextTimestamp } = order
 
       /**
        * Make a local write with a timestamp that is later than that of the
@@ -295,21 +299,24 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
         engine.get(docId).crdt = LWWMap.fromJSON({ entries })
       }
 
-      /** Entries that were kept: checked again as if they came now, since the access may have been revoked. */
-      function takeKept(from, entries) {
-        handleIncoming(from, { id: docId, type: 'lww-map', crdt: { entries }, version: {} }).catch((err) => {
-          log('mesh-kv:merge-failed', { storeId, from, error: err?.message || String(err) })
-        })
-      }
-
-      const beaten = createBeatenEntries()
+      // If there is no room for one, it comes again with the next change that its writer makes: that brings the whole store.
+      const beaten = createBeatenEntries(order, (from, key) => {
+        log('mesh-kv:entry-not-kept', { storeId, from, key })
+        ctx.emit('mesh-kv:entry-not-kept', { storeId, from, key })
+      })
       const unsubscribeRevocations = revocations?.onChange(() => {
         early.keepOnly((from) => ctx.registry.checkAccess(from, resource, 'write').allowed)
-        for (const [from, entries] of beaten.takeAll()) takeKept(from, entries)
+        const again = beaten.review(engine.get(docId).crdt.state())
+        if (again.length > 0) takeOver(Object.fromEntries(again))
       })
 
       const early = createEarlyEntries({
-        onDue: takeKept,
+        // Checked again as if they came now, since the access may have been revoked.
+        onDue: (from, entries) => {
+          handleIncoming(from, { id: docId, type: 'lww-map', crdt: { entries }, version: {} }).catch((err) => {
+            log('mesh-kv:merge-failed', { storeId, from, error: err?.message || String(err) })
+          })
+        },
         onEarly: (from, key, { timestamp }, kept) => {
           log('mesh-kv:entry-too-far-ahead', { storeId, key, from, timestamp, kept })
           ctx.emit('mesh-kv:write-rejected', { storeId, from, key, reason: 'timestamp-too-far-ahead' })
@@ -428,27 +435,27 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
         if (mergedKeys.length === 0) return
 
         const all = engine.get(docId).crdt.state()
-        const lost = []
         for (const key of mergedKeys) {
           const held = all.get(key)?.state()
           const reg = sanitizedEntries[key]
-          beaten.forget(fromPubKey, key) // this one is the later word of its writer
           if (isNewer(reg, held)) {
-            if (held && held.timestamp >= reg.timestamp) lost.push(key)
+            beaten.replace(key, reg, held)
             continue
           }
           delete sanitizedEntries[key]
-          // If there is no room, it comes again with the next change that its writer makes: that brings the whole store.
-          if (held.nodeId !== fromPubKey && held.nodeId !== peerNode.podId) beaten.keep(fromPubKey, key, reg)
+          // What was written here is not judged by a revocation, so nothing that it beats can count later.
+          if (held.nodeId !== fromPubKey && held.nodeId !== peerNode.podId) beaten.keep(key, reg)
         }
+        takeOver(sanitizedEntries, payload)
+      }
+
+      /** Put `entries` in the store, each one instead of the one held. */
+      function takeOver(entries, payload = { id: docId, type: 'lww-map', version: {} }) {
+        const all = engine.get(docId).crdt.state()
+        const lost = Object.keys(entries).filter((key) => all.get(key)?.state().timestamp >= entries[key].timestamp)
         if (lost.length > 0) forget(lost)
-
-        const sanitizedPayload = { ...payload, crdt: { entries: sanitizedEntries } }
-        engine.merge(docId, sanitizedPayload)
-
-        for (const key of Object.keys(sanitizedEntries)) {
-          emitEntryChange(key, Boolean(sanitizedEntries[key].tombstone), fromPubKey)
-        }
+        engine.merge(docId, { ...payload, crdt: { entries } })
+        for (const [key, { tombstone, nodeId }] of Object.entries(entries)) emitEntryChange(key, Boolean(tombstone), nodeId)
       }
 
       const api = {
