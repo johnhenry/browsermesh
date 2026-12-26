@@ -85,6 +85,8 @@
  *   node --import ./test/_setup-globals.mjs --test test/peer-files.test.mjs
  */
 
+import { remoteErrorText } from './internal/remote-error.mjs'
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -512,7 +514,7 @@ export class FileClient {
 
     // Check for errors
     if (payload.error) {
-      const err = new Error(payload.error)
+      const err = new Error(remoteErrorText(payload.error))
       err.code = 'FILE_REMOTE_ERROR'
       pending.reject(err)
       return

@@ -541,7 +541,7 @@ export class TerminalClient {
     this.#pendingRequests.delete(requestId)
 
     const result = {
-      output: output != null ? String(output) : '',
+      output: typeof output === 'object' && output !== null ? '' : String(output ?? ''),
       exitCode: exitCode ?? 0,
     }
     if (truncated) {

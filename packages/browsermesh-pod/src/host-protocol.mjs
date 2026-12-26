@@ -269,7 +269,9 @@ export class PodHostDriverError extends Error {
   static from(err) {
     if (err instanceof PodHostDriverError) return err
     const code = (err && typeof err.code === 'string' && err.code) || POD_HOST_ERROR.EINVAL
-    const message = (err && typeof err.message === 'string' && err.message) || String(err)
+    let message = err && typeof err.message === 'string' && err.message
+    // A host can send anything, and String({ toString: null }) throws: the caller would then never get its error.
+    try { message ||= String(err) } catch { message = 'unknown error' }
     return new PodHostDriverError(code, message, err && err.details ? err.details : null)
   }
 }

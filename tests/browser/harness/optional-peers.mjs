@@ -264,7 +264,10 @@ export const cloudPeer = {
     await store.grant(remote, ['read', 'list', 'write'])
     if (replica) await store.designateReplica(remote)
   },
-  async put(bucket, size) { return (await this.stores.get(bucket).put('k', pattern(size))).durability },
+  async put(bucket, size) {
+    const { durability, reason } = await this.stores.get(bucket).put('k', pattern(size))
+    return { durability, reason }
+  },
   async same(bucket, size) {
     const got = await this.stores.get(bucket).get('k')
     const want = pattern(size)

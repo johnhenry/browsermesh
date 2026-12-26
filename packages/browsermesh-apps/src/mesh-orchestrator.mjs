@@ -130,6 +130,7 @@
 
 import { MeshOrchestrator } from './orchestrator.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 /** Shared envelope `type` for both orchestrator request/response directions (tagged by `kind`), mirroring `mesh-compute.mjs`'s `'mesh-compute'` shape. */
 const DEFAULT_ORCHESTRATOR_ENVELOPE_TYPE = 'mesh-orchestrator'
@@ -277,7 +278,7 @@ export function createOrchestratorService({
         pendingDispatches.delete(msg.requestId)
         clearTimeout(pending.timer)
         if (msg.error) {
-          pending.reject(new Error(msg.error))
+          pending.reject(new Error(remoteErrorText(msg.error)))
         } else {
           pending.resolve(msg.result)
         }

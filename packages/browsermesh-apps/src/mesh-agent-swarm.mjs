@@ -147,6 +147,7 @@
 
 import { AgentSwarmCoordinator } from './peer-agent-swarm.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 /** Shared envelope `type` for both request/response directions (tagged by `kind`), mirroring `mesh-compute.mjs`'s `'mesh-compute'` shape. */
 const DEFAULT_AGENT_SWARM_ENVELOPE_TYPE = 'mesh-agent-swarm'
@@ -295,7 +296,7 @@ export function createAgentSwarmService({
         pendingDispatches.delete(msg.requestId)
         clearTimeout(pending.timer)
         if (msg.error) {
-          pending.reject(new Error(msg.error))
+          pending.reject(new Error(remoteErrorText(msg.error)))
         } else {
           pending.resolve(msg.result)
         }

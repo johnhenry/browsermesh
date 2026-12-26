@@ -68,7 +68,7 @@ const SPEC = (name) => ({ name, lane: POD_LANE.NODE, run: { kind: 'command', ref
 const denied = (err) => err.code === POD_HOST_ERROR.EACCES
 
 describe('hosted pod tenancy within one resource', () => {
-  let host; let bob; let carol; let driver; let bobClient; let carolClient; let auditEntries; let carolEvents
+  let host; let bob; let carol; let driver; let bobClient; let carolClient; let auditEntries; let carolEvents; let hostNode; let emitDriverEvent
 
   beforeEach(async () => {
     host = await createPeer('host')
@@ -77,7 +77,10 @@ describe('hosted pod tenancy within one resource', () => {
     const nodes = wireMesh([host, bob, carol])
     driver = new InMemoryPodHostDriver({ lane: POD_LANE.NODE })
     auditEntries = []
-    attachService(nodes.get(host.podId), undefined, createPodHostService({
+    hostNode = nodes.get(host.podId)
+    const { onEvent } = driver
+    driver.onEvent = (fn) => { emitDriverEvent = fn; return onEvent.call(driver, fn) }
+    attachService(hostNode, undefined, createPodHostService({
       driver,
       auditChain: { async append(author, operation, data) { auditEntries.push({ operation, data }) } },
     }))
@@ -118,6 +121,260 @@ describe('hosted pod tenancy within one resource', () => {
     await bobClient.drain(host.podId, 'mine')
     await new Promise((resolve) => setImmediate(resolve))
     assert.deepEqual(carolEvents, [], 'carol is told nothing about a pod she does not own')
+  })
+
+  describe('events of a pod go only to those who may use it', () => {
+    /** Bob's pod says something, and carol gets `carolEvents`. */
+    const bobRuns = async () => {
+      carolEvents.length = 0
+      await bobClient.exec(host.podId, 'mine', ['echo', 'secret-of-bob'])
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+
+    it('not to a requester that asked for the name before there was a pod', async () => {
+      await assert.rejects(() => carolClient.send(host.podId, 'mine', {}))
+      await assert.rejects(() => carolClient.status(host.podId, 'mine'))
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      assert.deepEqual(carolEvents, [])
+      await bobRuns()
+      assert.deepEqual(carolEvents, [])
+    })
+
+    it('not to a requester whose spawn was refused because the name is taken', async () => {
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      await assert.rejects(() => carolClient.spawn(host.podId, SPEC('mine')))
+      await bobRuns()
+      assert.deepEqual(carolEvents, [])
+      assert.equal((await bobClient.status(host.podId, 'mine')).spec.env.TOKEN, 'secret', 'bob still owns it')
+    })
+
+    it('not to the owner of an earlier pod of that name, which may not use the new one while it starts either', async () => {
+      await carolClient.spawn(host.podId, SPEC('mine'))
+      await carolClient.drain(host.podId, 'mine')
+      await new Promise((resolve) => setImmediate(resolve))
+      carolEvents.length = 0
+      const { spawn } = driver
+      let sending
+      driver.spawn = async (...args) => {
+        const result = await spawn.apply(driver, args)
+        sending = carolClient.send(host.podId, 'mine', { hi: 1 }).then(() => 'sent', (err) => err.code)
+        await sending
+        return result
+      }
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      assert.equal(await sending, POD_HOST_ERROR.EACCES)
+      await bobRuns()
+      assert.deepEqual(carolEvents, [])
+    })
+
+    it('not after the grants are gone, neither those on the host nor the one on the pod', async () => {
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      host.registry.grantCapabilities(carol.podId, [`${RESOURCE}/mine:send`])
+      await carolClient.send(host.podId, 'mine', {})
+      await bobRuns()
+      assert.ok(carolEvents.length > 0, 'with a grant on the pod she is told')
+
+      host.registry.revokeCapabilities(carol.podId, [`${RESOURCE}/mine:send`])
+      await bobRuns()
+      assert.deepEqual(carolEvents, [])
+
+      const bobEvents = []
+      bobClient.onEvent((_host, event) => bobEvents.push(event))
+      await driver.exec('mine', ['true'])
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.ok(bobEvents.length > 0)
+      host.registry.revokeCapabilities(bob.podId, ALL_SCOPES)
+      bobEvents.length = 0
+      await driver.exec('mine', ['true'])
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(bobEvents, [])
+    })
+
+    it('all of them to the spawner, from the start', async () => {
+      const bobEvents = []
+      bobClient.onEvent((_host, event) => bobEvents.push(event.data.to ?? event.kind))
+      await bobClient.spawn(host.podId, SPEC('mine'))
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(bobEvents.slice(0, 2), ['booting', 'registered'])
+    })
+  })
+
+  it('of two spawns of one name at the same time one is refused, and has no part in the pod of the other', async () => {
+    const { spawn, status } = driver
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    driver.status = async (name) => { await sleep(5); return status.call(driver, name) }
+    driver.spawn = async (...args) => { const result = await spawn.apply(driver, args); await sleep(30); return result }
+    const use = (client) => client.exec(host.podId, 'mine', ['true']).then(() => 'ran', (err) => err.code)
+    const outcome = (promise) => promise.then(() => 'spawned', (err) => err.code)
+    const carolSpawns = outcome(carolClient.spawn(host.podId, SPEC('mine')))
+    await sleep(1)
+    const bobSpawns = outcome(bobClient.spawn(host.podId, SPEC('mine')))
+    await sleep(15)
+    const seen = await bobClient.status(host.podId, 'mine')
+    assert.notEqual(seen.spec.env.TOKEN, 'secret')
+    assert.equal(await use(bobClient), POD_HOST_ERROR.EACCES)
+    assert.equal(await use(carolClient), 'ran')
+    assert.deepEqual([await carolSpawns, await bobSpawns], ['spawned', POD_HOST_ERROR.EEXIST])
+    assert.equal((await carolClient.status(host.podId, 'mine')).spec.env.TOKEN, 'secret')
+  })
+
+  describe('a name that is used again: its earlier pod is shown to nobody else', () => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const specOf = (token) => ({ ...SPEC('mine'), env: { TOKEN: token }, run: { ...SPEC('mine').run, input: { of: token } } })
+    const code = (promise) => promise.then(() => 'ok', (err) => err.code)
+    /** What bob reads of carol's pod while `pending` is not settled. */
+    async function bobReads(pending) {
+      let done = false
+      pending.finally(() => { done = true })
+      const seen = []
+      while (!done) {
+        for (const status of [await bobClient.status(host.podId, 'mine'), ...await bobClient.list(host.podId)]) seen.push(status)
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      return seen
+    }
+    const ofCarol = (seen) => seen.filter(({ spec }) => JSON.stringify(spec).includes('of-carol'))
+
+    for (const [name, lane, result] of [['starts', POD_LANE.NODE, 'ok'], ['is refused by the driver', POD_LANE.ISOLATE, POD_HOST_ERROR.ELANE]]) {
+      it(`while the new pod ${name}`, async () => {
+        await carolClient.spawn(host.podId, specOf('of-carol'))
+        await carolClient.drain(host.podId, 'mine')
+        const { spawn } = driver
+        driver.spawn = async (...args) => { await sleep(20); return spawn.apply(driver, args) }
+        const spawning = code(bobClient.spawn(host.podId, { ...specOf('of-bob'), lane }))
+        const seen = await bobReads(spawning)
+        assert.equal(await spawning, result)
+        assert.ok(seen.some(({ state }) => state === 'gone'), 'he saw what was left')
+        assert.deepEqual(ofCarol(seen), [])
+        if (result === 'ok') assert.equal((await bobClient.status(host.podId, 'mine')).spec.env.TOKEN, 'of-bob')
+      })
+    }
+
+    it('nor used, nor its last lines sent', async () => {
+      await carolClient.spawn(host.podId, specOf('of-carol'))
+      await carolClient.drain(host.podId, 'mine')
+      const bobEvents = []
+      bobClient.onEvent((_host, event) => bobEvents.push(event))
+      const { spawn } = driver
+      driver.spawn = async (...args) => {
+        for (const verb of ['drain', 'snapshot', 'restore']) assert.equal(await code(bobClient[verb](host.podId, 'mine')), POD_HOST_ERROR.EBUSY)
+        emitDriverEvent({ kind: 'log', data: { name: 'mine', chunk: 'late line of carol' }, ts: 0 })
+        return spawn.apply(driver, args)
+      }
+      await bobClient.spawn(host.podId, specOf('of-bob'))
+      await bobClient.exec(host.podId, 'mine', ['line', 'of', 'bob'])
+      await sleep(5)
+      assert.ok(bobEvents.some(({ data }) => data.chunk === 'line of bob'))
+      assert.ok(!bobEvents.some(({ data }) => data.chunk === 'late line of carol'))
+    })
+
+    it('when it changes hands twice while the driver answers one status()', async () => {
+      await bobClient.spawn(host.podId, specOf('of-bob'))
+      const { status, list } = driver
+      let release
+      const held = new Promise((resolve) => { release = resolve })
+      let first = true
+      driver.status = async (name) => {
+        if (!first) return status.call(driver, name)
+        first = false
+        await held // carol has it by then
+        const answer = await status.call(driver, name)
+        await bobAgain
+        return answer
+      }
+      driver.list = async () => { await held; const answer = await list.call(driver); await bobAgain; return answer }
+      let bobHasIt
+      const bobAgain = new Promise((resolve) => { bobHasIt = resolve })
+      const asked = [bobClient.status(host.podId, 'mine'), bobClient.list(host.podId)]
+      await sleep(5)
+      await bobClient.drain(host.podId, 'mine')
+      await carolClient.spawn(host.podId, specOf('of-carol'))
+      release()
+      await sleep(5)
+      await carolClient.drain(host.podId, 'mine')
+      await bobClient.spawn(host.podId, specOf('of-bob'))
+      bobHasIt()
+      const seen = (await Promise.all(asked)).flat()
+      assert.equal(seen.length, 2)
+      assert.ok(seen.every(({ spec }) => spec.env.TOKEN === '[redacted]' && spec.run.input === '[redacted]'), JSON.stringify(seen))
+    })
+
+    it('when the earlier pod goes while the driver is asked about the name', async () => {
+      await bobClient.spawn(host.podId, specOf('of-bob'))
+      const { status, spawn } = driver
+      driver.status = async (name) => {
+        driver.status = status
+        const answer = await status.call(driver, name)
+        await sleep(10)
+        return answer
+      }
+      let bobMay
+      driver.spawn = async (...args) => {
+        const result = await spawn.apply(driver, args)
+        bobMay = await code(bobClient.exec(host.podId, 'mine', ['true']))
+        return result
+      }
+      const spawning = code(carolClient.spawn(host.podId, specOf('of-carol')))
+      await sleep(2)
+      await bobClient.drain(host.podId, 'mine')
+      assert.equal(await spawning, POD_HOST_ERROR.EEXIST)
+      assert.equal(await code(carolClient.spawn(host.podId, specOf('of-carol'))), 'ok')
+      assert.equal(bobMay, POD_HOST_ERROR.EACCES)
+    })
+
+    it('a request for a name that somebody takes while the driver is asked about it', async () => {
+      const { status } = driver
+      driver.status = async (name) => {
+        driver.status = status
+        await sleep(10)
+        throw Object.assign(new Error(name), { code: POD_HOST_ERROR.ENOENT })
+      }
+      const running = code(carolClient.exec(host.podId, 'mine', ['true']))
+      await sleep(2)
+      await bobClient.spawn(host.podId, specOf('of-bob'))
+      assert.equal(await running, POD_HOST_ERROR.EACCES)
+    })
+  })
+
+  it('a driver that cannot say whether there is a pod opens nothing', async () => {
+    await driver.spawn(SPEC('surviving'))
+    const { status } = driver
+    const failOnce = () => {
+      driver.status = async () => {
+        driver.status = status
+        throw Object.assign(new Error('io'), { code: 'EIO' })
+      }
+    }
+    failOnce()
+    await assert.rejects(() => carolClient.exec(host.podId, 'surviving', ['true']))
+    await assert.rejects(() => carolClient.exec(host.podId, 'surviving', ['true']), denied)
+    failOnce()
+    await assert.rejects(() => carolClient.spawn(host.podId, SPEC('surviving')))
+    await assert.rejects(() => carolClient.exec(host.podId, 'surviving', ['true']), denied)
+  })
+
+  it('a driver that does not answer holds the name for a few seconds only', { timeout: 15_000 }, async (t) => {
+    const { status } = driver
+    driver.status = () => new Promise(() => {})
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const first = carolClient.spawn(host.podId, SPEC('mine')).then(() => 'spawned', (err) => err.code)
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve))
+    t.mock.timers.tick(5_000)
+    assert.equal(await first, POD_HOST_ERROR.ETIMEDOUT)
+    t.mock.timers.reset()
+    driver.status = status
+    await bobClient.spawn(host.podId, SPEC('mine'))
+  })
+
+  it('statusTimeoutMs sets how long that is', async () => {
+    for (const statusTimeoutMs of [0, -1, NaN, null]) assert.throws(() => createPodHostService({ driver, statusTimeoutMs }), /statusTimeoutMs/)
+    const { status } = driver
+    const slow = async (...args) => { await new Promise((resolve) => setTimeout(resolve, 50)); return status.apply(driver, args) }
+    for (const [statusTimeoutMs, result] of [[10, POD_HOST_ERROR.ETIMEDOUT], [Infinity, 'spawned']]) {
+      const { api } = attachService(hostNode, undefined, createPodHostService({ driver, statusTimeoutMs }))
+      driver.status = slow
+      assert.equal(await api.dispatch(bob.podId, 'spawn', SPEC(`p-${statusTimeoutMs}`)).then(() => 'spawned', (err) => err.code), result)
+    }
   })
 
   it('a refusal is audited as denied and says whose pod it is not', async () => {
