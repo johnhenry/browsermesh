@@ -201,7 +201,8 @@
  * effective scopes for that `pubKey` on this resource; `added`/`removed` are
  * arrays of the scopes that actually changed), and `overridden`: for each
  * scope that was revoked with `revoke()` here and that a newer grant has
- * brought back, `{scope, by}`, `by` being who signed that grant. This reuses the diff
+ * brought back, `{scope, by}`, `by` being who signed that grant; and `ignored`,
+ * the scopes that are back as that `revoke()` does not count. This reuses the diff
  * `#replay()` already computes for `PeerRegistry` -- no extra pass over the
  * log. Phase E's key-distribution service uses `before.size === 0 &&
  * after.size > 0` to detect "this pubKey just gained SOME capability on this
@@ -287,6 +288,10 @@
  *     the revocation or not, the records do not say. If it should hold, call
  *     `revoke()` again. Only for what was revoked since this log was opened,
  *     and once for each `revoke()`.
+ *   - `grant-log:revocation-ignored` `{resource, pubKey, scopes}` -- a
+ *     `revoke()` made here does not count, as it turned out that this one was
+ *     no admin any more, so `pubKey` has `scopes` again. An admin has to
+ *     revoke them. With the same limits.
  *   - `grant-log:revocations-confirmed` `{resource, by}` -- the peer `by` has
  *     confirmed every revocation held here.
  *
@@ -507,8 +512,8 @@ export class GrantLog {
   /** @type {Set<string>} `keyOf()` of every revocation held. */
   #revoked = new Set()
 
-  /** What was revoked with `revoke()` here, until it is granted here or `#replay()` has told that a newer grant came. @type {Set<string>} */
-  #revokedHere = new Set()
+  /** The revocations made with `revoke()` here, until the same is granted here or `#replay()` has told that one does not hold. @type {Map<string, object>} */
+  #revokedHere = new Map()
 
   /** Counts the replays, for a caller that keeps something made from the log. */
   #version = 0
@@ -527,8 +532,8 @@ export class GrantLog {
   /** @type {Set<string>} The last transfers that were given up for others, `sender id`: what still comes of them is refused. */
   #givenUp = new Set()
 
-  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>}} Last replayed snapshot. */
-  #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set(), revoked: new Map() }
+  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>}} Last replayed snapshot. */
+  #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set(), revoked: new Map(), last: new Map() }
 
   /** @type {string|null} The only identity whose bootstrap counts, once known -- see "Founder" in the module doc comment. */
   #founder = null
@@ -813,25 +818,32 @@ export class GrantLog {
     }
     for (const record of records) {
       this.#addLocal(record)
-      if (action === 'revoke') this.#revokedHere.add(keyOf(record))
+      if (action === 'revoke') this.#revokedHere.set(keyOf(record), record)
       else this.#revokedHere.delete(keyOf(record))
     }
     await this.#replay()
   }
 
-  /** The scopes of `added` that were revoked here, and who granted them since. */
-  #takeOverridden(pubKey, added, everAdmins) {
+  /**
+   * The scopes of `added` that were revoked here: `overridden` by a grant that is newer, or the revocation is `ignored`, as this
+   * one was no admin any more.
+   * @param {string} pubKey
+   * @param {string[]} added
+   * @param {Map<string, object>|undefined} last - The record that counts, by scope.
+   */
+  #takeRevoked(pubKey, added, last) {
     const overridden = []
+    const ignored = []
     for (const scope of added) {
-      if (!this.#revokedHere.delete(keyOf({ pubKey, scope }))) continue
-      let last = null
-      for (const { record } of this.#records.values()) {
-        if (record.pubKey !== pubKey || record.scope !== scope || record.action !== 'grant' || !everAdmins.has(record.signedBy)) continue
-        if (!last || GrantLog.#compareRecords(record, last) > 0) last = record
-      }
-      overridden.push({ scope, by: last?.signedBy ?? null })
+      const key = keyOf({ pubKey, scope })
+      const mine = this.#revokedHere.get(key)
+      if (!mine) continue
+      this.#revokedHere.delete(key)
+      const grant = last.get(scope)
+      if (GrantLog.#compareRecords(grant, mine) > 0) overridden.push({ scope, by: grant.signedBy })
+      else ignored.push(scope)
     }
-    return overridden
+    return { overridden, ignored }
   }
 
   /**
@@ -1214,7 +1226,7 @@ export class GrantLog {
   /**
    * What is in effect: what the vouched records grant, without what the
    * records held altogether take away (see "Pages" in the module doc comment).
-   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>}}
+   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>}}
    */
   #computeEffective() {
     const none = new Map()
@@ -1227,7 +1239,7 @@ export class GrantLog {
       if (both.size > 0) grants.set(pubKey, both)
     }
     const admins = new Set([...granted.admins].filter((admin) => known.admins.has(admin)))
-    return { admins, grants, founder: granted.founder, everAdmins: known.everAdmins, revoked: known.revoked }
+    return { admins, grants, founder: granted.founder, everAdmins: known.everAdmins, revoked: known.revoked, last: granted.last }
   }
 
   /**
@@ -1237,9 +1249,10 @@ export class GrantLog {
    * admin at some point of the order. `revoked`: since when a scope is
    * revoked, by its pubKey (the first revocation after the last grant);
    * `-Infinity` if it was only ever granted by somebody who may not grant it.
+   * `last`: the record that counts, by pubKey and scope.
    *
    * @param {object[]} records
-   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>}}
+   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>}}
    */
   #compute(records) {
     records.sort(GrantLog.#compareRecords)
@@ -1248,7 +1261,7 @@ export class GrantLog {
     const adminSet = new Set()
     const everAdmins = new Set()
     let founder = null
-    /** @type {Map<string, Map<string, 'grant'|'revoke'>>} pubKey -> scope -> last action */
+    /** @type {Map<string, Map<string, object>>} pubKey -> scope -> last record */
     const perPubKeyScope = new Map()
     /** @type {Map<string, Map<string, number>>} */
     const revoked = new Map()
@@ -1272,8 +1285,8 @@ export class GrantLog {
         perPubKeyScope.set(pubKey, byScope)
       }
       if (action === 'grant') revokedOf(pubKey).delete(scope)
-      else if (byScope.get(scope) !== 'revoke') revokedOf(pubKey).set(scope, record.at)
-      byScope.set(scope, action)
+      else if (byScope.get(scope)?.action !== 'revoke') revokedOf(pubKey).set(scope, record.at)
+      byScope.set(scope, record)
 
       if (isAdminScope) {
         if (action === 'grant') {
@@ -1286,13 +1299,13 @@ export class GrantLog {
     const grants = new Map()
     for (const [pubKey, byScope] of perPubKeyScope) {
       const active = new Set()
-      for (const [scope, action] of byScope) {
+      for (const [scope, { action }] of byScope) {
         if (action === 'grant') active.add(scope)
       }
       if (active.size > 0) grants.set(pubKey, active)
     }
 
-    return { admins: adminSet, grants, founder, everAdmins, revoked }
+    return { admins: adminSet, grants, founder, everAdmins, revoked, last: perPubKeyScope }
   }
 
   /**
@@ -1326,9 +1339,9 @@ export class GrantLog {
       if (grantable.length > 0) this.#registry.grantCapabilities(pubKey, grantable)
       if (removed.length > 0) this.#registry.revokeCapabilities(pubKey, removed)
 
-      const overridden = this.#takeOverridden(pubKey, added, next.everAdmins)
+      const { overridden, ignored } = this.#takeRevoked(pubKey, added, next.last.get(pubKey))
       if ((added.length > 0 || removed.length > 0) && this.#onGrantChange) {
-        this.#onGrantChange({ pubKey, before, after, added, removed, overridden })
+        this.#onGrantChange({ pubKey, before, after, added, removed, overridden, ignored })
       }
     }
 
@@ -1574,7 +1587,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         // publishing this file's own curated ctx.emit() vocabulary -- see
         // module doc comment's "Observability events" section.
         onGrantChange(change) {
-          const { pubKey, added, removed, overridden } = change
+          const { pubKey, added, removed, overridden, ignored } = change
           if (added.length > 0) {
             ctx.emit('grant-log:grant-applied', { resource, pubKey, added })
             if (added.includes(grantLog.adminScope)) {
@@ -1586,6 +1599,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
               resource, pubKey, scopes: overridden.map(({ scope }) => scope), by: [...new Set(overridden.map(({ by }) => by))],
             })
           }
+          if (ignored.length > 0) ctx.emit('grant-log:revocation-ignored', { resource, pubKey, scopes: ignored })
           if (removed.length > 0) {
             ctx.emit('grant-log:revoke-applied', { resource, pubKey, removed })
             if (removed.includes(grantLog.adminScope)) {

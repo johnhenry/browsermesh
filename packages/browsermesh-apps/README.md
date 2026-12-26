@@ -891,8 +891,16 @@ again. The event `cloud-storage:revocation-overridden` (`{ bucket, pubKey,
 scopes, by }`) or `mesh-kv:revocation-overridden` (`{ storeId, pubKey, scopes,
 by }`) then tells the admin that revoked; the grant may also be one that was made
 on purpose after the revocation. If the revocation should hold, call `revoke()`
-again. If the clocks of the admins may differ and nobody listens for the event,
-call `revoke()` again when the admins are connected.
+again. The event comes once for each `revoke()`, and only for what was revoked
+since the store was opened: after a reload nobody is told. So if the clocks of
+the admins may differ, do not rely on the event alone, and call `revoke()` again
+when the admins are connected.
+
+If the admin that revoked had itself been removed by another admin and did not
+know yet, its revocation does not count at all. It is told with
+`cloud-storage:revocation-ignored` (`{ bucket, pubKey, scopes }`) or
+`mesh-kv:revocation-ignored` (`{ storeId, pubKey, scopes }`), with the same limits.
+An admin has to revoke then.
 
 A removed admin may still be able to let somebody in. If you no longer trust an
 admin, make a new bucket.
