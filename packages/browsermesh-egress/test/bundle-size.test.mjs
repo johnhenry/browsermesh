@@ -12,8 +12,12 @@ import path from 'node:path'
 import { build } from 'esbuild'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-/** The limit for the browser entry: about 12% over what it measured. A change that needs more says so here. */
-const BROWSER_ENTRY_MAX_BYTES = 300_000
+/**
+ * The limit for the browser entry. A change that needs more says so here.
+ * 300,000 at first, about 12% over what it measured. 310,000 since #635: fixes in the transport had brought it to 299,854, and no
+ * module came in that a page does not need (the next test).
+ */
+const BROWSER_ENTRY_MAX_BYTES = 310_000
 
 async function bundle(contents) {
   const result = await build({

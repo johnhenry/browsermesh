@@ -331,17 +331,12 @@ describeIfReal('WebRTC against real peers', () => {
       assert.equal(peers.bob.isOpen, false)
       assert.equal(peers.bob.state, 'closed')
 
-      // 'No peer connection' is how this class reports a released #pc; any
+      // 'no peer connection' is how this class reports a released #pc; any
       // other outcome means the underlying connection is still held.
-      assert.throws(
-        () => peers.bob.addIceCandidate({ candidate: '' }),
-        /No peer connection/,
-        'the remote-initiated close must release our own RTCPeerConnection',
-      )
-      assert.throws(
-        () => peers.alice.addIceCandidate({ candidate: '' }),
-        /No peer connection/,
-      )
+      await assert.rejects(peers.bob.getConnectionStats(), /no peer connection/, 'the remote-initiated close must release our own RTCPeerConnection')
+      await assert.rejects(peers.alice.getConnectionStats(), /no peer connection/)
+      // One that was on its way is ignored.
+      assert.equal(await peers.bob.addIceCandidate({ candidate: '' }), false)
     } finally {
       peers.alice.close(); peers.bob.close()
     }
