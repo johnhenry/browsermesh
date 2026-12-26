@@ -173,7 +173,8 @@ key, which must hash to `remotePodId`, the pod id claimed in signalling.
 - A peer that sends no proof is closed after `bindingTimeoutMs` (default
   10000). With `requirePeerBinding: false` such a peer (an older build) is
   accepted unbound (`bound` stays false), while a proof that fails is still
-  fatal.
+  fatal. A peer that has proven its key once has to do so on every connection
+  that replaces the one it was proven on, also with this option.
 - The proof is about one connection. A renegotiation (an ICE restart, a new
   track, in either direction) must name the same DTLS fingerprints as the
   peer's description the connection was set up with, signed or not. One that

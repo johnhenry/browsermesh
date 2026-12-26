@@ -637,7 +637,8 @@ describe('signed session descriptions: WebRTCPeerConnection', () => {
       const answer = await b.handleOffer(offer)
       assert.deepEqual(Object.keys(answer).sort(), ['sdp', 'type'])
       const closedB = new Promise((resolve) => b.onStateChange((s) => s === 'closed' && resolve()))
-      await a.handleAnswer(answer)
+      // The mock opens the channels at once, so `a` may have refused and closed before this returns.
+      await a.handleAnswer(answer).catch((e) => assert.equal(e.message, 'Connection is closed'))
       await closedB
       assert.equal(b.bindingFailure, 'no-fingerprint')
       a.close(); b.close()
@@ -1049,5 +1050,57 @@ describe('identity binding: a connection that changes', () => {
       release()
       first.close(); second.close(); b.close()
     }
+  })
+
+  for (const waits of ['setRemoteDescription', 'createAnswer', 'setLocalDescription', 'addIceCandidate']) {
+    it(`the same in a browser, where ${waits}() never settles once its connection is closed`, async () => {
+      const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+      const mk = () => new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+      const [first, second] = [mk(), mk()]
+      const b = new WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+      const [one, two] = [await first.createOffer(), await second.createOffer()]
+      const real = FakePC.prototype[waits]
+      let calls = 0
+      FakePC.prototype[waits] = function (...args) { return ++calls === 1 ? new Promise(() => {}) : real?.apply(this, args) }
+      try {
+        const slow = b.handleOffer(one)
+        slow.catch(() => {})
+        if (waits === 'addIceCandidate') b.addIceCandidate({ candidate: 'candidate:1', sdpMid: '0' }) // held until the offer is applied
+        await until(() => calls)
+        const answer = await b.handleOffer(two)
+        await assert.rejects(slow, (e) => e.superseded === true)
+        await second.handleAnswer(answer)
+        await until(() => second.isOpen && b.isOpen)
+
+        // and when it is closed instead
+        calls = 0
+        const third = new WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+        const closed = third.handleOffer(one)
+        closed.catch(() => {})
+        if (waits === 'addIceCandidate') third.addIceCandidate({ candidate: 'candidate:1', sdpMid: '0' })
+        await until(() => calls)
+        third.close()
+        await assert.rejects(closed, /Connection is closed/)
+      } finally {
+        if (real) FakePC.prototype[waits] = real
+        else delete FakePC.prototype[waits]
+        first.close(); second.close(); b.close()
+      }
+    })
+  }
+
+  it('requirePeerBinding: false: what replaces a proven connection has to be proven too', async () => {
+    const p = await boundPair({ older: true, opts: { requirePeerBinding: false, bindingTimeoutMs: 100 } })
+    await until(() => p.a.bound && p.b.bound) // 'connected' does not wait for the proof with this option
+    const x = await another()
+    await x.pc.setRemoteDescription(await p.b.handleOffer(x.offer))
+    await turns()
+    x.channel.send(JSON.stringify({ from: 'another' }))
+    await turns()
+    assert.deepEqual([p.b.bound, p.b.isOpen, p.events.msgB], [false, false, []])
+    assert.throws(() => p.b.send({ to: 'another' }), /not verified/)
+    await until(() => p.b.state === 'closed')
+    assert.equal(p.b.bindingFailure, 'timeout')
+    p.a.close()
   })
 })

@@ -510,10 +510,8 @@ export class WebRTCPeerConnection {
     this.#bulkChannel = pc.createDataChannel(BULK_CHANNEL_LABEL, BULK_CHANNEL_OPTIONS)
     this.#setupDataChannel(this.#bulkChannel, 'bulk')
 
-    const offer = await pc.createOffer()
-    this.#ensureCurrent(pc)
-    await pc.setLocalDescription(offer)
-    this.#ensureCurrent(pc)
+    const offer = await this.#step(pc, () => pc.createOffer())
+    await this.#step(pc, () => pc.setLocalDescription(offer))
     this.#offerSdp = offer.sdp
     this.#sentOfferSdp = offer.sdp
     const auth = await this.#signOutgoing('offer', offer.sdp)
@@ -595,13 +593,10 @@ export class WebRTCPeerConnection {
       // already has. Data keeps flowing over the old path until the new one
       // is nominated -- that is what makes an ICE restart a repair rather
       // than a reconnection.
-      await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp })
-      this.#ensureCurrent(pc)
+      await this.#step(pc, () => pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp }))
       await this.#flushPendingCandidates()
-      const answer = await pc.createAnswer()
-      this.#ensureCurrent(pc)
-      await pc.setLocalDescription(answer)
-      this.#ensureCurrent(pc)
+      const answer = await this.#step(pc, () => pc.createAnswer())
+      await this.#step(pc, () => pc.setLocalDescription(answer))
       this.#log(`Created renegotiation answer for ${this.#remotePodId}`)
       return { type: 'answer', sdp: answer.sdp, renegotiation: true, ...(await this.#signOutgoing('answer', answer.sdp, offer.sdp)) }
     }
@@ -642,13 +637,10 @@ export class WebRTCPeerConnection {
       }
     }
 
-    await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp })
-    this.#ensureCurrent(pc)
+    await this.#step(pc, () => pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp }))
     await this.#flushPendingCandidates()
-    const answer = await pc.createAnswer()
-    this.#ensureCurrent(pc)
-    await pc.setLocalDescription(answer)
-    this.#ensureCurrent(pc)
+    const answer = await this.#step(pc, () => pc.createAnswer())
+    await this.#step(pc, () => pc.setLocalDescription(answer))
     this.#offerSdp = offer.sdp
     this.#answerSdp = answer.sdp
     this.#maybeStartBinding()
@@ -674,8 +666,7 @@ export class WebRTCPeerConnection {
     await this.#checkIncoming('answer', answer, this.#sentOfferSdp)
     this.#ensureCurrent(pc)
     if (this.#peerSdp()) this.#ensureSameCertificate('answer', answer.sdp)
-    await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp })
-    this.#ensureCurrent(pc)
+    await this.#step(pc, () => pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp }))
     // The answerer of this connection gets one too, to a renegotiation it asked for: the binding is over the first two.
     if (this.#role !== 'answerer') this.#answerSdp = answer.sdp
     this.#maybeStartBinding()
@@ -979,10 +970,8 @@ export class WebRTCPeerConnection {
       return null
     }
 
-    const offer = await pc.createOffer({ iceRestart: true })
-    this.#ensureCurrent(pc)
-    await pc.setLocalDescription(offer)
-    this.#ensureCurrent(pc)
+    const offer = await this.#step(pc, () => pc.createOffer({ iceRestart: true }))
+    await this.#step(pc, () => pc.setLocalDescription(offer))
     this.#sentOfferSdp = offer.sdp
     const auth = await this.#signOutgoing('offer', offer.sdp)
     this.#log(`ICE restart offer created for ${this.#remotePodId}`)
@@ -1085,6 +1074,7 @@ export class WebRTCPeerConnection {
         if (local) closePeerConnection(pc)
         else try { pc.close() } catch (e) { silentCatch('webrtc', 'this', e) }
         this.#pc = null
+        for (const stop of this.#steps) stop()
       }
     } finally {
       this.#closing = false
@@ -1121,6 +1111,32 @@ export class WebRTCPeerConnection {
     if (this.#pc === pc) return
     this.#ensureNotClosed()
     throw Object.assign(new Error('Superseded: another offer replaced this connection'), { superseded: true })
+  }
+
+  /** @type {Set<() => void>} What waits in `#step()`. */
+  #steps = new Set()
+
+  /**
+   * Wait for one step on `pc`, and throw as `#ensureCurrent()` does if it is
+   * not the connection in use any more. A browser never settles what still
+   * runs on a connection that was closed, so this does not wait for that.
+   * @template T
+   * @param {RTCPeerConnection} pc
+   * @param {() => Promise<T>} doStep
+   * @returns {Promise<T>}
+   */
+  async #step(pc, doStep) {
+    this.#ensureCurrent(pc)
+    let stop
+    try {
+      return await new Promise((resolve, reject) => {
+        this.#steps.add(stop = resolve)
+        Promise.resolve(doStep()).then(resolve, reject)
+      })
+    } finally {
+      this.#steps.delete(stop)
+      this.#ensureCurrent(pc)
+    }
   }
 
   /** The description of the peer that this connection was set up with, or null while there is none (or no identity). */
@@ -1189,6 +1205,7 @@ export class WebRTCPeerConnection {
     this.#dataChannel = null
     this.#bulkChannel = null
     this.#pc = null
+    for (const stop of this.#steps) stop()
     if (dc) {
       dc.onopen = null; dc.onmessage = null; dc.onclose = null; dc.onerror = null
       try { dc.close() } catch (e) { silentCatch('webrtc', 'release-dc', e) }
@@ -1213,11 +1230,12 @@ export class WebRTCPeerConnection {
     if (this.#pendingRemoteCandidates.length === 0) return
     const held = this.#pendingRemoteCandidates
     this.#pendingRemoteCandidates = []
+    const pc = this.#pc
     this.#log(`Applying ${held.length} ICE candidate(s) held for ${this.#remotePodId}`)
     for (const candidate of held) {
-      if (!this.#pc) return
+      if (!pc || this.#pc !== pc) return
       try {
-        await this.#pc.addIceCandidate(candidate)
+        await this.#step(pc, () => pc.addIceCandidate(candidate))
       } catch (err) {
         this.#log(`Ignored held ICE candidate from ${this.#remotePodId}: ${err?.message || err}`)
       }
@@ -1614,6 +1632,9 @@ export class WebRTCPeerConnection {
     if (this.#certificateDone) await this.#certificateDone
     if (round !== this.#bindingRound || this.#state === 'closed' || this.#bound) return
     this.#bound = true
+    // Whoever replaces this connection has to prove the key too, also with `requirePeerBinding: false`: that is for peers
+    // that cannot, and this one can.
+    this.#bindingRequired = true
     clearTimeout(this.#bindingTimer)
     this.#bindingTimer = null
     this.#log(`Verified identity of ${this.#remotePodId}`)

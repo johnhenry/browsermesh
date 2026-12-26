@@ -218,3 +218,28 @@ test('a check of the proof that is still running says nothing about the connecti
   expect(await status(bob)).toMatchObject({ bound: false, failure: null })
   expect(await bob.evaluate(() => window.bm.rtc.inbox)).toEqual([])
 })
+
+test('an offer that another one replaces, at any moment, is refused and does not wait for ever', async ({ servers, open }) => {
+  const { bob } = await pair(open, servers.a, { identity: true })
+  const other = await open(servers.a, { isolated: true })
+  await exposeHostCandidates(other)
+  const [first, second] = [await other.evaluate(() => window.bm.otherOffer()), await other.evaluate(() => window.bm.otherOffer())]
+  const results = await bob.evaluate(async ([one, two]) => {
+    const conn = window.bm.rtc.fresh()
+    const late = () => new Promise((r) => { setTimeout(r, 5000, 'nothing') })
+    const out = []
+    for (let i = 0; i < 40; i++) {
+      const slow = conn.handleOffer(one).then(() => 'answered', (e) => (e.superseded ? 'superseded' : e.message))
+      await new Promise((r) => { setTimeout(r, i % 8) })
+      const answer = await conn.handleOffer(two)
+      out.push([await Promise.race([slow, late()]), answer.type])
+      if (out.at(-1)[0] === 'nothing') break
+    }
+    return out
+  }, [first, second])
+  for (const [one, two] of results) {
+    expect(['answered', 'superseded']).toContain(one)
+    expect(two).toBe('answer')
+  }
+  expect(results.some(([one]) => one === 'superseded')).toBe(true)
+})
