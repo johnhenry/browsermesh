@@ -92,17 +92,41 @@ patch changeset (`npm run changeset`) for each package whose README or metadata 
 ## Repo-specific gotchas
 
 - **`test:real-peer` is deliberately excluded from `turbo run test
-  --concurrency=4`.** It stalls under concurrent machine load and is run
-  serialised, on its own, in CI. If you touch
+  --concurrency=4`.** It used to stall under concurrent machine load (6 of 40
+  runs after a heavy run, 2 of 3 with two at once) and is run serialised, on
+  its own, in CI. If you touch
   `packages/browsermesh-transport/test/real-peer/` or
   `packages/browsermesh-apps`'s real-peer suite, run `test:real-peer`
   directly rather than relying on the default `npm test`.
-  Whether the stall is still there with the current `node-datachannel` is being
-  measured (#495): the `Real-peer load measurement` workflow
-  (`.github/workflows/real-peer-load.yml`) is started by hand from the
-  Actions tab and runs `scripts/real-peer-load.mjs` on a hosted runner. The
-  bar for shortening the timeouts or revisiting the serialisation is zero
-  failures and zero stalls in 40 runs per condition.
+  With `node-datachannel` 0.33.7 the stall no longer showed (#495; hosted
+  runner, 4 cores, Node 26.15.0, December 2026): 0 of 320 runs failed or
+  stalled.
+
+  `@johnhenry/browsermesh-transport` ([run 51928810716](https://github.com/johnhenry/browsermesh/actions/runs/51928810716)):
+
+  | Condition | Runs | Failed | Stalled | Fastest / median / slowest run | Highest load before a run |
+  | --- | --- | --- | --- | --- | --- |
+  | idle | 40 | 0 | 0 | 49.0 / 49.2 / 49.4 s | 1 |
+  | paired (40 rounds of two at once) | 80 | 0 | 0 | 50.6 / 50.7 / 51.0 s | 1.2 |
+  | after-heavy | 40 | 0 | 0 | 50.1 / 50.3 / 50.5 s | 3 |
+
+  `@johnhenry/browsermesh-apps` ([run 51933627084](https://github.com/johnhenry/browsermesh/actions/runs/51933627084)):
+
+  | Condition | Runs | Failed | Stalled | Fastest / median / slowest run | Highest load before a run |
+  | --- | --- | --- | --- | --- | --- |
+  | idle | 40 | 0 | 0 | 19.1 / 19.4 / 19.6 s | 1.5 |
+  | paired (40 rounds of two at once) | 80 | 0 | 0 | 20.4 / 20.9 / 21.3 s | 3.4 |
+  | after-heavy | 40 | 0 | 0 | 19.8 / 20.0 / 20.2 s | 3.3 |
+
+  The slowest run of the apps suites took 2.2 s longer than the fastest, so no
+  handshake in them can have taken much longer than that; timed one by one on
+  another machine, each took under 0.2 s. The timeouts in the mesh-relay suite
+  are therefore 10 s instead of 30 s. 0 of 40 still allows a failure rate of up
+  to about 7 % per condition, so the serialisation and `REQUIRE_REAL_PEER=1`
+  stay. To measure again, for example after a `node-datachannel` update, start
+  the `Real-peer load measurement` workflow
+  (`.github/workflows/real-peer-load.yml`) from the Actions tab; it runs
+  `scripts/real-peer-load.mjs`.
 - **`REQUIRE_REAL_PEER=1`** makes a missing `node-datachannel` native binding
   fail loudly instead of silently skipping the real-peer suite. CI sets it —
   a skipped suite reports success, which hides a broken install.
