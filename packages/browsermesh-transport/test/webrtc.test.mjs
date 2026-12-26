@@ -809,6 +809,22 @@ describe('WebRTCPeerConnection early ICE candidates', () => {
     )
   })
 
+  it('does not hold one that is too large', async () => {
+    const large = { candidate: 'large', sdpMid: '0', usernameFragment: 'x'.repeat(5000) }
+    const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
+    await conn.createOffer()
+    const pc = _lastMockPC
+
+    assert.equal(await conn.addIceCandidate(large), false)
+    assert.equal(await conn.addIceCandidate({ candidate: 'early-1', extra: large }), false)
+    assert.equal(await conn.addIceCandidate({ candidate: 'early-2' }), true)
+    await conn.handleAnswer({ type: 'answer', sdp: 'v=0\r\na=ice-ufrag:one\r\n' })
+    assert.deepEqual(pc._candidates.map((c) => c.candidate), ['early-2'])
+
+    // The same for one of the next generation, which waits too.
+    assert.equal(await conn.addIceCandidate(large), false)
+  })
+
   it('passes a candidate straight through once the description is set', async () => {
     const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
     await conn.createOffer()
