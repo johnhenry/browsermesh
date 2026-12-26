@@ -511,7 +511,8 @@ export class EgressBackend extends Backend {
   constructor(link: EgressLink)
   readonly link: EgressLink
   connect(host: string, port: number): Promise<StreamSocket>
-  resolve(name: string, type?: 'A'): Promise<string[]>
+  /** IPv4 addresses. Only the record type `'A'` (the default) is served: any other rejects with an `EgressError` `bad-request`. */
+  resolve(name: string, type?: string): Promise<string[]>
 }
 
 // ---------------------------------------------------------------- shared
