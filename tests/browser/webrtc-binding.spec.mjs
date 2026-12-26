@@ -258,6 +258,36 @@ for (const without of [[], ['glare']]) {
   })
 }
 
+test('the side that answered restarts ICE while its page is busy', async ({ servers, open }) => {
+  const { alice, bob } = await pair(open, servers.a, { identity: true })
+  await alice.evaluate(() => window.bm.rtcOffer())
+  await until(alice, () => window.bm.rtcOpen())
+  await until(bob, () => window.bm.rtcOpen())
+  for (let round = 1; round <= 3; round += 1) {
+    const restarted = await bob.evaluate(async () => {
+      const { rtc, rtcMade } = window.bm
+      const pc = rtcMade.at(-1)
+      const generation = () => /a=ice-ufrag:(\S+)/.exec(pc.localDescription.sdp)[1]
+      const before = generation()
+      const made = rtc.conn.reconnect({ force: true })
+      await null
+      const end = performance.now() + 450
+      while (performance.now() < end) { /* busy */ }
+      const offer = await made
+      const restarted = generation() !== before && offer.sdp.includes(`a=ice-ufrag:${generation()}`)
+      rtc.signal({ kind: 'offer', description: offer, renegotiation: true })
+      return restarted
+    })
+    expect(restarted).toBe(true)
+    await until(bob, (n) => window.bm.rtc.answered === n, round)
+  }
+  await alice.evaluate(() => new Promise((r) => { setTimeout(r, 7000) }))
+  for (const [page, other] of [[alice, bob], [bob, alice]]) {
+    await page.evaluate(() => window.bm.rtcSend({ n: 'later' }))
+    await until(other, () => window.bm.rtc.inbox.some((m) => m.n === 'later'))
+  }
+})
+
 for (const unsigned of [false, true]) {
   const who = unsigned ? 'descriptions without a signature (an older peer)' : 'signed descriptions'
   const bound = async ({ servers, open }) => {

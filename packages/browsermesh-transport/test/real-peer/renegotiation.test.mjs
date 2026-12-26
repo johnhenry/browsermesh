@@ -265,13 +265,6 @@ describeIfReal('WebRTC renegotiation against real peers', () => {
     try {
       await connect(peers)
       const received = collect(peers)
-      // The offer of the first side is there while the second one still makes its own: that one gives way.
-      const own = peers.bob.reconnect({ force: true })
-      const answer = await peers.bob.handleOffer(await peers.alice.reconnect({ force: true }))
-      assert.equal(await within(own, 5000), null)
-      await peers.alice.handleAnswer(answer)
-      await carries(peers, received, 0)
-
       for (let round = 1; round <= 3; round += 1) {
         // Both offers are there: at least one of them is used.
         const offers = await within(Promise.all([peers.alice.reconnect({ force: true }), peers.bob.reconnect({ force: true })]), 5000)

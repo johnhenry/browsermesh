@@ -197,8 +197,6 @@ const LOST_OFFER_MS = 5000
 const SENT_AGAIN = 3
 /** How many earlier ICE generations of the peer to remember. */
 const MAX_PAST_GENERATIONS = 32
-/** How long `createOffer()` may take on the side that answered before it is asked in another way, see `#makeOffer()`. */
-const MAKE_OFFER_MS = 200
 
 // ---------------------------------------------------------------------------
 // Dual data channels: control + bulk
@@ -282,6 +280,13 @@ const hasUfrag = (sdp, ufrag) => sdp.split(/\r?\n/).includes(`a=ice-ufrag:${ufra
 
 /** The ICE generation of a description: with BUNDLE every m-line has the same one. */
 const generationOf = (sdp) => /^a=ice-ufrag:(\S+)/m.exec(sdp ?? '')?.[1] ?? null
+
+/** The polyfill of node-datachannel has these methods only to throw; those of a browser have no side effect and do not throw. */
+function isNodeDatachannel(pc) {
+  if (typeof pc.getSenders !== 'function') return false
+  try { pc.getSenders() } catch { return true }
+  return false
+}
 
 /** Says in an answer which offer it is for. */
 function answerTo({ sdp }) {
@@ -1223,7 +1228,7 @@ export class WebRTCPeerConnection {
     const before = generationOf(pc.localDescription?.sdp)
     const gaveWay = () => this.#ownOffer !== own
     try {
-      const offer = await this.#step(pc, () => Promise.race([this.#makeOffer(pc, gaveWay), stopped]))
+      const offer = await this.#step(pc, () => Promise.race([this.#makeOffer(pc), stopped]))
       if (gaveWay()) return null
       await this.#step(pc, () => pc.setLocalDescription(offer))
       if (gaveWay()) return null
@@ -1306,22 +1311,17 @@ export class WebRTCPeerConnection {
   }
 
   /**
-   * `createOffer()` of node-datachannel (0.33.7) only waits for the offer that
+   * On node-datachannel (0.33.7) `createOffer()` only waits for the offer that
    * `setLocalDescription()` makes. On the side that answered there was none
-   * yet, so it never settles by itself. In a browser this does no harm: it
-   * applies the offer that is being made.
+   * yet, so there it has to be made this way. Never in a browser: that would
+   * be a second offer, without the ICE restart.
    */
-  async #makeOffer(pc, gaveWay) {
-    const offer = Promise.resolve(pc.createOffer({ iceRestart: true }))
-    if (pc.localDescription?.type !== 'answer') return offer
-    let timer
-    const asked = new Promise((resolve, reject) => {
-      timer = setTimeout(() => {
-        if (this.#pc !== pc || gaveWay()) return
-        Promise.resolve(pc.setLocalDescription({ type: 'offer' })).catch(reject)
-      }, MAKE_OFFER_MS)
-    })
-    try { return await Promise.race([offer, asked]) } finally { clearTimeout(timer) }
+  #makeOffer(pc) {
+    const offer = pc.createOffer({ iceRestart: true })
+    if (pc.localDescription?.type !== 'answer' || !isNodeDatachannel(pc)) return offer
+    // Not implemented there (0.33.7). If it is one day, the offer has to be one for a restart.
+    try { pc.restartIce() } catch (e) { silentCatch('webrtc', 'restart-ice', e) }
+    return Promise.all([offer, pc.setLocalDescription({ type: 'offer' })]).then(([made]) => made)
   }
 
   /**
