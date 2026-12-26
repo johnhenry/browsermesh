@@ -967,7 +967,8 @@ founder for it.
   designated it: a `put()` on any other peer sends it the data, and answers `'local-only'`. `reason` says why.
 - **Who hears of a change.** A `put()` or `delete()` goes to the peers that this one has granted access, and, if this one was granted
   `write` itself, to the admins of the bucket that hold `read`. Other peers do not get it: the admins cannot pass it on. With more than
-  one admin, an admin takes the change only when it knows of the grant: `grant()` tells the peer it is for, not the other admins.
+  one admin, an admin takes the change only when it knows of the grant: `grant()` also tells the other admins it is connected to, in the
+  background, and one that was away hears of it when it connects to an admin that knows.
 - **Clocks that differ.** The newest entry of a key wins. A write takes a later time than the entry that it replaces, so a peer that has
   an entry can replace it, whatever the clocks say. When two peers write the same key without having heard of each other, the one whose
   clock is ahead wins. Entries more than ten years ahead of a peer's clock are not taken over by it until they are within that limit;

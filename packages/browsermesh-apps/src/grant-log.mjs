@@ -261,6 +261,11 @@
  * memory: if every admin that holds a revocation is closed before a peer was
  * told, that peer is not told.
  *
+ * Grants go to the other admins too, in the background: `grant()` sends them
+ * the whole log, and so does an admin that connects to another one, which may
+ * have been away. `grant()` does not wait for them and does not fail if one
+ * cannot be told.
+ *
  * ---------------------------------------------------------------------------
  * Observability events (`ctx.emit()`, Phase 1 of the mesh-KV-and-
  * observability plan -- see `mesh-service.mjs`'s module doc comment for the
@@ -1614,9 +1619,11 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
        * `starts` counts its connections, and how often it opened a store: an answer from before the last one confirms nothing.
        * `turn`: the end of the complete transfers that were asked for; `syncing`: the one among them that has not begun.
        * `sent`: the last transfers, by id; `basis`: the one that `confirmed` is from.
+       * `sharing`: the log is being sent to it as to another admin, `shareAgain`: and once more after that. `shareTimer`, `shareMs`, `shareTries`: when it is tried again.
        * @type {Map<string, {confirmed: number, stores: Map<string, number>, starts: number, answers: boolean|null, answeredAt: number, waiting: Map<string, (answer: boolean|'refused'|'busy'|null) => void>,
        *   turn: Promise<void>, syncing: Promise<void>|null, sent: Map<string, {since: number, seq: number, last: number, at: number, starts: number, order: number}>, basis: object|null,
-       *   telling: Promise<void>|null, again: boolean, told: number, toldAt: number, newsTimer: any, timer: any, askTimer: any, askedAt: number, retryMs: number, silentTries: number, reason: string|null}>}
+       *   telling: Promise<void>|null, again: boolean, told: number, toldAt: number, newsTimer: any, timer: any, askTimer: any, askedAt: number, retryMs: number, silentTries: number, reason: string|null,
+       *   sharing: boolean, shareAgain: boolean, shareTimer: any, shareMs: number, shareTries: number}>}
        */
       const peers = new Map()
 
@@ -1631,6 +1638,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           peer = {
             confirmed: 0, stores: new Map(), starts: 0, answers: null, answeredAt: 0, waiting: new Map(), turn: Promise.resolve(), syncing: null, sent: new Map(), basis: null,
             telling: null, again: false, told: 0, toldAt: 0, newsTimer: null, timer: null, askTimer: null, askedAt: -Infinity, retryMs: RETRY_MS, silentTries: 0, reason: null,
+            sharing: false, shareAgain: false, shareTimer: null, shareMs: RETRY_MS, shareTries: 0,
           }
           peers.set(pubKey, peer)
         }
@@ -1764,7 +1772,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
       /**
        * Send `pubKey` the whole log. Calls that come while one is waiting for
        * its turn share that one, as it sends the log as it is then.
-       * @returns {Promise<void>} Rejects if it could not be sent, or if a peer
+       * @returns {Promise<boolean>} Whether the peer has confirmed it. Rejects if it could not be sent, or if a peer
        *   that answers does not confirm it (`code: 'GRANT_LOG_NOT_CONFIRMED'`).
        */
       function syncWith(pubKey) {
@@ -1774,8 +1782,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           for (let tries = 1; ; tries++) {
             const { starts } = peer
             try {
-              await sendPages(pubKey)
-              return
+              return await sendPages(pubKey)
             } catch (err) {
               if (closed || tries >= (err?.busy ? MAX_BUSY_TRIES : MAX_SYNC_TRIES) || !(err?.refused || peer.starts !== starts)) throw err
               // Several stores of this pod send to the peer at once: not all at the same time again.
@@ -1856,6 +1863,55 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         }
       }
 
+      // -- Grants: the other admins are told, those that are away when they are back --
+
+      /** The nodes of the other admins, as far as they are known: an admin identity may not be a pod id. */
+      function adminNodes() {
+        const { admins } = grantLog.effective()
+        if (!admins.some((podId) => grantLog.isOwn(podId))) return new Set() // only an admin's log shows a grant
+        const nodes = new Set(admins.map((podId) => spokenFor.get(podId) ?? podId))
+        nodes.delete(peerNode.podId)
+        return nodes
+      }
+
+      /**
+       * Send `pubKey` the whole log if it is an admin. One that is not
+       * connected gets it when it connects. One that does not confirm it is
+       * sent it again later, as in `tell()`.
+       */
+      async function share(pubKey, isRetry = false) {
+        if (closed || !adminNodes().has(pubKey)) return
+        const peer = peerFor(pubKey)
+        clearTimeout(peer.shareTimer)
+        peer.shareTimer = null
+        if (!isRetry) Object.assign(peer, { shareMs: RETRY_MS, shareTries: 0 })
+        if (peer.sharing) {
+          peer.shareAgain = true
+          return
+        }
+        peer.sharing = true
+        let again
+        do {
+          peer.shareAgain = false
+          again = false
+          try {
+            again = !await syncWith(pubKey) && ++peer.shareTries < MAX_SILENT_TRIES
+          } catch (err) {
+            again = err?.code === 'GRANT_LOG_NOT_CONFIRMED' // otherwise it is not connected
+            if (!closed) log('grant-log-service:share-failed', { to: pubKey, resource, error: err?.message || String(err) })
+          }
+        } while (peer.shareAgain && !closed)
+        peer.sharing = false
+        if (!again || closed) return
+        peer.shareTimer = setTimeout(share, peer.shareMs, pubKey, true)
+        peer.shareTimer.unref?.()
+        peer.shareMs = Math.min(peer.shareMs * 2, MAX_RETRY_MS)
+      }
+
+      function shareWithAdmins(except) {
+        for (const pubKey of adminNodes()) if (pubKey !== except) share(pubKey)
+      }
+
       /** The peer may have lost what it confirmed, as its log is in memory: it gets all revocations again. */
       function startOver(peer) {
         peer.confirmed = 0
@@ -1873,6 +1929,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         if (!knownPeers().has(pubKey)) return
         startOver(peerFor(pubKey))
         tell(pubKey)
+        share(pubKey)
       }
 
       // -- A store that was just opened has no log: it asks for it ----------
@@ -1946,11 +2003,12 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
 
       const api = {
         resource,
-        /** Sends nothing to `pubKey`: call `syncWith()`. Peers that know of an earlier revocation are told that it is over. */
+        /** Sends nothing to `pubKey`: call `syncWith()`. The other admins are told in the background, and peers that know of an earlier revocation that it is over. */
         grant: async (pubKey, actions, opts) => {
           const before = grantLog.newsSeq
           await grantLog.grant(pubKey, actions, opts)
           if (grantLog.newsSeq > before) tellAll()
+          shareWithAdmins(pubKey)
         },
         /** Resolves when it is in effect here. Every known peer is told in the background: see `revocationsConfirmed()`. */
         revoke: async (pubKey, actions, opts) => {
@@ -1958,7 +2016,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         },
         revocationsConfirmed,
         bootstrapAdmin: (pubKey) => grantLog.bootstrapAdmin(pubKey),
-        syncWith,
+        syncWith: async (pubKey) => { await syncWith(pubKey) },
         effective: () => grantLog.effective(),
         founder: () => grantLog.founder(),
         claimFounder: (podId) => grantLog.claimFounder(podId),
@@ -1978,6 +2036,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           clearTimeout(peer.timer)
           clearTimeout(peer.newsTimer)
           clearTimeout(peer.askTimer)
+          clearTimeout(peer.shareTimer)
           for (const settle of [...peer.waiting.values()]) settle(null)
         }
       }
