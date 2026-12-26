@@ -179,6 +179,40 @@ Content is chunked (128 KiB) and encrypted (AES-256-GCM) before it's ever writte
 
 A joining peer passes the pod id of the peer that created the bucket or store: `new CloudStorage({ bucket, founder, node })`, with both values from the invite (`await store.founder()` on the creator). Without `founder` it takes the first one it hears of. See [Joining a bucket](../../packages/browsermesh-apps/README.md#joining-a-bucket-pass-the-founder).
 
+### More than one admin
+
+Since `apps` 0.35.0, `grant()` also tells the other admins, in the background. Admins compare a short digest of their logs when they connect, and each fetches only what it lacks, so one that was away hears of the grants it missed. Before, an admin could refuse the changes of a peer that another admin had let in.
+
+These events tell an admin that something did not work out:
+
+| Event | When | What to do |
+| --- | --- | --- |
+| `grant-log:admin-not-told` (`{ resource, to }`) | An admin that is connected has not taken the grants after six tries. The next try is when it connects or when something is granted | Check that the admin `to` has the store open |
+| `cloud-storage:revocation-overridden`, `mesh-kv:revocation-overridden` | A grant by another admin arrived that is newer than your revocation, for example because its clock is ahead. The peer has access again | Call `revoke()` again if the revocation should hold |
+| `cloud-storage:revocation-ignored`, `mesh-kv:revocation-ignored` | You had been removed as an admin and did not know it yet, so your revocation does not count | Ask an admin to revoke |
+
+The revocation events cover only what was revoked since the store was opened. After a reload nobody is told, so if the clocks may differ, call `revoke()` again when the admins are connected. With `createGrantLogService()` directly, their names start with `grant-log:`.
+
+`store.on()` gives you the revocation events. `grant-log:admin-not-told` comes only from the handle of `createGrantLogService()`; `CloudStorage` and `MeshKv` report it to `onLog`, as `grant-log-service:admin-not-told`:
+
+```js
+const store = new CloudStorage({
+  bucket, founder, node,
+  onLog: (event, detail) => {
+    if (event === 'grant-log-service:admin-not-told') console.warn('not told:', detail.to)
+  },
+})
+store.on('cloud-storage:revocation-overridden', ({ pubKey, scopes, by }) => {
+  console.warn(pubKey, 'has', scopes, 'again, granted by', by)
+})
+```
+
+A node that is not known as an admin and offers its log can get a short answer. It learns from it that this node uses the grant log of that resource, and whether this node has no log yet or is getting records. It learns nothing about what is in the log.
+
+### How many objects
+
+A bucket is meant for up to about 10,000 objects: each change writes the whole list of them. For more, use several buckets. With `apps` 0.35.0 and `sync` 0.6.0 a change takes about half the computing time, because the list is read again only if another tab has written since.
+
 ## Serverless: static sites and functions across peers
 
 A site's static assets and serverless functions are served by whichever granted peer answers first, not by one browser tab:

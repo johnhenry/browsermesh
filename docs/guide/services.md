@@ -63,6 +63,8 @@ Breaking across `core` 0.10 and 0.11, for anything that verifies a keyring recei
 
 `HandshakeCoordinator` lets only the lower pod id of a pair send an offer. Since `core` 0.14.3, when the higher id dials it asks for one: the `onIncomingConnection` listener then receives `offer` as `{ type: 'request-offer' }`, **with no `sdp`**, and `acceptConnection(remotePodId, offer)` sends the offer. Code that reads `offer.sdp` must allow for its absence. If you drive `SignalingClient` yourself, `requestOffer(remotePodId)` sends that request and `onRequestOffer((data, fromPodId) => {})` receives it (it returns an unsubscribe function). A pod on an older release ignores the request.
 
+A new connection can close by itself on the side that answers before it has opened, which happens rarely, in Node. Since `core` 0.16.3 that side says so, and the other one offers again at once. `SignalingClient` does this for you. A signalling client of your own needs two more methods for it, `sendOfferFailed(podId, iceUfrag)` and `onOfferFailed((data, fromPodId) => {})`. Both are optional: without them such a dial ends at its timeout.
+
 ### One seed, one identity per realm
 
 `MeshIdentityManager` and `IdentityWallet` can derive an identity per realm from one random 32-byte seed (`createSeed()`, `deriveRealmIdentity(realmId)`, `exportSeed(passphrase)`, `importSeed(record, passphrase)`), so one backup recovers all of them and realms cannot correlate you by key. The seed is extractable: any script in the page can read it while it is loaded. The derived keys are not. This unlinks keys, not IP addresses.
@@ -110,6 +112,12 @@ import { MeshTransport, WebSocketTransport, StreamMultiplexer } from '@johnhenry
 ### WebRTC identity binding
 
 A WebRTC connection can be bound to the two pod keys: each side proves its key over the DTLS fingerprints of the session descriptions it applied, so a signalling server that swapped them is detected. It is opt-in at this layer and **on by default in [`createMeshNode()`](apps.md#createmeshnode)**.
+
+### What your signalling has to pass on
+
+Pass on every offer and answer as it is, **with every field**, not only `type` and `sdp`. The other fields say, among other things, which offer an answer is for and how often an offer was sent. An ICE restart (`reconnect()`) needs them to tell an offer that comes late, or twice, from a new one. `handleOffer()` and `handleAnswer()` refuse what came too late with an error that has `ignored: true`: there is nothing to send back.
+
+If both sides may restart at once, register `onResendOffer()` and send what it gives. `WebRTCMeshManager` does it for you when you use `onReconnectOffer()`. The [package README](../../packages/browsermesh-transport/README.md#restarting-ice-and-what-the-signalling-must-pass-on) lists the fields.
 
 ### Sealed peer links over wsh
 
@@ -163,7 +171,7 @@ import { MeshSyncEngine, MeshFileTransfer, CollabSession } from '@johnhenry/brow
 | Module | Key exports |
 | --- | --- |
 | sync | `SyncDocument`, `MeshSyncEngine`, `InMemorySyncStorage` |
-| storage-indexeddb | `IndexedDBSyncStorage`: durable `save` / `load` / `clear` for `MeshSyncEngine` |
+| storage-indexeddb | `IndexedDBSyncStorage`: durable `save` / `load` / `clear` for `MeshSyncEngine`; `loadOne(id)` (0.6.0) reads one record, or gives `null` |
 | delta-sync | `SyncCoordinator`, `DeltaLog`, `DeltaEncoder`, `DeltaDecoder`, `DeltaBranch` |
 | migration | `MigrationEngine`, `MigrationPlan`, `DualActiveWindow` |
 | files | `MeshFileTransfer`, `ChunkStore`, `FileDescriptor`, `TransferOffer` |
