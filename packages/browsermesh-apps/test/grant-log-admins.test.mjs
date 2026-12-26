@@ -41,6 +41,8 @@ function createLinks({ drop } = {}) {
   const pair = (a, b) => [a, b].sort().join()
   const links = {
     bytes: 0,
+    /** One rate for all that a node receives, in bytes per ms: node -> rate. */
+    download: new Map(),
     /** @type {Array<{from: string, to: string, data: object, size: number}>} */
     sent: [],
     node({ podId, wallet }) {
@@ -65,8 +67,9 @@ function createLinks({ drop } = {}) {
           const lost = drop?.(podId, to, copy)
           if (lost === 'refuse') setTimeout(() => { for (const cb of listeners) cb(to, { type: data.type, resource: RESOURCE, answer: { id: data.page.id, i: data.page.i, epoch: 'refuses', taken: false } }) }, 2 * DELAY_MS)
           if (lost) return
-          const at = Math.max(busyUntil.get(link) ?? 0, performance.now()) + size / BYTES_PER_MS
-          busyUntil.set(link, at)
+          const queue = links.download.has(to) ? to : link
+          const at = Math.max(busyUntil.get(queue) ?? 0, performance.now()) + size / (links.download.get(to) ?? BYTES_PER_MS)
+          busyUntil.set(queue, at)
           setTimeout(() => {
             if (!down.has(pair(podId, to))) for (const cb of nodes.get(to).listeners) cb(podId, copy)
           }, Math.max(0, at + DELAY_MS - performance.now()))
@@ -122,7 +125,7 @@ async function createAdmins(t, count, { records = 0, ...opts } = {}) {
   await first.api.bootstrapAdmin()
   if (records > 0) await first.api.grant('someone', Array.from({ length: records }, (_, i) => `extra-${i}`))
   for (const { podId } of others) await first.api.grant(podId, 'admin')
-  for (const { podId } of others) await first.api.syncWith(podId)
+  for (const { podId } of others) await first.api.syncWith(podId).catch(() => {}) // the admins tell each other too
   await waitFor(() => admins.every(({ api }) => api.effective().admins.length === count), 'all are admins', 60_000)
   await sleep(500)
   return { links, admins, logBytes: JSON.stringify(first.api.toJSON()).length }
@@ -290,6 +293,78 @@ describe('admins with an earlier release', () => {
   })
 })
 
+describe('ten admins, 10,000 records and a slow link', () => {
+  const RECORDS = 10_000
+  const has = (count) => ({ api }) => (api.effective().grants.someone ?? []).length >= count
+
+  /** What is sent until the last admin has the log and a moment longer, and how long it takes. `disconnected`: those that stay away. */
+  async function measure({ links, admins }, disconnected = []) {
+    const last = admins.at(-1)
+    links.download.set(last.podId, 1_000)
+    links.sent.length = 0
+    const start = performance.now()
+    for (const admin of admins) if (admin !== last && !disconnected.includes(admin)) links.connect(admin.podId, last.podId)
+    await waitFor(() => has(RECORDS)(last), 'it has the log', 90_000)
+    const ms = performance.now() - start
+    await sleep(5000)
+    return { ms, bytes: links.sent.reduce((sum, { size }) => sum + size, 0) }
+  }
+
+  for (const [name, founderIsAway] of [['one that opened its store again', false], ['the same while the founder is away', true]]) {
+    it(name, { timeout: 240_000 }, async (t) => {
+      const { links, admins, logBytes } = await createAdmins(t, 10, { records: RECORDS })
+      await waitFor(() => admins.every(has(RECORDS)), 'all have the log', 60_000)
+      const last = admins.at(-1)
+      for (const { podId } of admins.slice(0, -1)) links.disconnect(podId, last.podId)
+      await last.handle.teardown()
+      last.open()
+      await sleep(500)
+      const { ms, bytes } = await measure({ links, admins }, founderIsAway ? [admins[0]] : [])
+      assert.ok(bytes < 1.6 * logBytes, `${bytes} bytes, the log has ${logBytes}`)
+      assert.ok(ms < 45_000, `${ms.toFixed(0)} ms`)
+    })
+  }
+
+  it('one that was away', { timeout: 240_000 }, async (t) => {
+    const { links, admins } = await createAdmins(t, 10)
+    const last = admins.at(-1)
+    const others = admins.slice(0, -1)
+    for (const { podId } of others) links.disconnect(podId, last.podId)
+    await admins[0].api.grant('someone', Array.from({ length: RECORDS }, (_, i) => `extra-${i}`))
+    await waitFor(() => others.every(has(RECORDS)), 'the others have the log', 90_000)
+    const logBytes = JSON.stringify(admins[0].api.toJSON()).length
+    const { ms, bytes } = await measure({ links, admins })
+    assert.ok(bytes < 1.6 * logBytes, `${bytes} bytes, the log has ${logBytes}`)
+    assert.ok(ms < 45_000, `${ms.toFixed(0)} ms`)
+  })
+})
+
+describe('a connection that breaks', () => {
+  it('what has arrived is kept, and not sent again', { timeout: 90_000 }, async (t) => {
+    const RECORDS = 6_000
+    const { links, admins: [alice, bob] } = await createAdmins(t, 2)
+    links.disconnect(alice.podId, bob.podId)
+    await alice.api.grant('someone', Array.from({ length: RECORDS }, (_, i) => `extra-${i}`))
+    const logBytes = JSON.stringify(alice.api.toJSON()).length
+    links.download.set(bob.podId, 1_000)
+    links.sent.length = 0
+    links.connect(alice.podId, bob.podId)
+    const count = () => (bob.api.effective().grants.someone ?? []).length
+    let breaks = 0
+    for (let had = 0; had < RECORDS; had = count()) {
+      await waitFor(() => count() > had, `more than ${had}`, 30_000)
+      if (count() === RECORDS) break
+      links.disconnect(alice.podId, bob.podId)
+      breaks += 1
+      await sleep(100)
+      links.connect(alice.podId, bob.podId)
+    }
+    assert.ok(breaks >= 2, `${breaks}`)
+    const bytes = links.sent.reduce((sum, { size }) => sum + size, 0)
+    assert.ok(bytes < 1.6 * logBytes, `${bytes} bytes, the log has ${logBytes}`)
+  })
+})
+
 describe('one peer does not hold up the others', { concurrency: true }, () => {
   const have = (digest, store) => ({ type: 'grant-log', resource: RESOURCE, have: { digest, store } })
   const page = (id, i, elements) => ({ type: 'grant-log', resource: RESOURCE, orSet: { elements: elements.map((element) => ({ element, tags: ['r'] })) }, page: { id, i, n: 4000 } })
@@ -329,7 +404,8 @@ describe('one peer does not hold up the others', { concurrency: true }, () => {
     const ms = await reopen(links, bob, [alice], async () => {})
     assert.ok(ms < 1500, `${ms.toFixed(0)} ms`)
     await sleep(1000)
-    assert.equal(links.sent.filter(({ to, data }) => to === node.podId && isNew(data)).length, 0)
+    const answers = links.sent.filter(({ to, data }) => to === node.podId && isNew(data))
+    assert.ok(answers.length <= 1 && answers.every(({ data }) => data.have?.ack), JSON.stringify(answers))
   })
 
   for (const [name, answers] of [['never answers', false], ['sends empty pages', true]]) {

@@ -335,6 +335,7 @@ const MAX_SPEAKS_FOR = 4
 const MAX_UNVOUCHED_BYTES = 1024 * 1024
 /** What another admin gets in one transfer when it asks for what it lacks. The rest follows in more of them. */
 const MAX_SHARED_BYTES = 1024 * 1024
+const MAX_FIRST_BYTES = 128 * 1024
 /** What may wait to be checked, per sender. */
 const MAX_QUEUED_BYTES = 4 * 1024 * 1024
 
@@ -526,7 +527,7 @@ export class GrantLog {
   /** @type {Map<string, object>} What `speaksFor()` made, by identity. */
   #statements = new Map()
 
-  /** @type {Map<string, Map<string, {n: number, seen: Set<number>, records: Map<string, object>, bytes: number, admin: boolean, touched: number}>>} Unfinished transfers, by sender and id, the oldest first. */
+  /** @type {Map<string, Map<string, {n: number, seen: Set<number>, records: Map<string, object>, signers: Set<string>, bytes: number, admin: boolean, touched: number}>>} Unfinished transfers, by sender and id, the oldest first. */
   #staged = new Map()
 
   /** @type {Set<string>} The last transfers that were given up for others, `sender id`: what still comes of them is refused. */
@@ -1030,10 +1031,11 @@ export class GrantLog {
    * @param {{elements: Array<{element: string, tags: string[]}>}} log
    * @param {{id: string, i: number, n: number}|null} [page]
    * @param {string[]} [speakers] - What `speakersOf()` returned for the message.
+   * @param {(bytes: number) => void} [onNew] - Told how much of it is not held here and signed by an admin, if anything.
    * @returns {Promise<boolean|null>} Whether the page was taken; for the last one, whether every revocation of the transfer is now held.
    *   `null`: not now, as other transfers of this sender are under way. Send the log again later.
    */
-  async mergeFrom(from, log, page = null, speakers = [from]) {
+  async mergeFrom(from, log, page = null, speakers = [from], onNew = undefined) {
     if (!Array.isArray(log?.elements)) return false
     const records = await this.#checkElements(log.elements)
     await this.ready()
@@ -1045,15 +1047,25 @@ export class GrantLog {
     let complete = true
     let staged = true
     let busy = false
+    let signers = known.everAdmins
     if (page !== null && page.n > 1) {
       const transfer = this.#stage(from, records, page, speakers, speakers.some((podId) => known.admins.has(podId)))
       staged = typeof transfer === 'object'
       busy = transfer === 'busy'
       complete = staged && transfer.seen.size === transfer.n
+      // The first pages show who is an admin, the others do not.
+      if (staged) for (const podId of known.everAdmins) transfer.signers.add(podId)
+      if (staged) signers = transfer.signers
       if (complete) {
         all = transfer.records
         this.#unstage(from, page.id)
       }
+    }
+
+    if (onNew && staged) {
+      let bytes = 0
+      for (const [element, { signedBy }] of records) if (signers.has(signedBy) && !this.#records.get(element)?.vouched) bytes += element.length
+      if (bytes > 0) onNew(bytes)
     }
 
     if (complete && speakers.some((podId) => this.#vouches(podId, all, known))) {
@@ -1104,7 +1116,7 @@ export class GrantLog {
     let transfer = transfers.get(id)
     if (transfer?.n !== n) {
       transfers.delete(id)
-      transfers.set(id, transfer = { n, seen: new Set(), records: new Map(), bytes: 0, admin, touched: 0 })
+      transfers.set(id, transfer = { n, seen: new Set(), records: new Map(), signers: new Set(), bytes: 0, admin, touched: 0 })
     }
     transfer.touched = Date.now()
     // The removal of an admin can come while its transfers are under way.
@@ -1506,11 +1518,6 @@ export class GrantLog {
     return this.#hashes().bytes
   }
 
-  /** @param {Array<{element: string}>} elements @returns {boolean} Whether one of them is not held here. */
-  lacksAnyOf(elements) {
-    return elements.some((entry) => !this.#records.has(entry?.element))
-  }
-
   /** @returns {Uint32Array} The digests of the parts of `outgoing()`: see `internal/admin-sync.mjs`. */
   table() {
     const { hashes } = this.#hashes()
@@ -1520,20 +1527,32 @@ export class GrantLog {
   /**
    * What a log with this `table()` may lack. Its other parts are the same, so
    * it does not get a grant without a revocation of it that is known here: it
-   * has it, or it comes before the grant.
+   * has it, or it comes before the grant. The grants come part by part: a part
+   * that has arrived completely is not sent again when the rest did not.
    * @param {Uint32Array} theirs
-   * @returns {string[][]} In the order of `outgoing()`, what is to be sent in one transfer together.
+   * @param {object} [opts]
+   * @param {boolean} [opts.backwards] - The grants from the last part to the first.
+   * @returns {string[][]} What is to be sent in one transfer together.
    */
-  lackedBy(theirs) {
+  lackedBy(theirs, { backwards = false } = {}) {
     const parts = theirs.length / 2
     const own = tableOf(this.#hashes().hashes, parts)
+    const first = []
+    const grants = Array.from({ length: parts }, () => [])
+    for (const element of this.outgoing()) {
+      const { record, hash } = this.#records.get(element)
+      const part = hash[0] & (parts - 1)
+      if (own[part * 2] === theirs[part * 2] && own[part * 2 + 1] === theirs[part * 2 + 1]) continue
+      if (record.action === 'revoke' || record.scope === this.adminScope) first.push(element)
+      else grants[part].push(element)
+    }
+    if (backwards) grants.reverse()
     const transfers = []
     let bytes = 0
-    for (const element of this.outgoing()) {
-      const at = (this.#records.get(element).hash[0] & (parts - 1)) * 2
-      if (own[at] === theirs[at] && own[at + 1] === theirs[at + 1]) continue
+    for (const [i, element] of [first, ...grants].flat().entries()) {
       bytes += element.length
-      if (transfers.length === 0 || bytes > MAX_SHARED_BYTES) {
+      // The first one is small, as a log that was just opened shows its admins when it is complete.
+      if (transfers.length === 0 || bytes > (transfers.length === 1 && i >= first.length ? MAX_FIRST_BYTES : MAX_SHARED_BYTES)) {
         transfers.push([])
         bytes = element.length
       }
@@ -1741,11 +1760,10 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
 
       async function receive(from, { orSet, speaksFor }, page) {
         if (closed) return
-        if (grantLog.lacksAnyOf(orSet.elements)) admins.touch(from)
         const before = grantLog.newsSeq
         const wasAdmin = adminNodes().size > 0
         const speakers = await grantLog.speakersOf(from, speaksFor)
-        const taken = await grantLog.mergeFrom(from, orSet, page, speakers)
+        const taken = await grantLog.mergeFrom(from, orSet, page, speakers, (bytes) => admins.gotNew(from, bytes))
         if (!grantLog.isStranger(speakers)) answer(from, page, taken)
         if (grantLog.hasAdmin(speakers)) {
           mySources().add(from)
@@ -1754,6 +1772,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         }
         if (grantLog.newsSeq > before) tellAll()
         if (!wasAdmin) for (const pubKey of adminNodes()) admins.tell(pubKey)
+        if (page === null || page.i === page.n - 1) admins.merged()
       }
 
       /** @param {boolean|null} taken - See `GrantLog.mergeFrom()`. */
@@ -2066,7 +2085,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
       function handleConnect(info) {
         const pubKey = info?.fingerprint
         if (closed || !pubKey) return
-        if (grantLog.seq === 0 && whomToAsk().has(pubKey)) ask(pubKey)
+        if (grantLog.admins().length === 0 && whomToAsk().has(pubKey)) ask(pubKey)
         if (!knownPeers().has(pubKey)) return
         startOver(peerFor(pubKey))
         tell(pubKey)
@@ -2154,7 +2173,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           const before = grantLog.newsSeq
           await grantLog.grant(pubKey, actions, opts)
           if (grantLog.newsSeq > before) tellAll()
-          for (const other of adminNodes()) if (other !== pubKey) admins.tell(other)
+          for (const other of adminNodes()) if (other !== pubKey) admins.tell(other, { granted: true })
         },
         /** Resolves when it is in effect here. Every known peer is told in the background: see `revocationsConfirmed()`. */
         revoke: async (pubKey, actions, opts) => {

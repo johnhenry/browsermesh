@@ -11,9 +11,16 @@
  * itself: what has arrived is kept.
  *
  * It fetches from one admin first, so what it got from that one it does not
- * ask the others for. When nothing new comes for a moment, or it takes long,
- * the next one is asked side by side. Each node has one fetch at a time, and
- * the one that had its turn longest ago is next.
+ * ask the others for. While hardly anything new comes from that one, the next
+ * is asked side by side, for the same from the other end; `MAX_FETCHES` in all.
+ * When a log that was just opened does not show its admins soon, a second one is asked in any case: the first may be no admin any more.
+ * Each node has one fetch at a time, and the one that had its turn longest ago
+ * is next. When what is fetched has come from another node, the rest is not
+ * wanted any more: `{want: {id, stop: true}}`.
+ *
+ * A log that was just opened does not show who is an admin. It fetches from the
+ * founder and from those that sent it the log before (`sources`). Only when
+ * nothing comes from them, it tries the others that tell it a digest.
  *
  * `store`: which one is meant, as a node can have several open with this resource.
  *
@@ -30,9 +37,23 @@ const ACK_MS = 2_000
 /** How long a fetch may go without a page that has something new, longer than the other one waits for the answer to a page; and in all. */
 const IDLE_MS = 15_000
 const MAX_FETCH_MS = 120_000
-/** The others wait for a fetch while something new comes at least this often, and at most this long. */
-const SLOW_MS = 1_000
-const MAX_TURN_MS = 5_000
+/** Fetches at the same time, and how many more from nodes of which it is not known that they are admins. */
+const MAX_FETCHES = 3
+const MAX_UNKNOWN_FETCHES = 8
+/**
+ * The next node waits for a fetch while it brings something new: the first page in this time, the others in this time, and this
+ * many bytes in each `TURN_MS`. But no longer than `MAX_TURN_MS`.
+ */
+const FIRST_MS = 1_000
+const SLOW_MS = 2_500
+const TURN_MS = 5_000
+/** The next node waits this long for the first one while the log does not show its admins. */
+const NEW_MS = 1_500
+const MIN_TURN_BYTES = 64 * 1024
+const MAX_TURN_MS = 30_000
+/** A log that was just opened tries nodes that are not known when nothing has come for this long. As many are remembered. */
+const UNKNOWN_MS = 2_000
+const MAX_UNKNOWN = 32
 /** A node from which nothing new came this often in a row has to wait: for `RETRY_MS`, then twice as long, and so on. */
 const MAX_FRUITLESS = 3
 const MAX_PAUSE_MS = 60_000
@@ -41,6 +62,8 @@ const RETRY_MS = 1_000
 export const MAX_TRIES = 6
 /** Grants that follow each other are told together. */
 const NEWS_MS = 50
+/** While this one fetches, the others are not told of a log that is not complete: they would ask for it. A grant made here waits this long only. */
+const MAX_GRANT_WAIT_MS = 2_000
 /** Before a whole log is sent unasked: up to this for each admin, together at most `MAX_SPREAD_MS`. */
 const SPREAD_MS = 300
 const MAX_SPREAD_MS = 30_000
@@ -53,9 +76,13 @@ const SPARE_BYTES = 256 * 1024
 const BUDGET_MS = 20_000
 /** A request over the budget waits this long at most, else it is refused, and asked again later. */
 const MAX_BUDGET_WAIT_MS = 2_000
+/** The wait before a request is refused. */
+const REFUSE_MS = 500
 
 const MIN_PARTS = 16
 const MAX_PARTS = 1024
+
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms).unref?.() })
 
 /** 64 bits, for comparing only: whoever could make two records with the same one is an admin, and may grant anyway. */
 export function hashOf(text) {
@@ -104,7 +131,7 @@ export function decodeTable(text) {
  * @param {object} opts
  * @param {import('../grant-log.mjs').GrantLog} opts.grantLog
  * @param {() => Set<string>} opts.adminNodes - The nodes of the other admins, none if this one is no admin.
- * @param {() => Set<string>} opts.sources - The nodes to fetch from while the log is empty and does not show its admins.
+ * @param {() => Set<string>} opts.sources - The nodes to fetch from first while the log does not show its admins.
  * @param {(to: string, message: object) => Promise<void>} opts.send - Rejects if `to` is not connected.
  * @param {(to: string, elements: string[], may: () => boolean) => Promise<{store: string}|false>} opts.sendElements - In pages, while
  *   `may()`. `store`: the open store that confirmed them. `false`: it does not answer pages. Rejects with
@@ -120,9 +147,9 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   /**
    * What the other nodes were told. `knows`: whether it knows these messages, `null` until known. `connected`: it did so since
    * the last round of tries began. `base`: what an earlier release has confirmed, as a `seq` of the log, with its open `store`;
-   * `check`: it may be another one now. `wanted`: the transfers to be made. `sent`: the bytes that count against its budget, at `sentAt`.
+   * `check`: it may be another one now. `wanted`: the transfers to be made, `stopped`: the one among them that is not wanted any more. `tellBy`: when it is told at the latest. `sent`: the bytes that count against its budget, at `sentAt`.
    * @type {Map<string, {knows: boolean|null, acked: boolean, base: number, store: string|undefined, check: boolean, connected: boolean,
-   *   running: boolean, again: boolean, wake: (() => void)|null, serving: boolean, wanted: Map<string, string>, sent: number, sentAt: number}>}
+   *   running: boolean, again: boolean, wake: (() => void)|null, serving: boolean, wanted: Map<string, object>, stopped: string|null, tellBy: number, sent: number, sentAt: number}>}
    */
   const others = new Map()
 
@@ -131,7 +158,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     if (!one) {
       one = {
         knows: null, acked: false, base: 0, store: undefined, check: false, connected: false,
-        running: false, again: false, wake: null, serving: false, wanted: new Map(), sent: 0, sentAt: 0,
+        running: false, again: false, wake: null, serving: false, wanted: new Map(), stopped: null, tellBy: Infinity, sent: 0, sentAt: 0,
       }
       others.set(id, one)
     }
@@ -170,10 +197,11 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
 
   // -- Telling -----------------------------------------------------------
 
-  /** Tell `id` what is here. `connected`: it may be another process than before. */
-  function tell(id, { connected = false } = {}) {
+  /** Tell `id` what is here. `connected`: it may be another process than before. `granted`: a grant was made here. */
+  function tell(id, { connected = false, granted = false } = {}) {
     if (!isAdmin(id)) return
     const one = other(id)
+    if (granted) one.tellBy = Math.min(one.tellBy, performance.now() + MAX_GRANT_WAIT_MS)
     if (connected) {
       if (one.knows === false) one.knows = null
       if (one.store === undefined) one.base = 0 // it does not say whether its store is the same
@@ -192,6 +220,8 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   async function run(id, one) {
     while (one.again && isAdmin(id)) {
       await pause(one, NEWS_MS)
+      while (isAdmin(id) && isFetching() && performance.now() < one.tellBy) await pause(one, NEWS_MS * 4)
+      one.tellBy = Infinity
       one.again = false
       one.connected = false
       let tries = 0
@@ -250,55 +280,91 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   // -- Fetching ----------------------------------------------------------
 
   /**
-   * The nodes to fetch from. `turn`: when it had its last one. `notBefore`: it has to wait until then. `fetch`: the one that is under way.
+   * The nodes to fetch from. `turn`: when it had its last one. `notBefore`: it has to wait until then. `fetch`: the one that is under way. `answered`: when its last `have` was.
    * In `stores`, `theirs` is the digest that the store told last, `fetched` the last one of which everything was fetched.
    * @typedef {{id: string, theirs: string|null, fetched: string|null, tries: number, notBefore: number}} Store
-   * @type {Map<string, {node: string, stores: Map<string, Store>, turn: number, fruitless: number, notBefore: number,
-   *   fetch: {id: string, settle: (ok: boolean) => void, touch: () => void}|null}>}
+   * `start`: of the fetch, `last`: when something new came, `bytes`: how much since `since`.
+   * @typedef {{id: string, store: Store, backwards: boolean, start: number, last: number, since: number, bytes: number, isSlow: boolean,
+   *   timer: any, settle: (ok: boolean, stop?: boolean) => void}} Fetch
+   * @type {Map<string, {node: string, stores: Map<string, Store>, turn: number, fruitless: number, notBefore: number, fetch: Fetch|null, answered: number}>}
    */
   const nodes = new Map()
   let turns = 0
-  /** The fetches that the others wait for. */
-  const first = new Set()
   let nextTimer = null
+  /** Since when nothing has come for a log that was just opened, `null` before anybody told it a digest. */
+  let quietSince = null
 
-  /** A log that is empty does not know its admins yet. What comes is checked by the log. */
-  const mayFetchFrom = (id) => !closed && (grantLog.seq === 0 ? sources() : adminNodes()).has(id)
+  /** Nothing is in effect in the log yet: who is an admin is not known. What comes is checked by the log. */
+  const isNew = () => grantLog.admins().length === 0
+  const isKnown = (id) => (isNew() ? sources() : adminNodes()).has(id)
 
   function handleHave(from, { digest, store: theirStore, ack }) {
-    if (!mayFetchFrom(from)) return
+    if (closed) return
+    const known = isKnown(from)
+    if (!known && !isNew()) return
     if (ack === true) return heard(other(from))
     if (typeof digest !== 'string' || digest.length > 64 || typeof theirStore !== 'string' || theirStore.length > 64) return
-    heard(other(from))
-    send(from, { have: { ack: true } }).catch(() => {})
     let node = nodes.get(from)
-    if (!node) nodes.set(from, node = { node: from, stores: new Map(), turn: 0, fruitless: 0, notBefore: 0, fetch: null })
-    const known = node.stores.get(theirStore) ?? { id: theirStore, theirs: null, fetched: null, tries: 0, notBefore: 0 }
+    if (!node) {
+      if (!known && [...nodes.keys()].filter((id) => !isKnown(id)).length >= MAX_UNKNOWN) return
+      nodes.set(from, node = { node: from, stores: new Map(), turn: 0, fruitless: 0, notBefore: 0, fetch: null, answered: -Infinity })
+    }
+    heard(other(from))
+    // Also if it has to wait: else it would send its log unasked, and so would the others. A node that is not known asks no more often than this.
+    const now = performance.now()
+    if (known || now - node.answered >= ACK_MS / 2) {
+      node.answered = now
+      send(from, { have: { ack: true } }).catch(() => {})
+    }
+    quietSince ??= now
+    const held = node.stores.get(theirStore) ?? { id: theirStore, theirs: null, fetched: null, tries: 0, notBefore: 0 }
     node.stores.delete(theirStore)
-    node.stores.set(theirStore, Object.assign(known, { theirs: digest, tries: 0, notBefore: 0 }))
+    node.stores.set(theirStore, Object.assign(held, { theirs: digest, tries: 0, notBefore: 0 }))
     if (node.stores.size > MAX_STORES) node.stores.delete(node.stores.keys().next().value)
     fetchNext()
   }
+
+  const isFetching = () => [...nodes.values()].some(({ fetch }) => fetch !== null && !fetch.isSlow)
 
   const isDone = ({ theirs, fetched }) => theirs === null || theirs === fetched
 
   /** What is the same as here now is done, also when something is added here later. */
   function settleSame() {
     const digest = grantLog.digest()
-    for (const { stores } of nodes.values()) for (const store of stores.values()) if (store.theirs === digest) store.fetched = digest
+    for (const { stores, fetch } of nodes.values()) {
+      for (const store of stores.values()) if (store.theirs === digest) store.fetched = digest
+      if (fetch && fetch.store.theirs === digest) fetch.settle(true, true)
+    }
   }
 
-  /** Start what may start now, and come back for what has to wait. With an empty log two at once, as nothing shows yet who is an admin still. */
+  /** Start what may start now, and come back for what has to wait. */
   function fetchNext() {
     clearTimeout(nextTimer)
     nextTimer = null
+    if (closed) return
     settleSame()
-    while (!closed && first.size < (grantLog.seq === 0 ? 2 : 1)) {
-      const now = performance.now()
+    // One that is no admin, as is known now.
+    if (!isNew()) for (const { node, fetch } of nodes.values()) if (!isKnown(node)) fetch?.settle(false, true)
+    const now = performance.now()
+    let wait = Infinity
+    /** @returns {boolean} Whether there may be another one. */
+    const start = (known) => {
+      const running = [...nodes.values()].filter(({ node, fetch }) => fetch && isKnown(node) === known).map(({ fetch }) => fetch).sort((a, b) => a.start - b.start)
+      if (running.length >= (known ? MAX_FETCHES : MAX_UNKNOWN_FETCHES)) return false
+      const [first, second] = running.filter(({ isSlow }) => !isSlow)
+      if (first) {
+        // One is enough as soon as the log shows its admins: the other would send the same.
+        if (!isNew()) second?.settle(false, true)
+        const left = first.start + NEW_MS - now
+        if (!isNew() || second) return false
+        if (left > 0) {
+          wait = Math.min(wait, left)
+          return false
+        }
+      }
       let next = null
-      let wait = Infinity
       for (const node of nodes.values()) {
-        if (node.fetch || !mayFetchFrom(node.node)) continue
+        if (node.fetch || isKnown(node.node) !== known) continue
         for (const store of node.stores.values()) {
           if (isDone(store)) continue
           const from = Math.max(node.notBefore, store.notBefore)
@@ -306,18 +372,23 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
           else if (!next || node.turn < next.node.turn) next = { node, store }
         }
       }
-      if (!next) {
-        if (wait < Infinity) {
-          nextTimer = setTimeout(fetchNext, wait)
-          nextTimer.unref?.()
-        }
-        return
-      }
-      fetchFrom(next.node, next.store)
+      if (!next) return false
+      fetchFrom(next.node, next.store, running.some(({ backwards }) => !backwards))
+      return true
+    }
+    while (start(true));
+    if (isNew() && quietSince !== null) {
+      const left = quietSince + UNKNOWN_MS - now
+      if (left > 0) wait = Math.min(wait, left)
+      else while (start(false));
+    }
+    if (wait < Infinity) {
+      nextTimer = setTimeout(fetchNext, wait + 1)
+      nextTimer.unref?.()
     }
   }
 
-  async function fetchFrom(node, store) {
+  async function fetchFrom(node, store, backwards) {
     node.turn = ++turns
     // Behind the other stores of this node.
     node.stores.delete(store.id)
@@ -325,12 +396,13 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     const { theirs } = store
     const before = grantLog.digest()
     let ok = null
-    try { ok = await fetchOnce(node, store) } catch { /* not connected: it tells again when it connects */ }
+    try { ok = await fetchOnce(node, store, backwards) } catch { /* not connected: it tells again when it connects */ }
     if (closed) return
     if (ok === null) {
       store.theirs = null
     } else {
-      node.fruitless = grantLog.digest() === before ? node.fruitless + 1 : 0
+      const isFruitless = grantLog.digest() === before
+      node.fruitless = isFruitless ? node.fruitless + 1 : 0
       const pause = node.fruitless < MAX_FRUITLESS ? 0 : Math.min(RETRY_MS * 2 ** (node.fruitless - MAX_FRUITLESS), MAX_PAUSE_MS)
       node.notBefore = performance.now() + pause
       if (ok) {
@@ -338,11 +410,11 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
         store.tries = 0
         if (grantLog.digest() !== theirs) tell(node.node) // there is something here that it lacks
       } else if (store.theirs === theirs) {
-        store.tries += 1
+        store.tries = isFruitless ? store.tries + 1 : 1
         store.notBefore = performance.now() + backoff(store.tries)
         if (store.tries >= MAX_TRIES) {
           store.theirs = null
-          onGivenUp(node.node)
+          if (isAdmin(node.node)) onGivenUp(node.node)
         }
       }
     }
@@ -350,29 +422,42 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   }
 
   /** @returns {Promise<boolean>} Whether everything came. */
-  function fetchOnce(node, store) {
+  function fetchOnce(node, store, backwards) {
     const id = newId()
+    const start = performance.now()
     return new Promise((resolve, reject) => {
-      const giveWay = () => { if (first.delete(id)) fetchNext() }
-      const timers = { idle: null, slow: null, turn: setTimeout(giveWay, MAX_TURN_MS), all: setTimeout(() => settle(false), MAX_FETCH_MS) }
-      const settle = (ok) => {
-        for (const timer of Object.values(timers)) clearTimeout(timer)
-        first.delete(id)
-        if (node.fetch?.id === id) node.fetch = null
+      const settle = (ok, stop = false) => {
+        if (node.fetch !== fetch) return
+        node.fetch = null
+        clearTimeout(fetch.timer)
+        if (stop) send(node.node, { want: { id, store: store.id, stop: true } }).catch(() => {})
         resolve(ok)
       }
-      const touch = () => {
-        clearTimeout(timers.idle)
-        clearTimeout(timers.slow)
-        timers.idle = setTimeout(settle, IDLE_MS, false)
-        timers.slow = setTimeout(giveWay, SLOW_MS)
-        for (const timer of Object.values(timers)) timer.unref?.()
-      }
-      first.add(id)
-      node.fetch = { id, settle, touch }
-      touch()
-      send(node.node, { want: { id, store: store.id, have: encodeTable(grantLog.table()) } }).catch((err) => { reject(err); settle(false) })
+      /** @type {Fetch} */
+      const fetch = { id, store, backwards, start, last: start, since: start, bytes: 0, isSlow: false, timer: null, settle }
+      node.fetch = fetch
+      watch(fetch)
+      send(node.node, { want: { id, store: store.id, have: encodeTable(grantLog.table()), ...(backwards ? { backwards } : {}) } }).catch((err) => { reject(err); settle(false) })
     })
+  }
+
+  /** Look whether something new comes, now and when that can change. */
+  function watch(fetch) {
+    clearTimeout(fetch.timer)
+    const now = performance.now()
+    if (now - fetch.last >= IDLE_MS || now - fetch.start >= MAX_FETCH_MS) return fetch.settle(false, true)
+    const wasSlow = fetch.isSlow
+    if (now - fetch.since >= TURN_MS) {
+      fetch.isSlow = fetch.bytes < MIN_TURN_BYTES
+      fetch.since = now
+      fetch.bytes = 0
+    }
+    const slowAt = fetch.last + (fetch.last === fetch.start ? FIRST_MS : SLOW_MS)
+    if (now >= slowAt || now - fetch.start >= MAX_TURN_MS) fetch.isSlow = true
+    const next = [slowAt, fetch.since + TURN_MS, fetch.start + MAX_TURN_MS, fetch.last + IDLE_MS, fetch.start + MAX_FETCH_MS].filter((at) => at > now)
+    fetch.timer = setTimeout(watch, Math.min(...next) - now + 1, fetch)
+    fetch.timer.unref?.()
+    if (fetch.isSlow && !wasSlow) queueMicrotask(fetchNext)
   }
 
   function handleGave(from, { id, ok }) {
@@ -382,18 +467,24 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
 
   // -- Answering ---------------------------------------------------------
 
-  async function handleWant(from, { id: newest, store: wantedStore, have: theirs }) {
+  async function handleWant(from, { id: newest, store: wantedStore, have: theirs, backwards, stop }) {
     if (!isAdmin(from) || wantedStore !== store || typeof newest !== 'string' || newest.length > 64) return
     const one = other(from)
     heard(one)
-    if (one.wanted.size < MAX_WANTED) one.wanted.set(newest, theirs)
+    if (stop === true) {
+      if (!one.wanted.delete(newest)) one.stopped = newest
+      return
+    }
+    if (one.wanted.size < MAX_WANTED) one.wanted.set(newest, { have: theirs, backwards: backwards === true })
     if (one.serving) return
     one.serving = true
     while (one.wanted.size > 0 && isAdmin(from)) {
-      const [[id, have]] = one.wanted
+      const [[id, { have, backwards: isBackwards }]] = one.wanted
       one.wanted.delete(id)
       const table = decodeTable(have)
-      const ok = table !== null && await serve(from, one, table).catch(() => false) // it asks again
+      const ok = table !== null && await serve(from, one, table, { isBackwards, may: () => isAdmin(from) && one.stopped !== id }).catch(() => false) // it asks again
+      if (one.stopped === id) continue
+      if (!ok) await sleep(REFUSE_MS)
       if (isAdmin(from)) await send(from, { gave: { id, ok } }).catch(() => {})
     }
     one.wanted.clear()
@@ -401,15 +492,15 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   }
 
   /** @returns {Promise<boolean>} Whether it has got everything. */
-  async function serve(to, one, table) {
-    for (const elements of grantLog.lackedBy(table)) {
+  async function serve(to, one, table, { isBackwards, may }) {
+    for (const elements of grantLog.lackedBy(table, { backwards: isBackwards })) {
       const missing = missingBudget(one, elements)
       if (missing > MAX_BUDGET_WAIT_MS) return false
       if (missing > 0) {
-        await new Promise((resolve) => { setTimeout(resolve, missing + 1).unref?.() })
+        await sleep(missing + 1)
         if (missingBudget(one, elements) > 0) return false
       }
-      if (!isAdmin(to) || await sendElements(to, elements, () => isAdmin(to)) === false) return false
+      if (!may() || await sendElements(to, elements, may) === false) return false
     }
     return true
   }
@@ -419,9 +510,20 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     handleHave,
     handleWant,
     handleGave,
-    /** A page with something new came from `from`. */
-    touch(from) {
-      nodes.get(from)?.fetch?.touch()
+    /** `from` sent this many bytes of valid records that were not here. */
+    gotNew(from, bytes) {
+      const fetch = nodes.get(from)?.fetch
+      if (!fetch) return
+      const now = performance.now()
+      if (isNew() && quietSince !== null) quietSince = now
+      fetch.last = now
+      fetch.bytes += bytes
+      if (now - fetch.start < MAX_TURN_MS && fetch.bytes >= MIN_TURN_BYTES) fetch.isSlow = false
+      watch(fetch)
+    },
+    /** A log, or the last page of one, was merged. */
+    merged() {
+      if (nodes.size > 0) fetchNext()
     },
     close() {
       closed = true
