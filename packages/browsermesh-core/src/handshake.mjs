@@ -1221,6 +1221,7 @@ export class HandshakeCoordinator {
    * @property {object} [replaceTimer] - Answering side: runs until `next` takes over.
    * @property {boolean} [answered] - Offering side: an answer has come.
    * @property {number} [answeredAt] - Offering side: when it came.
+   * @property {boolean} [asked] - Offering side: the peer has asked for the offer. If it asks again, it no longer has it.
    * @property {boolean} [retried] - Offering side: it has offered once more, as a connection closed by itself. It does so only once.
    * @property {object} [deserted] - Offering side: the transport that the peer has given up, see `#handleOfferRequest()`.
    * @property {(err: Error) => void} [abort] - Answering side: end the attempt that is under way.
@@ -1499,7 +1500,12 @@ export class HandshakeCoordinator {
 
     // The peer may not offer and asked us to. connectToPeer() reuses a
     // negotiation that has started since, so a repeated request is harmless.
-    if (offer?.type === REQUEST_OFFER) return this.connectToPeer(remotePodId, opts)
+    if (offer?.type === REQUEST_OFFER) {
+      const dial = this.connectToPeer(remotePodId, opts)
+      const entry = this.#peerConnections.get(remotePodId)
+      if (entry) entry.asked = true
+      return dial
+    }
 
     // Glare handling (#202): mirror connectToPeer()'s dedup.
     const existing = this.#current(remotePodId)
@@ -1810,27 +1816,32 @@ export class HandshakeCoordinator {
     const existing = this.#current(remotePodId)
     if (existing) {
       this.#onLog(2, `Ignoring offer request from ${remotePodId}: already negotiating or connected`)
-      // Before its answer, the peer asks for the offer that is on its way (glare). After it, it has closed and dials again.
+      // Before its answer, the peer asks once for the offer that is on its way (glare), and once more when its side has closed
+      // before it could answer (#662). After its answer, it has closed and dials again.
       if (existing.connected || existing.answered) existing.next = { offer: { type: REQUEST_OFFER }, at: Date.now() }
-      if (existing.answered && !existing.connected && !existing.retried) this.#replaceIfDeserted(remotePodId, existing)
+      if ((existing.answered || existing.asked) && !existing.connected && !existing.retried) this.#replaceIfDeserted(remotePodId, existing)
+      existing.asked = true
       return
     }
     this.#fire('incoming', { remotePodId, offer: { type: REQUEST_OFFER } })
   }
 
   /**
-   * A peer that asks for an offer after its answer has probably lost its side of the connection, which this side cannot see. Give
-   * the attempt 3 s from the answer, as the request may have been overtaken by it, and then offer once more.
+   * A peer that asks for an offer after its answer, or again before it, has probably lost its side of the connection, which this
+   * side cannot see. Give the attempt 3 s from the answer (it may have overtaken the request), or without one from the request
+   * (two dials of the peer ask twice), and then offer once more.
    * @param {string} remotePodId
    * @param {PeerEntry} entry
    */
   #replaceIfDeserted(remotePodId, entry) {
-    const { transport, answeredAt } = entry
+    const { transport, answered, answeredAt } = entry
+    if (!transport) return // nothing is offered yet
     setTimeout(() => {
+      if (!answered && entry.answered) return // it did have the offer
       if (entry.connected || entry.retried || entry.transport !== transport || this.#peerConnections.get(remotePodId) !== entry) return
       entry.deserted = transport
       closeQuietly(transport)
-    }, Math.max(0, answeredAt + SLOW_ANSWER_MS - Date.now()))
+    }, Math.max(0, (answered ? answeredAt : Date.now()) + SLOW_ANSWER_MS - Date.now()))
   }
 
   /**

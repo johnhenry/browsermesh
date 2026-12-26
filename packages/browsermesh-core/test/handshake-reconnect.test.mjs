@@ -857,6 +857,58 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
     assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
   })
 
+  it('hi dials, and its side closes before the answer is sent: lo offers again 3 s after the second request (#662)', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    let n = 0
+    const w = world({ drop: (kind) => {
+      if (kind !== 'answer' || ++n > 1) return false
+      queueMicrotask(() => early(w.hi.live()[0]))
+      return true
+    } })
+    let session = null
+    w.hi.coord.connectToPeer(LO, { timeout: 15_000 }).then((s) => { session = s }, () => {})
+    await flush()
+    const run = async (ms) => { for (let i = 0; i < ms / 50; i++) { mock.timers.tick(50); await flush() } }
+    assert.equal(w.sent.filter(({ kind }) => kind === 'ask').length, 2)
+    await run(2950)
+    assert.equal(w.lo.made.length, 1)
+    await run(1000)
+    assert.equal(session?.transport.state, 'connected')
+    assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
+  })
+
+  it('requests while an offer waits for its answer: one replaces nothing, more do it once, and an answer in time prevents it (#662)', async () => {
+    const start = async (dialler) => {
+      mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      const held = []
+      const w = world({ drop: (kind) => { if (kind !== 'answer') return false; held.push(w.sent.at(-1).data); return held.length === 1 } })
+      const dial = w[dialler].coord.connectToPeer(dialler === 'lo' ? HI : LO)
+      dial.catch(() => {})
+      await flush()
+      const run = async (ms) => { for (let i = 0; i < ms / 50; i++) { mock.timers.tick(50); await flush() } }
+      return { w, dial, run, held, ask: () => w.hi.signalingClient.requestOffer(LO) }
+    }
+    // lo dials by itself: the one request of hi has crossed the offer.
+    const crossed = await start('lo')
+    crossed.ask()
+    await crossed.run(10_000)
+    assert.equal(crossed.w.lo.made.length, 1)
+    mock.timers.reset()
+
+    const late = await start('hi')
+    late.ask()
+    await late.run(2000)
+    late.w.deliver(HI, LO, 'answer', { answer: { ...late.held[0].answer, to: sdpOf(1) } })
+    assert.equal((await late.dial).transport.state, 'connected')
+    await late.run(10_000)
+    assert.equal(late.w.lo.made.length, 1)
+    mock.timers.reset()
+
+    const many = await start('hi')
+    for (let i = 0; i < 8; i++) { many.ask(); await many.run(1000) }
+    assert.equal(many.w.lo.made.length, 2)
+  })
+
   it('requests after the answer replace an attempt once, however many come, and none that has connected', async () => {
     const { w, run } = await dialled('lo', [], { times: Infinity })
     const ask = () => w.hi.signalingClient.requestOffer(LO)
