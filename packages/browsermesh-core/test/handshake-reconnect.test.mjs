@@ -808,7 +808,7 @@ describe('HandshakeCoordinator: the first answer belongs to another offer (#574)
 describe('HandshakeCoordinator: a new connection closes by itself (#570)', () => {
   const early = (t) => { t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY' })); t.over(false) }
   /** The first `times` connections do not open, and close on `sides` when the answer is there. */
-  async function dialled(dialler, sides, { times = 1, code, lostOffer } = {}, dialOpts = {}) {
+  async function dialled(dialler, sides, { times = 1, code, lostOffer, saysSo = true } = {}, dialOpts = {}) {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     let n = 0
     const w = world({ drop: (kind, nth) => {
@@ -823,6 +823,7 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
       })
       return true
     } })
+    if (!saysSo) w.hi.signalingClient.sendOfferFailed = undefined
     let result = null
     w[dialler].coord.connectToPeer(dialler === 'lo' ? HI : LO, dialOpts).then((session) => { result = { session } }, (error) => { result = { error } })
     await flush()
@@ -858,8 +859,7 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
   }
 
   it('hi dials, and only hi notices, but does not say so (an earlier release): lo gives the attempt 3 s, offers again, and the dial connects', async () => {
-    const { w, run, result } = await dialled('hi', ['hi'])
-    w.hi.signalingClient.sendOfferFailed = undefined
+    const { w, run, result } = await dialled('hi', ['hi'], { saysSo: false })
     await run(2950)
     assert.deepEqual([w.lo.made.length, result()], [1, null])
     await run(1000)
