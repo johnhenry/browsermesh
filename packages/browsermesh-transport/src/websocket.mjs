@@ -5,6 +5,7 @@ import { resolveIceTransportPolicy } from './webrtc.mjs'
 import { DataChannelSendQueue, resolveSendBuffer } from './data-channel-send-queue.mjs'
 import { padTo, unpad } from '@johnhenry/browsermesh-primitives';
 import { timerMs } from './internal/timer-ms.mjs';
+import { isTooLargeToHold } from './internal/candidate-size.mjs';
 /**
 // STATUS: INTEGRATED — wired into the `Pod` lifecycle (@johnhenry/browsermesh-pod), proven via E2E testing
  * websocket.mjs -- WebSocket, WebRTC & WebTransport Adapters.
@@ -831,7 +832,8 @@ export class WebRTCTransport {
   #addRemoteCandidate(candidate) {
     if (!this.#pc) return;
     if (!this.#remoteDescribed) {
-      if (this.#heldCandidates.length < MAX_HELD_CANDIDATES) this.#heldCandidates.push(candidate);
+      if (isTooLargeToHold(candidate)) silentCatch('websocket', 'drop-early-ice-candidate', new Error('too large'));
+      else if (this.#heldCandidates.length < MAX_HELD_CANDIDATES) this.#heldCandidates.push(candidate);
       else silentCatch('websocket', 'drop-early-ice-candidate', new Error(`more than ${MAX_HELD_CANDIDATES} candidates before the remote description`));
       return;
     }
