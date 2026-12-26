@@ -1608,6 +1608,48 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     await assert.rejects(low.conn.reconnect({ force: true }).then((offer) => high.conn.handleOffer(older(offer))), isIgnored)
   })
 
+  it('node-datachannel makes an offer on the answering side only when it is told to apply one', async () => {
+    const lazy = async () => {
+      const both = await pair()
+      const { pc } = both.high
+      let made
+      const offer = new Promise((resolve) => { made = resolve })
+      pc.createOffer = () => offer
+      pc.getSenders = () => { throw new Error('Not implemented') }
+      pc.restartIce = pc.getSenders
+      const apply = pc.setLocalDescription.bind(pc)
+      pc.asked = 0
+      pc.setLocalDescription = async (desc) => {
+        if (desc.type === 'offer' && !desc.sdp) { pc.asked += 1; setTimeout(made, 5, { type: 'offer', sdp: 'v=0\r\no=2\r\na=ice-ufrag:lazy\r\n' }); return }
+        await apply(desc)
+      }
+      return both
+    }
+    const one = await lazy()
+    assert.match((await restart(one.high)).sdp, /lazy/)
+
+    // The peer's offer comes while it is made: there is nothing left to do.
+    const two = await lazy()
+    const own = restart(two.high)
+    await two.low.conn.handleAnswer(await two.high.conn.handleOffer(await restart(two.low)))
+    assert.equal(await own, null)
+
+    const three = await lazy()
+    const closed = restart(three.high)
+    three.high.conn.close()
+    await assert.rejects(closed, /closed/i)
+
+    // Not on any other stack, however long its createOffer() takes.
+    const browser = await lazy()
+    const { pc } = browser.high
+    pc.getSenders = () => []
+    const slow = restart(browser.high)
+    await new Promise((r) => { setTimeout(r, 300) })
+    assert.equal(pc.asked, 0)
+    browser.high.conn.close()
+    await assert.rejects(slow, /closed/i)
+  })
+
   it('an offer that was not given out yet gives way', async () => {
     for (const step of ['createOffer', 'setLocalDescription']) {
       const { low, high } = await pair()

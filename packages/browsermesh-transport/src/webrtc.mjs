@@ -281,6 +281,13 @@ const hasUfrag = (sdp, ufrag) => sdp.split(/\r?\n/).includes(`a=ice-ufrag:${ufra
 /** The ICE generation of a description: with BUNDLE every m-line has the same one. */
 const generationOf = (sdp) => /^a=ice-ufrag:(\S+)/m.exec(sdp ?? '')?.[1] ?? null
 
+/** The polyfill of node-datachannel has these methods only to throw; those of a browser have no side effect and do not throw. */
+function isNodeDatachannel(pc) {
+  if (typeof pc.getSenders !== 'function') return false
+  try { pc.getSenders() } catch { return true }
+  return false
+}
+
 /** Says in an answer which offer it is for. */
 function answerTo({ sdp }) {
   const generation = generationOf(sdp)
@@ -1218,11 +1225,12 @@ export class WebRTCPeerConnection {
     }
 
     this.#dropOwnOffer()
-    const own = this.#ownOffer = { offer: null, at: 0, resend: null, restarts: false }
+    const own = this.#ownOffer = { offer: null, at: 0, resend: null, restarts: false, stop: () => {} }
+    const stopped = new Promise((resolve) => { own.stop = resolve })
     const before = generationOf(pc.localDescription?.sdp)
     const gaveWay = () => this.#ownOffer !== own
     try {
-      const offer = await this.#step(pc, () => pc.createOffer({ iceRestart: true }))
+      const offer = await this.#step(pc, () => Promise.race([this.#makeOffer(pc), stopped]))
       if (gaveWay()) return null
       await this.#step(pc, () => pc.setLocalDescription(offer))
       if (gaveWay()) return null
@@ -1304,7 +1312,22 @@ export class WebRTCPeerConnection {
 
   #dropOwnOffer() {
     clearTimeout(this.#ownOffer?.resend)
+    this.#ownOffer?.stop()
     this.#ownOffer = null
+  }
+
+  /**
+   * On node-datachannel (0.33.7) `createOffer()` only waits for the offer that
+   * `setLocalDescription()` makes. On the side that answered there was none
+   * yet, so there it has to be made this way. Never in a browser: that would
+   * be a second offer, without the ICE restart.
+   */
+  #makeOffer(pc) {
+    const offer = pc.createOffer({ iceRestart: true })
+    if (pc.localDescription?.type !== 'answer' || !isNodeDatachannel(pc)) return offer
+    // Not implemented there (0.33.7). If it is one day, the offer has to be one for a restart.
+    try { pc.restartIce() } catch (e) { silentCatch('webrtc', 'restart-ice', e) }
+    return Promise.all([offer, pc.setLocalDescription({ type: 'offer' })]).then(([made]) => made)
   }
 
   /**
