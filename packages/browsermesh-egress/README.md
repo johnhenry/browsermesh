@@ -700,8 +700,8 @@ is not encrypted inside them.
 id (the id a consumer connects to), applies the grants of a JSON file, and prints one line per audit event.
 
 ```
-npx browsermesh-egress --config grants.json --signaling wss://signal.example --identity ./egress-identity.json
-npx browsermesh-egress --config grants.json --dry-run        # print what would be allowed, start nothing, touch no key
+npx @johnhenry/browsermesh-egress --config grants.json --signaling wss://signal.example --identity ./egress-identity.json
+npx @johnhenry/browsermesh-egress --config grants.json --dry-run        # print what would be allowed, start nothing, touch no key
 ```
 
 ```json
