@@ -105,6 +105,8 @@ Locally you may point Playwright at a browser you already have with
   specs above use: a data channel that does not open is recorded (the states, candidates and DTLS state of both ends) as
   `handshake-1.json`. In Firefox a silent stall like #528 is then tried once more, and CI keeps the record also when that
   passes. A stall in another browser, a second one, and a signalling step that throws at either end fail the test.
+- One realm identity from one seed (`realm-derivation.spec.mjs`): the pinned vector in every browser, and, through the core package,
+  the same identity again after a reload from the sealed seed that the page had stored (#479).
 - The full node in a page (`realm-node.spec.mjs`, #479): `createMeshNode` from the apps package root, which no other
   spec loads, boots under the strict policy with the `realm` option (the realm package imported lazily, the signed
   descriptor made in the test process and handed in as text) and `node.realm` holds the descriptor; without the option
