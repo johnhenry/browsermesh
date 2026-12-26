@@ -7,5 +7,5 @@
 - A chunk that arrives by the push counts as well. It is checked against its hash, as before.
 - The time limits of `createChunkReplicationService()` (`haveQueryTimeoutMs`, `fetchTimeoutMs`) count from the last data of a peer that has access to the bucket, up to 32 times for each peer. Data of a peer without access changes nothing.
 - One chunk takes at most 30 s in all (new option `fetchTotalMs`).
-- When a peer says that it has the chunk and then does not deliver it, the other peers that said so are tried as well, also when they answered a little later.
+- When a peer does not deliver a chunk, the others that say they have it are tried also when they answer after `haveQueryTimeoutMs`, and those with known access come first.
 - A peer that sends nothing is given up after the same time as before.
