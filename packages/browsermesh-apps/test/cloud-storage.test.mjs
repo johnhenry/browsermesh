@@ -76,9 +76,10 @@ async function createPeer(label) {
  * needs: `podId`, `wallet`, `registry`, `sendTo()`, `onIncomingData()`.
  * `maxMessageBytes`: a larger message is refused, as a WebRTC data channel does.
  * `drop(toPodId, data)`: messages that never arrive.
- * `bytesPerMs`: how fast messages to one peer arrive, one after the other.
+ * `bytesPerMs`: how fast messages from one peer to another arrive, one after the other; a number, or `(from, to) => number`.
+ * `overtakeBytes`: smaller messages do not wait for that, as on a channel of their own.
  */
-function createBus({ hold, drop, maxMessageBytes = Infinity, bytesPerMs = Infinity, onSend } = {}) {
+function createBus({ hold, drop, maxMessageBytes = Infinity, bytesPerMs = Infinity, overtakeBytes = 0, onSend } = {}) {
   const freeAt = new Map()
   const listenersByPod = new Map()
   /** Sends `hold(toPodId, data)` kept back, in order, until `release()`. */
@@ -114,9 +115,12 @@ function createBus({ hold, drop, maxMessageBytes = Infinity, bytesPerMs = Infini
           }
           if (drop?.(pubKey, data)) return
           if (holding && hold(pubKey, data)) held.push(deliver)
+          else if (size < overtakeBytes) setTimeout(deliver, 1)
           else if (bytesPerMs !== Infinity) {
-            const at = Math.max(freeAt.get(pubKey) ?? 0, performance.now()) + size / bytesPerMs
-            freeAt.set(pubKey, at)
+            const link = `${podId}>${pubKey}`
+            const speed = typeof bytesPerMs === 'function' ? bytesPerMs(podId, pubKey) : bytesPerMs
+            const at = Math.max(freeAt.get(link) ?? 0, performance.now()) + size / speed
+            freeAt.set(link, at)
             setTimeout(deliver, at - performance.now())
           }
           else queueMicrotask(deliver)
@@ -1414,6 +1418,101 @@ describe('CloudStorage: every chunk fits one message between peers', () => {
     }
     node.a.sendTo = send
     assert.ok(same(await b.get('k'), pattern(10)))
+  })
+})
+
+describe('CloudStorage: get() on a replica while the object is still being sent (#581)', { concurrency: true }, () => {
+  const pattern = (n) => { const d = new Uint8Array(n); for (let i = 0; i < n; i++) d[i] = (i * 31) % 251; return d }
+  const same = (a, b) => assert.ok(Buffer.from(a).equals(Buffer.from(b)))
+
+  /** alice (admin) puts to the replica bob; `busOptions` get the identities. */
+  async function sending(t, busOptions, more = []) {
+    const peers = {}
+    for (const name of ['alice', 'bob', ...more]) peers[name] = await createPeer(name)
+    for (const x of Object.values(peers)) for (const y of Object.values(peers)) if (x !== y) markConnected(x, y)
+    const sent = []
+    const bus = createBus({ maxMessageBytes: MAX_LINK_MESSAGE_BYTES, onSend: (m) => sent.push(m), ...busOptions(peers) })
+    const stores = {}
+    for (const [name, peer] of Object.entries(peers)) stores[name] = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(peer), dbName: freshDbName(`push-${name}`) })
+    t.after(async () => { for (const store of Object.values(stores)) await store.close() })
+    await stores.alice.becomeAdmin()
+    for (const name of ['bob', ...more]) { // the others must know that bob may read
+      await stores.alice.grant(peers[name].podId, ['read', 'write', 'list'])
+      await stores.alice.designateReplica(peers[name].podId)
+    }
+    return { ...stores, peers, sent }
+  }
+
+  for (const [speed, size] of [[500, 3_000_000], [200, 2_000_000]]) {
+    it(`${speed / 1000} MB/s: it gets the object, and a later get() asks nobody`, async (t) => {
+      const { alice, bob, sent } = await sending(t, () => ({ bytesPerMs: speed }))
+      const data = pattern(size)
+      const { durability } = await alice.put('big', data)
+      assert.equal(durability, 'local-only', 'it is still being sent')
+      same(await bob.get('big', { manifestWaitMs: 10_000 }), data)
+      sent.length = 0
+      same(await bob.get('big'), data)
+      assert.deepEqual(sent.filter((m) => m.data.kind === 'chunk-have-query'), [])
+    })
+  }
+
+  it('eight get() at once at 0.5 MB/s: all get their object', async (t) => {
+    const { alice, bob } = await sending(t, () => ({ bytesPerMs: 500 }))
+    const objects = Array.from({ length: 8 }, (_, i) => pattern(500_000).fill(i, 0, 1000))
+    await Promise.all(objects.map((data, i) => alice.put(`o${i}`, data)))
+    const got = await Promise.all(objects.map((_, i) => bob.get(`o${i}`, { manifestWaitMs: 10_000 })))
+    for (const [i, data] of objects.entries()) same(got[i], data)
+  })
+
+  it('small messages that overtake the data: it gets the object too', async (t) => {
+    const { alice, bob } = await sending(t, () => ({ bytesPerMs: 500, overtakeBytes: 60_000 }))
+    const data = pattern(3_000_000)
+    await alice.put('big', data)
+    same(await bob.get('big', { manifestWaitMs: 10_000 }), data)
+  })
+
+  it('the sender dies halfway: get() fails soon after', async (t) => {
+    let pushed = 0
+    let diedAt = null
+    const { alice, bob } = await sending(t, ({ bob: { podId } }) => ({
+      bytesPerMs: 500,
+      drop: (to, m) => {
+        if (to === podId && m.kind === 'chunk-push' && ++pushed === 12) diedAt = Date.now()
+        return diedAt !== null
+      },
+    }))
+    await alice.put('big', pattern(6_000_000))
+    await assert.rejects(bob.get('big', { manifestWaitMs: 10_000 }), /no connected peer has chunk|timed out/)
+    assert.ok(diedAt, 'it died after it had begun')
+    // What was on the way at that moment still arrives: about 2 MB, in about 5 s.
+    assert.ok(Date.now() - diedAt < 12_000, `${Date.now() - diedAt} ms after the last message was sent`)
+  })
+
+  it('the store is closed while get() waits for a chunk: it ends with an error (#589)', async (t) => {
+    let asked
+    const waits = new Promise((resolve) => { asked = resolve })
+    const { alice, bob } = await sending(t, () => ({
+      drop: (_to, m) => { if (m.kind === 'chunk-have-query') asked(); return m.kind === 'chunk-push' || m.kind === 'chunk-have-query' },
+    }))
+    await alice.put('big', pattern(1000))
+    const ended = assert.rejects(bob.get('big', { manifestWaitMs: 10_000 }), /was closed/)
+    await waits
+    await bob.close()
+    await ended
+  })
+
+  it('two peers have it, one on a slow link: get() does not wait for the slow one', async (t) => {
+    let asked = null
+    const { alice, bob, carol, peers } = await sending(t, ({ alice: a, bob: b }) => ({
+      onSend: ({ data: m }) => { if (m.kind === 'chunk-have-query') asked ??= Date.now() },
+      bytesPerMs: (from, to) => (from === a.podId && to === b.podId ? 200 : 20_000),
+    }), ['carol'])
+    const data = pattern(3_000_000) // 20 s on the slow link
+    assert.deepEqual((await alice.put('big', data)).replicatedTo, [peers.carol.podId])
+    same(await bob.get('big', { manifestWaitMs: 20_000 }), data)
+    // The list itself comes only from alice, over the slow link. From then on:
+    assert.ok(Date.now() - asked < 5000, `${Date.now() - asked} ms`)
+    same(await carol.get('big'), data)
   })
 })
 

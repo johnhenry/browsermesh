@@ -181,7 +181,7 @@ coordinator.onIncomingConnection(({ remotePodId, offer }) => {
 
 Only the lower pod id of a pair ever sends an offer, so two pods that dial each other at once end with one connection. When the higher id calls, it asks the other pod for its offer: the listener above then receives `offer` as `{ type: 'request-offer' }` (no `sdp`), and `acceptConnection()` sends the offer. A pod that does not accept sends nothing, and the caller times out.
 
-The request travels as `{ type: 'signal', signal: 'request-offer' }`, which existing signalling servers already forward. A pod on a release that predates it ignores it: the higher id's call then times out unless that pod dials too, as it always did.
+The request travels as `{ type: 'signal', signal: 'request-offer' }`, which existing signalling servers already forward. A pod on a release that predates it ignores it: the higher id's call then times out unless that pod dials too, as it always did. If you pass a signalling client of your own, its `requestOffer()` and `sendAnswer()` messages must reach the other pod in the order in which they were called: a request that arrives after the answer counts as a sign that the connection was lost, and a slow one is then replaced.
 
 When a connection closes, the coordinator forgets it, and the next `connectToPeer()` makes a new one, also when you call it in the transport's own `close` handler.
 
