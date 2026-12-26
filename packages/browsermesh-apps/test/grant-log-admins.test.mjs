@@ -196,6 +196,36 @@ describe('many admins', { concurrency: true }, () => {
     await waitFor(() => knows('dave', 'read')(bob) && bob.api.effective().admins.includes(carol.podId), 'bob has the grants of carol', 30_000)
   })
 
+  it('one that is getting a log and does not know yet that the other is an admin is not sent the whole log', { timeout: 120_000 }, async (t) => {
+    // What carol sends without being asked, as with a connection: bob would know from it that she is an admin.
+    let isLost = () => false
+    const { links, admins: [alice, bob, carol, dave], logBytes } = await createAdmins(t, 4, { records: 1500, drop: (from, to, data) => isLost(from, to) && Boolean(data.page) })
+    isLost = (from, to) => from === carol.podId && to === bob.podId
+    await alice.api.revoke(carol.podId, 'admin')
+    await waitFor(() => [bob, carol, dave].every(({ api }) => !api.effective().admins.includes(carol.podId)), 'carol is no admin')
+    for (const [a, b] of [[alice, bob], [alice, dave], [bob, carol], [bob, dave], [carol, dave]]) links.disconnect(a.podId, b.podId)
+    await alice.api.grant(carol.podId, 'admin')
+    carol.handle.teardown() // opened anew, she does not know which release bob has
+    links.disconnect(alice.podId, carol.podId)
+    carol.open()
+    links.connect(alice.podId, carol.podId)
+    await waitFor(() => knows('someone', 'extra-1499')(carol) && carol.api.effective().admins.includes(carol.podId), 'carol has the log', 30_000)
+    await dave.api.grant('someone', Array.from({ length: 3000 }, (_, i) => `more-${i}`))
+    links.download.set(bob.podId, 200) // about 5 s for what dave has
+    links.sent.length = 0
+    links.connect(bob.podId, dave.podId)
+    links.connect(bob.podId, carol.podId)
+    await waitFor(() => knows('someone', 'more-2999')(bob), 'bob has the grants of dave', 60_000)
+    assert.ok(!bob.api.effective().admins.includes(carol.podId), 'bob did not know of carol until now')
+    const fromCarol = () => links.sent.filter(({ from, to, data }) => from === carol.podId && to === bob.podId && data.page).reduce((sum, { size }) => sum + size, 0)
+    assert.ok(fromCarol() < logBytes / 4, `${fromCarol()} bytes`)
+    isLost = () => false
+    links.connect(alice.podId, bob.podId)
+    await waitFor(() => bob.api.effective().admins.includes(carol.podId) && knows('someone', 'more-2999')(carol), 'they have the same', 60_000)
+    await sleep(6000)
+    assert.ok(fromCarol() < logBytes / 4, `${fromCarol()} bytes`)
+  })
+
   it('an admin that opened its store again gets the log once', { timeout: 60_000 }, async (t) => {
     const { links, admins, logBytes } = await createAdmins(t, 8, { records: 600 })
     const again = admins[7]

@@ -153,11 +153,11 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   let closed = false
 
   /**
-   * What the other nodes were told. `knows`: whether it knows these messages, `null` until known. `connected`: it did so since
+   * What the other nodes were told. `knows`: whether it knows these messages, `null` until known. `told`: the digest it was told last, and has heard. `connected`: it did so since
    * the last round of tries began. `base`: what an earlier release has confirmed, as a `seq` of the log, with its open `store`;
    * `check`: it may be another one now. `wanted`: the transfers to be made, `stopped`: the one among them that is not wanted any more. `tellBy`: when it is told at the latest. `sent`: the bytes that count against its budget, at `sentAt`.
    * @type {Map<string, {knows: boolean|null, acked: boolean, base: number, store: string|undefined, check: boolean, connected: boolean,
-   *   running: boolean, again: boolean, busy: boolean, wake: (() => void)|null, serving: boolean, wanted: Map<string, object>, stopped: string|null, tellBy: number, sent: number, sentAt: number}>}
+   *   running: boolean, again: boolean, busy: boolean, told: string|null, wake: (() => void)|null, serving: boolean, wanted: Map<string, object>, stopped: string|null, tellBy: number, sent: number, sentAt: number}>}
    */
   const others = new Map()
 
@@ -166,7 +166,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     if (!one) {
       one = {
         knows: null, acked: false, base: 0, store: undefined, check: false, connected: false,
-        running: false, again: false, busy: false, wake: null, serving: false, wanted: new Map(), stopped: null, tellBy: Infinity, sent: 0, sentAt: 0,
+        running: false, again: false, busy: false, told: null, wake: null, serving: false, wanted: new Map(), stopped: null, tellBy: Infinity, sent: 0, sentAt: 0,
       }
       others.set(id, one)
     }
@@ -214,6 +214,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       if (one.knows === false) one.knows = null
       if (one.store === undefined) one.base = 0 // it does not say whether its store is the same
       one.check = true
+      one.told = null
       one.connected = true
     }
     one.again = true
@@ -255,8 +256,10 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     const isTold = async (ms) => {
       one.acked = false
       one.busy = false
-      await send(id, { have: { digest: grantLog.digest(), store } })
+      const digest = grantLog.digest()
+      await send(id, { have: { digest, store } })
       if (!one.acked) await pause(one, ms)
+      if (one.acked && !one.busy) one.told = digest
       return one.acked
     }
     if (one.knows !== false) {
@@ -360,8 +363,10 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     }
     quietSince ??= now
     const held = node.stores.get(theirStore) ?? { id: theirStore, theirs: null, fetched: null, tries: 0, notBefore: 0 }
+    const hasFewer = Number.parseInt(digest, 10) < Number.parseInt(grantLog.digest(), 10)
     node.stores.delete(theirStore)
-    node.stores.set(theirStore, Object.assign(held, { theirs: digest, tries: 0, notBefore: Number.parseInt(digest, 10) < Number.parseInt(grantLog.digest(), 10) ? now + FEWER_MS : 0 }))
+    node.stores.set(theirStore, Object.assign(held, { theirs: digest, tries: 0, notBefore: hasFewer ? now + FEWER_MS : 0 }))
+    if (hasFewer && other(from).told !== grantLog.digest()) tell(from) // it fetches first, and may not know that there is more here
     if (node.stores.size > MAX_STORES) node.stores.delete(node.stores.keys().next().value)
     fetchNext()
   }
