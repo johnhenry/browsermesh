@@ -126,6 +126,67 @@ for (const Store of [CloudStorage, MeshKv]) {
   const put = (peer, key) => (Store === MeshKv ? peer.store.set(key, 'v') : peer.store.put(key, 'v'))
   const list = async (peer) => (Store === MeshKv ? peer.store.keys() : (await peer.store.list()).map(({ key }) => key))
 
+  describe(`${Store.name}.grant()`, () => {
+    /** alice made it, carol is an admin too, dave nothing yet. */
+    async function twoAdmins(t, bus) {
+      const all = await stores(t, ['alice', 'carol'], { Store, bus })
+      await all.alice.store.grant(all.carol.podId, ['admin'])
+      await waitFor(() => all.carol.store.effectiveGrants().admins.includes(all.carol.podId), 'carol is an admin')
+      return { ...all, dave: await createPeer('dave') }
+    }
+
+    it('the other admins that are connected hear of it, whoever of them grants', async (t) => {
+      const { alice, carol, dave } = await twoAdmins(t)
+      const erin = await createPeer('erin')
+      await carol.store.grant(dave.podId, ALL).catch(() => {}) // dave has no store
+      await waitFor(() => alice.has(dave).length === 3, 'alice knows of it')
+      await alice.store.grant(erin.podId, ALL).catch(() => {})
+      await waitFor(() => carol.has(erin).length === 3, 'carol knows of it')
+    })
+
+    it('an admin that was away hears of it when it is back, also from an admin that did not make it', async (t) => {
+      const bus = createBus()
+      const { alice, carol, dave } = await twoAdmins(t, bus)
+      const erin = await createPeer('erin')
+      const erinNode = bus.node(erin)
+      const store = Store === MeshKv
+        ? new MeshKv({ store: 'photos', node: erinNode, founder: alice.podId })
+        : new CloudStorage({ bucket: 'photos', node: erinNode, founder: alice.podId, dbName: `revocations-${++db}`, manifestWaitMs: 1000 })
+      t.after(() => store.close())
+      await alice.store.grant(erin.podId, [...ALL, 'admin'])
+      await waitFor(() => carol.store.effectiveGrants().admins.includes(erin.podId), 'carol knows that erin is an admin')
+      bus.disconnect(alice, carol)
+      bus.disconnect(alice, erin)
+      await carol.store.grant(dave.podId, ALL).catch(() => {})
+      await waitFor(() => (store.effectiveGrants().grants[dave.podId] ?? []).length === 3, 'erin knows of it')
+      await sleep(50)
+      assert.deepEqual(alice.has(dave), [])
+      bus.connect(alice, erin) // not to carol
+      await waitFor(() => alice.has(dave).length === 3, 'alice knows of it')
+    })
+
+    it('an admin that did not answer is told again later', async (t) => {
+      let lose = false
+      const bus = createBus({ drop: (from, to, data) => lose && data.orSet !== undefined && from === names.carol && to === names.alice })
+      const names = {}
+      const { alice, carol, dave } = await twoAdmins(t, bus)
+      Object.assign(names, { alice: alice.podId, carol: carol.podId })
+      lose = true
+      await carol.store.grant(dave.podId, ALL).catch(() => {})
+      assert.deepEqual(alice.has(dave), [])
+      lose = false
+      await waitFor(() => alice.has(dave).length === 3, 'alice knows of it', 20_000)
+    })
+
+    it('a peer that is no admin is not told', async (t) => {
+      const { alice, carol } = await stores(t, ['alice', 'carol'], { Store })
+      const dave = await createPeer('dave')
+      await alice.store.grant(dave.podId, ALL).catch(() => {})
+      await sleep(100)
+      assert.deepEqual(carol.has(dave), [])
+    })
+  })
+
   describe(`${Store.name}.revoke()`, () => {
     for (const many of [false, true]) {
       it(`every peer that is known is told, and has confirmed it (${many ? 'a log over the limit of one message' : 'a small log'})`, async (t) => {
