@@ -145,6 +145,36 @@ describe('glare: two peers dial each other at once', () => {
     assert.deepEqual(w.answered, ['bbb answered offer:aaa:1'])
   })
 
+  for (const [local, remote] of [['aaa', 'bbb'], ['bbb', 'aaa']]) {
+    it(`an offer that comes while the answer is being applied takes the connection over (${local} dials)`, async () => {
+      const w = world()
+      const a = w.add(local)
+      const b = w.add(remote)
+      // As the real connection: a step on the connection that was replaced ends with `superseded`.
+      const conn = await a.meshManager.connectToPeer(remote)
+      const { handleAnswer, handleOffer } = conn
+      let supersede
+      conn.handleAnswer = () => new Promise((_, reject) => { supersede = () => reject(Object.assign(new Error('Superseded'), { superseded: true })) })
+      conn.handleOffer = (offer) => { supersede?.(); conn.handleAnswer = handleAnswer; return handleOffer(offer) }
+      const dial = a.factory(remote)
+      dial.catch(() => {})
+      while (!supersede) await settle()
+      const [mine, theirs] = await guard(Promise.all([dial, b.factory(local)]), 'both dials')
+      assert.equal(mine.state, 'connected')
+      assert.equal(theirs.state, 'connected')
+      assert.deepEqual(w.answered, [`${remote} answered offer:${local}:1`, `${local} answered offer:${remote}:1`])
+    })
+  }
+
+  it('an answer that cannot be applied still fails the dial', async () => {
+    const w = world()
+    const a = w.add('aaa')
+    w.add('bbb')
+    const conn = await a.meshManager.connectToPeer('bbb')
+    conn.handleAnswer = async () => { throw new Error('refused') }
+    await assert.rejects(guard(a.factory('bbb'), 'the dial'), /refused/)
+  })
+
   it('every connection has one adapter: the dial that yielded and the connection it answered share it', async () => {
     const w = world()
     const a = w.add('aaa')
