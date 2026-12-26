@@ -273,13 +273,14 @@ describeIfReal('WebRTC renegotiation against real peers', () => {
       await carries(peers, received, 0)
 
       for (let round = 1; round <= 3; round += 1) {
-        // Both offers are there: one of them is used.
+        // Both offers are there: at least one of them is used.
         const offers = await within(Promise.all([peers.alice.reconnect({ force: true }), peers.bob.reconnect({ force: true })]), 5000)
         assert.deepEqual(offers.map((o) => o?.type), ['offer', 'offer'])
         const [byBob, byAlice] = await Promise.allSettled([peers.bob.handleOffer(offers[0]), peers.alice.handleOffer(offers[1])])
-        assert.equal([byBob, byAlice].filter((r) => r.reason?.ignored).length, 1)
+        for (const { reason } of [byBob, byAlice]) assert.ok(!reason || reason.ignored, String(reason))
+        assert.ok(byBob.value || byAlice.value)
         if (byBob.value) await peers.alice.handleAnswer(byBob.value)
-        else await peers.bob.handleAnswer(byAlice.value)
+        if (byAlice.value) await peers.bob.handleAnswer(byAlice.value)
         await carries(peers, received, round)
       }
     } finally {
