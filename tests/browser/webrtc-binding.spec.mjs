@@ -224,7 +224,8 @@ for (const older of [false, true]) {
 }
 
 for (const without of [[], ['glare']]) {
-  test(`the offer of one side overtakes its answer${without.length ? ` (the signalling leaves ${without} out)` : ''}: both can restart afterwards`, async ({ servers, open }) => {
+  test(`the offer of one side overtakes its answer${without.length ? ` (the signalling leaves ${without} out)` : ''}: both can restart afterwards`, async ({ servers, open, browserName }) => {
+    test.skip(browserName === 'firefox', 'Firefox often ends a connection that restarts again before the peer has its answer (#663)')
     const { alice, bob } = await pair(open, servers.a, { identity: true, without })
     await alice.evaluate(() => window.bm.rtcOffer())
     await until(alice, () => window.bm.rtcOpen())
