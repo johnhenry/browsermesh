@@ -1694,9 +1694,17 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     assert.equal(await restart(low), null)
     now = 6000
     assert.equal(await restart(low), offer)
-    // It is as good as lost by now, so the other one is used.
-    assert.equal((await low.conn.handleOffer(other)).type, 'answer')
-    assert.equal(low.pc.signalingState, 'stable')
+    // Lost, or the signalling is slow. It can be sent again, so it is still used, and goes out at once.
+    await assert.rejects(low.conn.handleOffer(other), isIgnored)
+    t.mock.timers.tick(0)
+    assert.deepEqual(again, [offer, offer])
+    // Without a way to send it again, the other one is used.
+    const alone = await pair()
+    now = 0
+    await restart(alone.low)
+    now = 6000
+    assert.equal((await alone.low.conn.handleOffer(await restart(alone.high))).type, 'answer')
+    assert.equal(alone.low.pc.signalingState, 'stable')
 
     const manager = new WebRTCMeshManager({ localPodId: 'me' })
     const conn = await manager.connectToPeer('you')
@@ -1716,6 +1724,106 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     conn.close()
     t.mock.timers.tick(1000)
     assert.equal(offers.length, 3)
+  })
+
+  it('signalling that leaves `glare` out: one offer is used once they have come again and again', async () => {
+    const { low, high } = await pair()
+    const [offer, other] = [older(await restart(low)), older(await restart(high))]
+    for (let time = 0; time < 2; time += 1) {
+      await assert.rejects(low.conn.handleOffer(other), isIgnored)
+      await assert.rejects(high.conn.handleOffer(offer), isIgnored)
+    }
+    await assert.rejects(low.conn.handleOffer(other), isIgnored)
+    await low.conn.handleAnswer(await high.conn.handleOffer(offer))
+    assert.deepEqual([low.pc.signalingState, high.pc.signalingState], ['stable', 'stable'])
+  })
+
+  it('an offer that comes twice gets the same answer, and an own offer made since stays', async () => {
+    const { low, high } = await pair()
+    const offer = await restart(low)
+    const [first, atOnce] = await Promise.all([high.conn.handleOffer(offer), high.conn.handleOffer(offer)])
+    assert.deepEqual(atOnce, { ...first, repeated: true })
+    const own = await restart(high)
+    high.pc.log = []
+    assert.deepEqual(await high.conn.handleOffer(offer), atOnce)
+    assert.deepEqual(high.pc.log, [])
+    // The peer had not got the answer, and ignored the own offer: it was not given up, so it is still good.
+    await assert.rejects(low.conn.handleOffer(own), isIgnored)
+    await low.conn.handleAnswer(atOnce)
+    await high.conn.handleAnswer(await low.conn.handleOffer(own))
+    assert.equal(high.pc.signalingState, 'stable')
+  })
+
+  it('an old offer is refused, whether it was answered or ignored', async () => {
+    const { low, high } = await pair()
+    const [answered, ignored] = [await restart(low), await restart(high)]
+    await assert.rejects(low.conn.handleOffer(ignored), isIgnored)
+    await low.conn.handleAnswer(await high.conn.handleOffer(answered))
+    await low.conn.handleAnswer(await high.conn.handleOffer(await restart(low)))
+    for (const own of [false, true]) {
+      if (own) for (const side of [low, high]) await restart(side)
+      for (const side of [low, high]) side.pc.log = []
+      await assert.rejects(low.conn.handleOffer(ignored), isIgnored)
+      await assert.rejects(high.conn.handleOffer(answered), isIgnored)
+      assert.deepEqual([low.pc.log, high.pc.log], [[], []])
+    }
+  })
+
+  it('an answer to an earlier offer is not taken for the one that waits, from an earlier release too', async () => {
+    const earlier = ({ answers, ...rest }) => rest
+    for (const as of [(answer) => answer, earlier]) {
+      const { low, high } = await pair()
+      const late = []
+      for (let round = 0; round < 2; round += 1) {
+        const answer = as(await high.conn.handleOffer(await restart(low)))
+        await low.conn.handleAnswer(answer)
+        late.push(answer)
+      }
+      const offer = await restart(low)
+      for (const answer of late) await assert.rejects(low.conn.handleAnswer(answer), isIgnored)
+      await low.conn.handleAnswer(as(await high.conn.handleOffer(offer)))
+      assert.equal(low.pc.signalingState, 'stable')
+    }
+  })
+
+  it('an offer that cannot be applied does not make the one in use an old one', async () => {
+    const { low, high } = await pair()
+    const good = await restart(low)
+    const answer = await high.conn.handleOffer(good)
+    const apply = high.pc.setRemoteDescription
+    high.pc.setRemoteDescription = async () => { throw new Error('bad sdp') }
+    await assert.rejects(high.conn.handleOffer({ ...good, sdp: 'a=ice-ufrag:bad\r\n' }), /bad sdp/)
+    high.pc.setRemoteDescription = apply
+    assert.equal((await high.conn.handleOffer(good)).sdp, answer.sdp)
+    // The same with an own offer under way.
+    await low.conn.handleAnswer(answer)
+    const own = await restart(low)
+    low.pc.setRemoteDescription = async () => { throw new Error('bad sdp') }
+    await assert.rejects(low.conn.handleOffer({ ...own, sdp: 'a=ice-ufrag:bad\r\n' }), /bad sdp/)
+    delete low.pc.setRemoteDescription
+    await low.conn.handleAnswer(await high.conn.handleOffer(own))
+    assert.equal(low.pc.signalingState, 'stable')
+  })
+
+  it('a stack that keeps its ICE generation in a restart, as libdatachannel does, can go on restarting', async () => {
+    const { low, high } = await pair()
+    for (const { pc } of [low, high]) {
+      const generation = /ufrag:(\S+)/.exec(pc.localDescription.sdp)[1]
+      const same = (make) => () => make().then(({ type, sdp }) => ({ type, sdp: sdp.replace(/ufrag:\S+/, `ufrag:${generation}`) }))
+      pc.createOffer = same(pc.createOffer.bind(pc))
+      pc.createAnswer = same(pc.createAnswer.bind(pc))
+    }
+    for (let round = 0; round < 3; round += 1) {
+      // Their offers are the same as before, to the letter, and still those of a new restart.
+      const [offer, other] = [await restart(low), await restart(high)]
+      const answers = await Promise.allSettled([high.conn.handleOffer(offer), low.conn.handleOffer(other)])
+      assert.equal(answers.filter(({ reason }) => reason?.ignored).length, 1)
+      const kept = answers.findIndex(({ value }) => value)
+      await [low, high][kept].conn.handleAnswer(answers[kept].value)
+      assert.deepEqual([low.pc.signalingState, high.pc.signalingState], ['stable', 'stable'])
+      await high.conn.handleAnswer(await low.conn.handleOffer(await restart(high)))
+      assert.deepEqual([low.pc.signalingState, high.pc.signalingState], ['stable', 'stable'])
+    }
   })
 })
 
