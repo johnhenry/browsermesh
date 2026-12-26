@@ -596,10 +596,10 @@ describe('chunk-replication: lazy pull / read-repair', () => {
         async sendTo(to, msg) { queueMicrotask(() => others.get(to)(msg)) },
       }
       const backend = createBackendFor(local)
-      const { api } = attachService(node, undefined, createChunkReplicationService({
+      const { api, teardown } = attachService(node, undefined, createChunkReplicationService({
         bucketId: BUCKET, cloudStorageBackend: backend, haveQueryTimeoutMs: 100, fetchTimeoutMs: 100, ...options,
       }))
-      return api
+      return { ...api, teardown }
     }
 
     const says = (msg, say) => { if (msg.kind === 'chunk-have-query') say({ kind: 'chunk-have-response', queryId: msg.queryId, cid: msg.cid, has: true }) }
@@ -676,5 +676,133 @@ describe('chunk-replication: lazy pull / read-repair', () => {
       await assert.rejects(api.fetchChunk(await cidOf(DATA)), /timed out after 700ms/)
       assert.ok(Date.now() - start < 1500, `${Date.now() - start} ms`)
     })
+
+    describe('one read of six chunks (#588)', { concurrency: 4 }, () => {
+      const chunks = Array.from({ length: 6 }, (_, i) => new Uint8Array([7, i]))
+      const cids = Promise.all(chunks.map(cidOf))
+      const LIMITS = { haveQueryTimeoutMs: 150, fetchTimeoutMs: 300, fetchTotalMs: 3000 } // a tenth of the usual ones
+      const grants = (known) => (known ? ['read', 'write'] : null)
+
+      /** `ms`: until it answers a request; never without it. `later`: until it says that it has a chunk. `holds`: which chunks it has, by number. `asked` counts the requests. */
+      const peer = ({ known = true, ms, later = 0, start, holds = () => true } = {}) => {
+        const self = {
+          asked: 0,
+          grants: grants(known),
+          start,
+          async behave(msg, say) {
+            if (msg.kind === 'chunk-fetch-request') self.asked += 1
+            const at = (await cids).indexOf(msg.cid)
+            if (msg.kind === 'chunk-have-query' && holds(at)) setTimeout(says, later, msg, say)
+            if (msg.kind !== 'chunk-fetch-request') return
+            if (!holds(at)) { say({ kind: 'chunk-fetch-response', requestId: msg.requestId, cid: msg.cid, error: 'not found' }); return }
+            if (ms === undefined) return
+            setTimeout(say, ms, { kind: 'chunk-fetch-response', requestId: msg.requestId, cid: msg.cid, data: encode(chunks[at]) })
+          },
+        }
+        return self
+      }
+      /** @returns {Promise<number>} How long the read took. */
+      async function read(t, peers, limits = LIMITS) {
+        const api = await among(t, peers, limits)
+        const start = Date.now()
+        const seen = {}
+        for (const bytes of chunks) assert.deepEqual(new Uint8Array(await api.fetchChunk(await cidOf(bytes), seen)), bytes)
+        return Date.now() - start
+      }
+
+      for (const count of [1, 3, 12]) {
+        for (const silentKnown of [false, true]) {
+          for (const holderKnown of [true, false]) {
+            const name = (known) => `${known ? 'known' : 'unknown'} access`
+            it(`${count} with ${name(silentKnown)} say first that they have it and send nothing, one holder with ${name(holderKnown)}`, async (t) => {
+              const silent = Array.from({ length: count }, () => peer({ known: silentKnown }))
+              const holder = peer({ known: holderKnown, ms: 1, later: 20 })
+              const better = holderKnown && !silentKnown
+              const took = await read(t, [...silent, holder], better ? { fetchTimeoutMs: 3000 } : LIMITS)
+              // Their time is paid once, not for each chunk; not at all if the holder is the better one.
+              const most = better ? 0 : Math.min(count * LIMITS.fetchTimeoutMs, LIMITS.fetchTotalMs)
+              assert.ok(took < most + 900, `${took} ms`)
+              assert.ok(silent.every((p) => p.asked <= 1), silent.map((p) => p.asked).join())
+              assert.equal(holder.asked, 6)
+            })
+          }
+        }
+      }
+
+      it('one with known access says so first and sends only other data: the holder is asked after the plain time, once for the read', async (t) => {
+        const drip = peer({ start: pushes(8, 1000, 40) })
+        const holder = peer({ ms: 1 })
+        const took = await read(t, [drip, holder])
+        assert.ok(took >= LIMITS.fetchTimeoutMs - 5 && took < 4 * LIMITS.fetchTimeoutMs, `${took} ms`)
+        assert.deepEqual([drip.asked, holder.asked], [1, 6])
+      })
+
+      it('an honest slow holder that answers first, beside a fast one: it is asked for one chunk only', async (t) => {
+        const slow = peer({ ms: 450, start: pushes(9, 1000, 40) })
+        const fast = peer({ ms: 1 })
+        const took = await read(t, [slow, fast])
+        assert.ok(took < 4 * LIMITS.fetchTimeoutMs, `${took} ms`)
+        assert.deepEqual([slow.asked, fast.asked], [1, 6])
+      })
+
+      it('two holders with every other chunk each, and a silent peer that says first that it has all: its time is paid once', async (t) => {
+        const silent = peer()
+        const halves = [0, 1].map((half) => peer({ ms: 1, later: 20, holds: (at) => at % 2 === half }))
+        const took = await read(t, [silent, ...halves])
+        assert.ok(took < LIMITS.fetchTimeoutMs + 900, `${took} ms`)
+        // Each is asked for its own three, and at most once more for each chunk of the other.
+        assert.ok(halves.every((p) => p.asked >= 3 && p.asked <= 6), halves.map((p) => p.asked).join())
+      })
+
+      it('holders with every other chunk each, and a silent peer that says last that it has all: it is never asked', async (t) => {
+        const halves = [0, 1].map((half) => peer({ ms: 100, later: 20, holds: (at) => at % 2 === half }))
+        const silent = peer({ later: 60 })
+        await read(t, [...halves, silent])
+        assert.equal(silent.asked, 0) // else "not found" to a request that nobody offered to answer would count against a holder
+      })
+
+      it('all have kept the read waiting: one that delivered is asked at once, not after one that never did', async (t) => {
+        const slow = peer({ ms: 450, later: 20, start: pushes(11, 1000, 40) })
+        const took = await read(t, [peer(), slow, peer({ later: 40 })])
+        // The first chunk takes 300 + 450, and each of the others 20 + 450. After the silent one it would be 300 + 450 each time.
+        assert.ok(took < 750 + 5 * 470 + 800, `${took} ms`)
+      })
+
+      it('a peer that says that it has a chunk and answers "not found" comes last from then on', async (t) => {
+        const liar = peer({ holds: () => false })
+        const { behave } = liar
+        liar.behave = (msg, say) => { setTimeout(says, 20, msg, say); return behave(msg, say) }
+        const holder = peer({ ms: 200, later: 40 })
+        await read(t, [peer(), liar, holder])
+        assert.deepEqual([liar.asked, holder.asked], [1, 6])
+      })
+
+      it('two good holders: each chunk is asked for once', async (t) => {
+        const both = [peer({ ms: 20 }), peer({ ms: 1 })]
+        await read(t, both)
+        assert.equal(both[0].asked + both[1].asked, 6)
+      })
+
+      it('the first request stays open: a slow holder still delivers when the next one does not', async (t) => {
+        const slow = peer({ ms: 450, start: pushes(10, 1000, 40) })
+        const api = await among(t, [slow, peer()], LIMITS)
+        assert.deepEqual(new Uint8Array(await api.fetchChunk(await cidOf(chunks[0]))), chunks[0])
+        assert.equal(slow.asked, 1)
+      })
+    })
+
+    for (const [name, behave] of [['nobody has answered yet', undefined], ['a peer has been asked for the chunk', says]]) {
+      it(`the store is closed while ${name}: the search ends with an error that says so (#589)`, async (t) => {
+        const api = await among(t, [{ grants: ['read'], behave }], { haveQueryTimeoutMs: 5000, fetchTimeoutMs: 5000 })
+        const cid = await cidOf(DATA)
+        const searches = [api.fetchChunk(cid), api.fetchChunk(cid)].map((p) => assert.rejects(p, /was closed/))
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        const start = Date.now()
+        api.teardown()
+        await Promise.all(searches)
+        await assert.rejects(api.fetchChunk(cid), /was closed/)
+        assert.ok(Date.now() - start < 1000)
+      })
+    }
   })
 })
