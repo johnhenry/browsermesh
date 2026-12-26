@@ -868,18 +868,18 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
   })
 
   /** The first `times` connections of hi close before the answer is sent, or just after it; with `both`, those of lo too. */
-  async function closedEarly(diallers, { times = 1, both = false, answerSent = false } = {}) {
+  async function closedEarly(diallers, { times = 1, both = false, afterAnswer = false } = {}) {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     let n = 0
     const w = world({ drop: (kind) => {
       if (kind !== 'answer' || ++n > times) return false
       queueMicrotask(() => {
         const t = w.hi.live()[0]
-        t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY', answerSent }))
+        t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY' }))
         t.over(false)
         if (both) w.lo.live()[0].over(false)
       })
-      return !answerSent
+      return !afterAnswer
     } })
     const results = diallers.map((dialler) => {
       const r = {}
@@ -935,7 +935,7 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
 
   for (const diallers of [['lo'], ['hi'], ['lo', 'hi']]) {
     it(`${diallers.join(' and ')} dial, and hi closes just after its answer was sent: lo offers again at once, and it connects`, async () => {
-      const { w, run, results } = await closedEarly(diallers, { answerSent: true })
+      const { w, run, results } = await closedEarly(diallers, { afterAnswer: true })
       await run(1000)
       for (const { session } of results) assert.equal(session?.transport.state, 'connected')
       await run(30_000)
@@ -944,7 +944,7 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
   }
 
   it('it happens every time just after the answer: the dial fails soon, and nothing stays open', async () => {
-    const { w, run, results } = await closedEarly(['lo'], { times: Infinity, answerSent: true })
+    const { w, run, results } = await closedEarly(['lo'], { times: Infinity, afterAnswer: true })
     await run(4000)
     assert.ok(results[0].error)
     await run(60_000)
