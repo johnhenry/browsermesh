@@ -109,6 +109,10 @@ export function createEarlyEntries({ onDue, onEarly }) {
       checkLater()
       return true
     },
+    /** @param {(from: string) => boolean} mayWrite - What waits of the other writers is dropped: it would be refused later. */
+    keepOnly(mayWrite) {
+      for (const from of [...early.kept.keys()]) if (!mayWrite(from)) early.kept.delete(from)
+    },
     close() {
       closed = true
       clearTimeout(timer)

@@ -193,6 +193,20 @@ for (const [name, kind] of Object.entries(KINDS)) {
       assert.ok(peers.carol)
     })
 
+    it('what waits because it is too far ahead is dropped with the access: a new grant does not bring it back', async (t) => {
+      const { peers, stores, bobSends, revoke, revoked } = await rig(t, kind)
+      const soon = Date.now() + MAX_AHEAD_MS + 1500
+      await bobSends('carol', { soon: { value: 'bob', timestamp: soon }, now: { value: 'bob', timestamp: Date.now() } })
+      await waitFor(async () => (await kind.keys(stores.carol)).includes('now'), "bob's other entry")
+      revoke()
+      await waitFor(() => revoked('carol'), 'the revocation')
+      stores.alice.grant(peers.bob.podId, kind.scopes).catch(() => {})
+      await waitFor(() => !revoked('carol'), 'the new grant')
+      assert.ok(Date.now() + MAX_AHEAD_MS < soon, 'too slow to tell')
+      await new Promise((r) => setTimeout(r, soon - MAX_AHEAD_MS - Date.now() + 300))
+      assert.deepEqual(await kind.keys(stores.carol), ['now'])
+    })
+
     it('a writer that still has access: revoke it, then write; it can be granted access again', async (t) => {
       const { peers, stores, bobSends, revoked } = await rig(t, kind)
       await bobSends('carol', { j: { value: 'bob', timestamp: Date.now() + FAR } })

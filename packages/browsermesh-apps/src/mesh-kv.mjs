@@ -304,6 +304,7 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
 
       const beaten = createBeatenEntries()
       const unsubscribeRevocations = revocations?.onChange(() => {
+        early.keepOnly((from) => ctx.registry.checkAccess(from, resource, 'write').allowed)
         for (const [from, entries] of beaten.takeAll()) takeKept(from, entries)
       })
 

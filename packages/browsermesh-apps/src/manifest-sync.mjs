@@ -379,6 +379,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       const beaten = createBeatenEntries()
       let beatenDropped = false
       const unsubscribeRevocations = revocations?.onChange(() => {
+        early.keepOnly((from) => ctx.registry.checkAccess(from, resource, 'write').allowed)
         // Checked again as if they came now.
         for (const [from, entries] of beaten.takeAll()) handleIncoming(from, { crdt: { entries } }, null)
         // There was no room for some: with another epoch, a peer sends its whole list again with its next change.
