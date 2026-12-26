@@ -71,6 +71,15 @@ describe('IndexedDBSyncStorage', () => {
     assert.equal(loaded[0].nested.x, 1);
   });
 
+  it('loadOne() loads the record with that id, or null', async () => {
+    const storage = new IndexedDBSyncStorage({ dbName: 'one-record' });
+    assert.equal(await storage.loadOne('a'), null);
+    await storage.save([{ id: 'a', value: 1 }, { id: 'b', value: 2 }]);
+    assert.deepEqual(await storage.loadOne('b'), { id: 'b', value: 2 });
+    assert.equal(await storage.loadOne('c'), null);
+    storage.close();
+  });
+
   it('clear() actually empties the store', async () => {
     const storage = new IndexedDBSyncStorage({ dbName: freshDbName() });
     await storage.save([{ id: 'a' }, { id: 'b' }]);
