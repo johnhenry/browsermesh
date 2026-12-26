@@ -86,7 +86,7 @@ Every runtime export of `@johnhenry/browsermesh-apps`, 14 entry points, 498 name
 | `ChannelErrorCode` | constant | `{…}` | _No doc comment._ | `src/mesh-channel.mjs` |
 | `ChatMessage` | class | `new ChatMessage({ roomId, sender, type, body, parentId, editOf, timestamp, id })` | Chat message envelope. | `src/chat.mjs` |
 | `ChatRoom` | class | `new ChatRoom({ id, name, creator, opts: roomOpts })` | Single chat room with message log, CRDT-backed membership, and moderation. | `src/chat.mjs` |
-| `CloudStorage` | class | `new CloudStorage({ bucket, node, network, backendScheme, replicaPeers = [], replicationFactor, manifestWaitMs…` | The ergonomic, S3-like object storage class. | `src/cloud-storage.mjs` |
+| `CloudStorage` | class | `new CloudStorage({ bucket, node, network, backendScheme, replicaPeers = [], replicationFactor, replicaCatchUp…` | The ergonomic, S3-like object storage class. | `src/cloud-storage.mjs` |
 | `CloudStorageNotFoundError` | class | `new CloudStorageNotFoundError(key, { reason = 'not-found' } = {}) extends Error` | Thrown by `get()` when a key is not found locally after the bounded manifest wait (see module doc comment, point 2). | `src/cloud-storage.mjs` |
 | `ComputeChunk` | class | `new ComputeChunk(opts)` | Represents a single unit of work within a federated job. | `src/peer-compute.mjs` |
 | `ComputeRequest` | class | `new ComputeRequest({ jobId, moduleType, moduleCid, entry, input, constraints = {}, requesterId, timestamp, })` | A request to execute a compute job on a remote mesh node. | `src/resources.mjs` |

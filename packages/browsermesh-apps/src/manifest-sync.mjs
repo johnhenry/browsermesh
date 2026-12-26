@@ -127,7 +127,7 @@
  * ---------------------------------------------------------------------------
  * Observability events (`ctx.emit()`, Phase 1 of the mesh-KV-and-
  * observability plan -- see `mesh-service.mjs`'s module doc comment for the
- * full convention this follows). Five curated events, not a mechanical
+ * full convention this follows). Curated events, not a mechanical
  * conversion of this file's `onLog` calls:
  *
  *   - `manifest-sync:entry-merged` `{bucketId, from, keys}` -- at least one
@@ -143,6 +143,9 @@
  *     broadcasting this bucket's changes to `pubKey`.
  *   - `manifest-sync:unwatching` `{bucketId, pubKey}` -- `api.unwatch()`
  *     stopped broadcasting to `pubKey`.
+ *   - `manifest-sync:peer-restarted` `{bucketId, pubKey}` -- the store of a
+ *     peer that has confirmed pages before was opened anew. What it has
+ *     confirmed may be gone.
  *   - `manifest-sync:entry-not-sent` `{bucketId, pubKey, key, bytes, error}`
  *     -- one entry alone is larger than a message may be, and the link to
  *     `pubKey` refused it: `pubKey` does not learn of this object.
@@ -473,7 +476,9 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         target.answers = true
         if (typeof theirs === 'string' && theirs !== target.epoch) {
           target.confirmed.clear()
+          const restarted = target.epoch !== null
           target.epoch = theirs
+          if (restarted) ctx.emit('manifest-sync:peer-restarted', { bucketId, pubKey: fromPubKey })
         }
         if (ok === true) for (const [key, reg] of sent.entries) target.confirmed.set(key, reg.timestamp)
         else target.refused = true
