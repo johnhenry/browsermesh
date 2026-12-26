@@ -23,6 +23,7 @@
 
 import { WispClient, WispStream, WISP_DATA } from './wisp-client.mjs'
 import { silentCatch } from './silent-catch.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -328,7 +329,7 @@ export class WispTransport {
     this._fireEvent('reconnect', { attempt: this.#reconnectAttempts })
 
     const delay = this.#reconnectDelayMs * Math.pow(2, this.#reconnectAttempts - 1)
-    await new Promise(r => setTimeout(r, delay))
+    await new Promise(r => setTimeout(r, timerMs(delay)))
 
     if (this.#state === 'closing' || this.#state === 'closed') return
 

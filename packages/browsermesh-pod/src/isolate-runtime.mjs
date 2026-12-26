@@ -61,6 +61,7 @@ import { readFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { POD_LANE } from './host-protocol.mjs'
 import { RUNTIME_BOUNDARY } from './pod-runtime.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Error `code` of the error `createIsolatedVmRuntime()` throws when the addon is missing. */
 export const ISOLATED_VM_UNAVAILABLE = 'ERR_ISOLATED_VM_UNAVAILABLE'
@@ -277,8 +278,8 @@ export function createIsolatedVmRuntime({
             err.code = 'ETIMEDOUT'
             fail(err)
             settleExit('timeout', 1)
-          }, timeoutMs + WALL_GRACE_MS)
-          fnRef.apply(undefined, [argument], { timeout: timeoutMs, result: { copy: true, promise: true } }).then(
+          }, timerMs(timeoutMs + WALL_GRACE_MS))
+          fnRef.apply(undefined, [argument], { timeout: timerMs(timeoutMs), result: { copy: true, promise: true } }).then(
             (value) => {
               if (finished) return
               finished = true
@@ -300,7 +301,7 @@ export function createIsolatedVmRuntime({
 
       try {
         const context = await isolate.createContext()
-        await context.eval(BOOTSTRAP_SOURCE, { timeout: startTimeoutMs })
+        await context.eval(BOOTSTRAP_SOURCE, { timeout: timerMs(startTimeoutMs) })
 
         const podModule = await isolate.compileModule(source, { filename: `file:///pod/${encodeURIComponent(opts.name)}.mjs` })
         if (podModule.dependencySpecifiers.length > 0) {
@@ -311,7 +312,7 @@ export function createIsolatedVmRuntime({
           if (specifier === POD_SPECIFIER) return podModule
           throw new Error(`cannot import '${specifier}'`)
         })
-        await wrapper.evaluate({ promise: true, timeout: startTimeoutMs })
+        await wrapper.evaluate({ promise: true, timeout: timerMs(startTimeoutMs) })
 
         const initRef = await wrapper.namespace.get('init', { reference: true })
         const dispatchRef = await wrapper.namespace.get('dispatch', { reference: true })
@@ -338,8 +339,8 @@ export function createIsolatedVmRuntime({
         await new Promise((resolve, reject) => {
           const fail = (err) => { clearTimeout(timer); pending.delete(fail); reject(err) }
           pending.add(fail)
-          const timer = setTimeout(() => fail(new Error('timed out while starting')), startTimeoutMs + WALL_GRACE_MS)
-          initRef.apply(undefined, [config, logCallback], { timeout: startTimeoutMs, result: { copy: true, promise: true } }).then(
+          const timer = setTimeout(() => fail(new Error('timed out while starting')), timerMs(startTimeoutMs + WALL_GRACE_MS))
+          initRef.apply(undefined, [config, logCallback], { timeout: timerMs(startTimeoutMs), result: { copy: true, promise: true } }).then(
             () => { clearTimeout(timer); pending.delete(fail); resolve() },
             (err) => { clearTimeout(timer); pending.delete(fail); reject(err) },
           )

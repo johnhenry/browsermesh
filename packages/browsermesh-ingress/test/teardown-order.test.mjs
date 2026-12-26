@@ -107,11 +107,11 @@ describe('the names client\'s goodbye', () => {
 })
 
 describe('stop({ graceMs }): what is being answered may finish first', () => {
-  it('a request in flight is answered whole, a request that arrives meanwhile is told the pod is stopping, then the channels close', async () => {
+  for (const graceMs of [60_000, 2 ** 31, Number.MAX_SAFE_INTEGER]) it(`a request in flight is answered whole, a request that arrives meanwhile is told the pod is stopping, then the channels close (${graceMs} ms)`, async () => {
     const t = await rig({ names: false })
     const answer = t.get('/slow')
     await until(() => t.arrived.length === 1, 'the request to reach the pod')
-    const stopping = t.served.stop({ graceMs: 60_000 })
+    const stopping = t.served.stop({ graceMs })
     let done = false
     stopping.then(() => { done = true })
     const late = await orHung(t.get('/fast'))

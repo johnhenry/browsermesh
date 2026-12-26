@@ -1,4 +1,5 @@
 import { silentCatch } from './silent-catch.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 /**
 // STATUS: INTEGRATED — wired into Pod (@johnhenry/browsermesh-pod) lifecycle, proven via E2E testing
  * handshake.mjs -- Connection Handshake Protocol.
@@ -464,7 +465,7 @@ export class SignalingClient {
         return
       }
       this.#sendOpenRegister(reg)
-    }, this.#challengeWaitMs)
+    }, timerMs(this.#challengeWaitMs))
   }
 
   #sendOpenRegister(reg) {
@@ -1145,7 +1146,7 @@ function turnOf(transport) {
   return Math.min(SLOW_ANSWER_MS, Math.max(CONNECTING_ANSWER_MS, iceConnectedMs * CONNECTION_PER_ICE))
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, timerMs(ms)))
 
 /** A dial (or an answer) took too long. `code` is for applications. */
 function timeoutError(message = 'Connection timeout') {
@@ -1157,7 +1158,7 @@ function within(promise, ms) {
   let timer
   return Promise.race([
     promise,
-    new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError()), ms) }),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError()), timerMs(ms)) }),
   ]).finally(() => clearTimeout(timer))
 }
 
@@ -1577,7 +1578,7 @@ export class HandshakeCoordinator {
     const time = verified(entry.offer) && !verified(next.offer) ? VERIFIED_ANSWER_MS : ANSWER_TURN_MS
     const replaceAfter = (ms) => {
       const wait = entry.startedAt + ms - Date.now()
-      if (wait > 0) entry.replaceTimer = setTimeout(replaceAfter, wait, ms)
+      if (wait > 0) entry.replaceTimer = setTimeout(replaceAfter, timerMs(wait), ms)
       else if (ms < turnOf(entry.transport)) replaceAfter(turnOf(entry.transport))
       else entry.abort(REPLACED)
     }
@@ -1858,7 +1859,7 @@ export class HandshakeCoordinator {
           if (list.length === 0) this.#glareWaiters.delete(remotePodId)
         }
         reject(timeoutError(`Timed out waiting for ${remotePodId}'s offer (lost glare tie-break)`))
-      }, timeoutMs)
+      }, timerMs(timeoutMs))
       entry.resolve = (value) => { clearTimeout(timeoutHandle); resolve(value) }
       entry.reject = (err) => { clearTimeout(timeoutHandle); reject(err) }
 
@@ -1910,7 +1911,7 @@ export class HandshakeCoordinator {
         reject(timeoutError())
         entry.callers -= 1
         if (entry.callers === 0) entry.end()
-      }, ms)
+      }, timerMs(ms))
       entry.promise.then(resolve, reject).finally(() => clearTimeout(timer))
     })
   }

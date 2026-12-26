@@ -2,6 +2,8 @@
  * limits.mjs -- the ingress's bounds, their defaults, and the two small mechanisms that apply them.
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+
 export const INGRESS_LIMIT_DEFAULTS = Object.freeze({
   /** Request body, bytes: what the ingress will carry for one request (streamed, never held whole). `Infinity` only by choice. */
   maxRequestBodyBytes: 32 * 1024 * 1024,
@@ -187,13 +189,13 @@ export function createProgressMonitor({ graceMs, windowMs, minBytesPerSec, onSta
     const spent = waited + (waitFrom === null ? 0 : t - waitFrom)
     if (spent >= windowMs * 0.8 && bytes < need) { timer = null; onStall(); return }
     reset()
-    timer = setTimeout(tick, windowMs)
+    timer = setTimeout(tick, timerMs(windowMs))
     timer.unref?.()
   }
   timer = setTimeout(() => {
     if (look()) return
-    reset(); timer = setTimeout(tick, windowMs); timer.unref?.()
-  }, graceMs)
+    reset(); timer = setTimeout(tick, timerMs(windowMs)); timer.unref?.()
+  }, timerMs(graceMs))
   timer.unref?.()
   return {
     waiting() { if (waitFrom === null) waitFrom = now() },
@@ -243,7 +245,7 @@ export function createUploadSlots({ limit, queueMax, queueMs }) {
       return new Promise((resolve, reject) => {
         const w = { resolve, signal }
         const leave = () => { const i = queue.indexOf(w); if (i !== -1) queue.splice(i, 1); clearTimeout(w.timer); signal?.removeEventListener('abort', w.onAbort) }
-        w.timer = setTimeout(() => { leave(); reject(new SlotRefused('timeout')) }, queueMs)
+        w.timer = setTimeout(() => { leave(); reject(new SlotRefused('timeout')) }, timerMs(queueMs))
         w.timer.unref?.()
         w.onAbort = () => { leave(); reject(signal.reason) }
         signal?.addEventListener('abort', w.onAbort, { once: true })

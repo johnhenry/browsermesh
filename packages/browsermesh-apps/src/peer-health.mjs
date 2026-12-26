@@ -9,6 +9,8 @@
  *   cd packages/browsermesh-apps && node --import ./test/_setup-globals.mjs --test test/peer-health.test.mjs
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -240,7 +242,7 @@ export class HealthMonitor {
   start(intervalMs) {
     this.stop()
     const ms = intervalMs ?? this.#thresholds.heartbeatIntervalMs
-    this.#intervalId = globalThis.setInterval(() => this.#tick(), ms)
+    this.#intervalId = globalThis.setInterval(() => this.#tick(), timerMs(ms))
     this.#onLog(2, `Health monitor started (interval=${ms}ms)`)
   }
 

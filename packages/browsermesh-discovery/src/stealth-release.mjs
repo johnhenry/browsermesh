@@ -12,6 +12,7 @@
  */
 import { StealthError } from './stealth.mjs'
 import { verifyStealthShare, reconstructStealthSecret } from './stealth-threshold.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const MAX_V = 1
 const REQUEST_DOMAIN = 'browsermesh-stealth-release/1'
@@ -325,7 +326,7 @@ export async function requestShareRelease({ identity, agentId, groupId, peers, t
       try {
         const { request, open } = await createReleaseRequest({ identity, holder: peer.holder, holderKey: peer.publicKey, agentId, groupId, minEpoch, now })
         let timer
-        const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timeoutMs); timers.push(timer) })
+        const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timerMs(timeoutMs)); timers.push(timer) })
         let response
         try { response = await Promise.race([peer.send(request), timeout]) } catch { unreachable.push(peer.holder); return }
         finally { clearTimeout(timer) }

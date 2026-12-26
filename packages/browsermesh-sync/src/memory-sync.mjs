@@ -21,6 +21,8 @@
  *   cd packages/browsermesh-sync && node --import ./test/_setup-globals.mjs --test test/memory-sync.test.mjs
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -271,7 +273,7 @@ export class AgentMemorySync {
       this.syncNow().catch((err) => {
         this.#onLog(0, `Periodic sync failed: ${err.message}`)
       })
-    }, this.#syncIntervalMs)
+    }, timerMs(this.#syncIntervalMs))
 
     this.#onLog(2, `Memory sync enabled for agent ${this.#agentId} (interval=${this.#syncIntervalMs}ms)`)
   }

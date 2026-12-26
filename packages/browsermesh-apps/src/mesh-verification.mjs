@@ -148,6 +148,7 @@
 import { VerificationQuorum } from './peer-verification.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Shared envelope `type` for both verify request/response directions (tagged by `kind`), mirroring `mesh-timestamp.mjs`'s `'time-request'`/`'time-response'` shape. */
 const DEFAULT_VERIFICATION_ENVELOPE_TYPE = 'mesh-verification'
@@ -234,7 +235,7 @@ export function createVerificationService({
             const timer = setTimeout(() => {
               pendingDispatches.delete(requestId)
               reject(new Error(`mesh-verification: dispatch to ${peerId} timed out after ${dispatchTimeoutMs}ms`))
-            }, dispatchTimeoutMs)
+            }, timerMs(dispatchTimeoutMs))
             pendingDispatches.set(requestId, { peer: peerId, resolve, reject, timer })
           })
 

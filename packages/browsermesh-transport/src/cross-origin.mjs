@@ -12,6 +12,8 @@
  *   cd packages/browsermesh-transport && node --import ./test/_setup-globals.mjs --test test/cross-origin.test.mjs
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+
 // ---------------------------------------------------------------------------
 // Trust levels
 // ---------------------------------------------------------------------------
@@ -355,7 +357,7 @@ export class CrossOriginBridge {
         ? setTimeout(() => {
             this.#pendingRequests.delete(requestId)
             reject(new Error(`Request ${requestId} to "${peerId}" timed out`))
-          }, timeout)
+          }, timerMs(timeout))
         : null
 
       this.#pendingRequests.set(requestId, { resolve, reject, timer, peerId, origin: peer.origin, target })
@@ -563,7 +565,7 @@ export class CrossOriginHandshake {
           globalThis.removeEventListener('message', handler)
         }
         reject(new Error('Handshake timeout'))
-      }, timeout)
+      }, timerMs(timeout))
 
       const handler = (event) => {
         if (event.origin !== origin || !isAnswerFrom(event, targetWindow, origin)) return

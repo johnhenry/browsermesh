@@ -24,6 +24,7 @@ import {
   CONNECT_METHOD, EGRESS_CONSUMER, EGRESS_PROTOCOL, EGRESS_VERSIONS, END_METHOD, FETCH_METHOD, KIND_DOWN, KIND_UP, MAX_ANSWER_ADDRESSES, RESOLVE_METHOD, UDP_METHOD, WISP_METHOD,
   createFrameReader, encodeDatagram, signedRequestBytes, validateConnect, validateFetch, validateResolve, validateStreamMeta, validateWisp,
 } from './wire.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Ports refused by default: mail submission (SMTP relay, SMTPS, submission). */
 export const DEFAULT_BLOCKED_PORTS = Object.freeze([25, 465, 587])
@@ -357,7 +358,7 @@ export function createMeshEgress({
           if (!byteBudget.add(peer, n)) return 'consumer-budget'
           return true
         },
-        opened(end) { timer = unref(setTimeout(() => end('time-budget'), limits.maxDurationMs)) },
+        opened(end) { timer = unref(setTimeout(() => end('time-budget'), timerMs(limits.maxDurationMs))) },
       }
     },
     onEvent(e) {
@@ -464,7 +465,7 @@ export function createMeshEgress({
   function touch(conn) {
     if (conn.ended) return
     clearTimeout(conn.idleTimer)
-    conn.idleTimer = unref(setTimeout(() => endConnection(conn, 'idle'), conn.form === 'udp' ? limits.udpIdleMs : limits.idleMs))
+    conn.idleTimer = unref(setTimeout(() => endConnection(conn, 'idle'), timerMs(conn.form === 'udp' ? limits.udpIdleMs : limits.idleMs)))
   }
 
   /** Origin to consumer: one chunk at a time, the origin paused until the stream has taken it (credit-paced). */
@@ -742,7 +743,7 @@ export function createMeshEgress({
         if (gone(conn)) { endConnection(conn, 'revoked'); throw dialEnded() }
         const timeoutMs = limits.connectTimeoutMs
         const guard = deferred()
-        const timer = unref(setTimeout(() => { conn.ac.abort(new Error('connect timeout')); guard.reject(Object.assign(new Error('connect timed out'), { code: 'TIMEOUT' })) }, timeoutMs))
+        const timer = unref(setTimeout(() => { conn.ac.abort(new Error('connect timeout')); guard.reject(Object.assign(new Error('connect timed out'), { code: 'TIMEOUT' })) }, timerMs(timeoutMs)))
         let dialed
         // `conn.host` is what the dial is given: for an address taken for a name it is the address this provider resolved, so nothing is looked up again.
         try { dialed = await Promise.race([dial({ host: conn.host, port: conn.port, wide: grant.via === 'wide', signal: conn.ac.signal, timeoutMs }), guard.promise]) } finally { clearTimeout(timer) }
@@ -773,9 +774,9 @@ export function createMeshEgress({
       counters.opened += 1
       peerStats(peer).connections += 1
       peerStats(peer).open += 1
-      conn.upTimer = unref(setTimeout(() => endConnection(conn, 'up-timeout'), limits.upWaitMs))
-      conn.durationTimer = unref(setTimeout(() => endConnection(conn, 'time-budget'), limits.maxDurationMs))
-      conn.meterTimer = unref(setInterval(() => emitMeter(conn, false), limits.meterIntervalMs))
+      conn.upTimer = unref(setTimeout(() => endConnection(conn, 'up-timeout'), timerMs(limits.upWaitMs)))
+      conn.durationTimer = unref(setTimeout(() => endConnection(conn, 'time-budget'), timerMs(limits.maxDurationMs)))
+      conn.meterTimer = unref(setInterval(() => emitMeter(conn, false), timerMs(limits.meterIntervalMs)))
       touch(conn)
       pumpDown(conn)
       audit('egress-open', { outcome: 'opened', peer, form: 'tcp', host: conn.host, port: conn.port, address: conn.address, addressClass: conn.addressClass, via: conn.via, ...(conn.name ? { name: conn.name } : {}) })
@@ -809,7 +810,7 @@ export function createMeshEgress({
         ctx?.signal?.addEventListener('abort', () => { if (!conn.opened) endConnection(conn, 'consumer-left') }, { once: true })
         chan.conns.set(conn.cid, conn)
         conns.add(conn)
-        if (req.body) conn.upTimer = unref(setTimeout(() => endConnection(conn, 'up-timeout'), limits.upWaitMs))
+        if (req.body) conn.upTimer = unref(setTimeout(() => endConnection(conn, 'up-timeout'), timerMs(limits.upWaitMs)))
       }
       let headersTimer = null
       const drop = (answer, extra = {}, target = view) => {
@@ -848,9 +849,9 @@ export function createMeshEgress({
       conn.via = grant.via
       conn.stills.push(grant.still)
       counters.fetches += 1
-      conn.durationTimer = unref(setTimeout(() => endConnection(conn, 'time-budget'), limits.maxFetchDurationMs))
+      conn.durationTimer = unref(setTimeout(() => endConnection(conn, 'time-budget'), timerMs(limits.maxFetchDurationMs)))
       touch(conn)
-      headersTimer = unref(setTimeout(() => { conn.headersTimedOut = true; try { conn.ac.abort(new Error('headers timeout')) } catch { /* aborted */ } }, limits.headersTimeoutMs))
+      headersTimer = unref(setTimeout(() => { conn.headersTimedOut = true; try { conn.ac.abort(new Error('headers timeout')) } catch { /* aborted */ } }, timerMs(limits.headersTimeoutMs)))
 
       /** The request body, read from the consumer's stream as the exchange sends it (the stream's credit is its backpressure). */
       let bodySource = null
@@ -950,7 +951,7 @@ export function createMeshEgress({
         peerStats(peer).open += 1
         audit('egress-open', { outcome: 'opened', peer, form: 'fetch', method, host: target.host, port: target.port, address: conn.address, addressClass: conn.addressClass, via: grant.via, ...urlFields(target), status: resp.status, redirects: conn.redirects })
         try { indicator?.connected({ peer, host: conn.host, port: conn.port, form: 'fetch' }, { stop: async () => { endConnection(conn, 'shutdown'); return true } }) } catch { /* the embedder's callback */ }
-        conn.meterTimer = unref(setInterval(() => emitMeter(conn, false), limits.meterIntervalMs))
+        conn.meterTimer = unref(setInterval(() => emitMeter(conn, false), timerMs(limits.meterIntervalMs)))
         const noBody = method === 'HEAD' || NO_BODY_STATUSES.includes(resp.status)
         pumpResponse(conn, noBody ? null : resp.body)
         return { ok: true, status: resp.status, statusText, headers: answerHeaders, url: target.href, redirected: conn.redirects > 0 }
@@ -1008,7 +1009,7 @@ export function createMeshEgress({
         if (gone(conn)) { endConnection(conn, 'revoked'); throw dialEnded() }
         const timeoutMs = limits.connectTimeoutMs
         const guard = deferred()
-        const timer = unref(setTimeout(() => { conn.ac.abort(new Error('connect timeout')); guard.reject(Object.assign(new Error('connect timed out'), { code: 'TIMEOUT' })) }, timeoutMs))
+        const timer = unref(setTimeout(() => { conn.ac.abort(new Error('connect timeout')); guard.reject(Object.assign(new Error('connect timed out'), { code: 'TIMEOUT' })) }, timerMs(timeoutMs)))
         let dialed
         try { dialed = await Promise.race([dialUdp({ host: conn.host, port: conn.port, wide: grant.via === 'wide', signal: conn.ac.signal, timeoutMs }), guard.promise]) } finally { clearTimeout(timer) }
         if (!dialed || typeof dialed !== 'object' || !dialed.socket || typeof dialed.socket.on !== 'function' || typeof dialed.socket.send !== 'function') throw Object.assign(new Error('dialUdp returned no socket'), { code: 'FAILED' })
@@ -1037,9 +1038,9 @@ export function createMeshEgress({
       udpCounters.flows += 1
       peerStats(peer).connections += 1
       peerStats(peer).open += 1
-      conn.upTimer = unref(setTimeout(() => endConnection(conn, 'up-timeout'), limits.upWaitMs))
-      conn.durationTimer = unref(setTimeout(() => endConnection(conn, 'time-budget'), limits.maxDurationMs))
-      conn.meterTimer = unref(setInterval(() => emitMeter(conn, false), limits.meterIntervalMs))
+      conn.upTimer = unref(setTimeout(() => endConnection(conn, 'up-timeout'), timerMs(limits.upWaitMs)))
+      conn.durationTimer = unref(setTimeout(() => endConnection(conn, 'time-budget'), timerMs(limits.maxDurationMs)))
+      conn.meterTimer = unref(setInterval(() => emitMeter(conn, false), timerMs(limits.meterIntervalMs)))
       touch(conn)
       conn.socket.on('message', (message) => onReply(conn, message))
       conn.down.signal?.addEventListener('abort', () => { if (!conn.ended) endConnection(conn, 'consumer-left') }, { once: true })
@@ -1091,7 +1092,7 @@ export function createMeshEgress({
       conn.opened = true
       conn.state = 'awaiting-up'
       wispCounters.sessions += 1
-      conn.upTimer = unref(setTimeout(() => endConnection(conn, 'up-timeout'), limits.upWaitMs))
+      conn.upTimer = unref(setTimeout(() => endConnection(conn, 'up-timeout'), timerMs(limits.upWaitMs)))
       audit('egress-wisp-open', { outcome: 'opened', peer, form: 'wisp', version: req.version, via: optIn.via, ports: rules.ports.map(([a, b]) => (a === b ? a : `${a}-${b}`)).join(','), udp: rules.udp })
       try { indicator?.connected({ peer, form: 'wisp' }, { stop: async () => { endConnection(conn, 'shutdown'); return true } }) } catch { /* the embedder's callback */ }
       return { ok: true, version: req.version, maxFrameBytes: limits.maxWispFrameBytes, bufferFrames: limits.wispBufferFrames }
@@ -1140,7 +1141,7 @@ export function createMeshEgress({
       peerStats(peer).lookups += 1
       const ac = new AbortController()
       const guard = deferred()
-      const timer = unref(setTimeout(() => { ac.abort(new Error('lookup timeout')); guard.reject(Object.assign(new Error('lookup timed out'), { code: 'LOOKUP_FAILED' })) }, limits.connectTimeoutMs))
+      const timer = unref(setTimeout(() => { ac.abort(new Error('lookup timeout')); guard.reject(Object.assign(new Error('lookup timed out'), { code: 'LOOKUP_FAILED' })) }, timerMs(limits.connectTimeoutMs)))
       let answers
       let failed
       try {
@@ -1220,7 +1221,7 @@ export function createMeshEgress({
       if (wispCeiling && !wispCore) throw new TypeError('createMeshEgress: Wisp needs the shared Wisp core: spread `nodeDialer()` into the options, or pass `wispCore` from the ./node entry (it is undefined there when the installed @johnhenry/wsh is older than 0.69.0)')
       started = true
       if (typeof registry.onAccessChange === 'function') offAccess = registry.onAccessChange((change) => recheck(change?.pubKey))
-      interval = unref(setInterval(() => recheck(), recheckIntervalMs))
+      interval = unref(setInterval(() => recheck(), timerMs(recheckIntervalMs)))
       stopServing = api.serveProtocol(protocol, accept, { versions: [...EGRESS_VERSIONS] })
     },
     /** End every connection and stop serving. There is no resume. */

@@ -15,6 +15,7 @@ import {
   BYE_METHOD, CAPABILITIES_METHOD, FETCH_METHOD, HTTP_PROTOCOL, HTTP_VERSIONS, KIND_REQUEST, KIND_RESPONSE, SERVICES_METHOD, SERVICE_NAME_RE, STREAMING_VERSION, parseMethodPolicy, sha256Hex,
   signedBytes, signedRequestBytes, validateRequestHead, validateStreamMeta,
 } from './wire.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const MAX_SERVICES = 32
 /** Uploads held whole at once on one link (a streamed upload costs no memory; a held one costs up to twice its size). */
@@ -189,7 +190,7 @@ export function serveHttpOnMesh(service, handler, { allowFrom, limits: limitOpti
       if (have?.waiter) { have.waiter.resolve(reader); bodies.set(meta.rid, { reader }); return }
       // A body that arrives before its request is held for a bounded time, then dropped.
       const entry = { reader }
-      entry.timer = unref(setTimeout(() => { if (bodies.get(meta.rid) === entry) { bodies.delete(meta.rid); reader.cancel('no request claimed this body').catch(() => {}) } }, limits.bodyWaitMs))
+      entry.timer = unref(setTimeout(() => { if (bodies.get(meta.rid) === entry) { bodies.delete(meta.rid); reader.cancel('no request claimed this body').catch(() => {}) } }, timerMs(limits.bodyWaitMs)))
       bodies.set(meta.rid, entry)
     })
 
@@ -198,7 +199,7 @@ export function serveHttpOnMesh(service, handler, { allowFrom, limits: limitOpti
       if (have?.reader) { clearTimeout(have.timer); return have.reader }
       const waiter = deferred()
       bodies.set(rid, { waiter })
-      const timer = unref(setTimeout(() => waiter.reject(new IngressError(408, 'body-timeout', 'the request body did not arrive')), limits.bodyWaitMs))
+      const timer = unref(setTimeout(() => waiter.reject(new IngressError(408, 'body-timeout', 'the request body did not arrive')), timerMs(limits.bodyWaitMs)))
       const onAbort = () => waiter.reject(signal.reason ?? new Error('aborted'))
       signal.addEventListener('abort', onAbort, { once: true })
       try { return await waiter.promise } finally { clearTimeout(timer); signal.removeEventListener('abort', onAbort) }
@@ -281,7 +282,7 @@ export function serveHttpOnMesh(service, handler, { allowFrom, limits: limitOpti
       const ac = new AbortController()
       const onCancel = () => ac.abort(ctx.signal.reason)
       ctx.signal?.addEventListener('abort', onCancel, { once: true })
-      const timer = unref(setTimeout(() => ac.abort(new Error('handler deadline exceeded')), deadlineMs))
+      const timer = unref(setTimeout(() => ac.abort(new Error('handler deadline exceeded')), timerMs(deadlineMs)))
       const startedAt = Date.now()
       let handedOff = false
       const guard = { failure: null, reader: null } // a request body that broke a bound, and the reader to stop when the request is over
@@ -372,7 +373,7 @@ export function serveHttpOnMesh(service, handler, { allowFrom, limits: limitOpti
     let timer
     const check = () => { if (counters.inflight === 0) done() }
     const done = () => { clearTimeout(timer); idleListeners.delete(check); resolve() }
-    timer = unref(setTimeout(done, ms))
+    timer = unref(setTimeout(done, timerMs(ms)))
     idleListeners.add(check)
     check()
   })
@@ -398,7 +399,7 @@ export function serveHttpOnMesh(service, handler, { allowFrom, limits: limitOpti
         const timeoutMs = until - Date.now()
         // The answers have been sent, and the ingress may not have them yet. It answers when it does; an older one refuses the
         // question, after what was sent before it.
-        if (timeoutMs > 0) await Promise.allSettled([...channels].map(async (channel) => channel.request(BYE_METHOD, {}, { timeoutMs })))
+        if (timeoutMs > 0) await Promise.allSettled([...channels].map(async (channel) => channel.request(BYE_METHOD, {}, { timeoutMs: timerMs(timeoutMs) })))
         const notices = [...channels].map((channel) => { try { return channel.close('stopped') } catch { return undefined } })
         channels.clear()
         // (a channel of an older apps closes without a promise: there is nothing to wait for)
@@ -465,7 +466,7 @@ export function streamBodiesWork() {
 /** `promise`, or `make()` if it has not settled within `ms`. */
 function within(promise, ms, make) {
   let timer
-  const guarded = new Promise((_, reject) => { timer = unref(setTimeout(() => reject(make()), ms)) })
+  const guarded = new Promise((_, reject) => { timer = unref(setTimeout(() => reject(make()), timerMs(ms))) })
   return Promise.race([promise, guarded]).finally(() => clearTimeout(timer))
 }
 

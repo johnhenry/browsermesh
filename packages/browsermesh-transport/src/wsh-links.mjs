@@ -28,6 +28,7 @@
 import { encodeBase64url, podIdToFingerprint, fingerprintToPodId, podIdFromRawKey } from '@johnhenry/browsermesh-primitives';
 import { encodeFrame, FrameDecoder, WshFrameError, DEFAULT_MAX_FRAME_BYTES } from './wsh-frames.mjs';
 import { loadWatchPairing, waitingHalf } from './wsh-pairing.mjs';
+import { timerMs } from './internal/timer-ms.mjs';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -598,7 +599,7 @@ export class WshPeerLinks {
     const t = setTimeout(() => {
       this.#slotRetry.delete(relay);
       void this.#fillSlots(relay);
-    }, delay);
+    }, timerMs(delay));
     t.unref?.();
     this.#slotRetry.set(relay, t);
   }
@@ -700,7 +701,7 @@ export class WshPeerLinks {
       }
       const wait = Math.min(NO_PARTNER_BACKOFF.baseMs * 2 ** round, NO_PARTNER_BACKOFF.maxMs) * (0.5 + Math.random());
       if (!retry || deadline - Date.now() <= wait || this.#closed) break;
-      await new Promise((resolve) => setTimeout(resolve, wait));
+      await new Promise((resolve) => setTimeout(resolve, timerMs(wait)));
     }
     throw last ?? new WshLinkError('WSH_UNREACHABLE', `${podId} did not answer within ${this.#connectTimeoutMs} ms`, { podId });
   }
@@ -739,7 +740,7 @@ export class WshPeerLinks {
         expectHostKey: podIdToFingerprint(podId),
         sealSession: true,
         requireChannelBinding: true,
-        timeout: budgetMs,
+        timeout: timerMs(budgetMs),
       });
       if (!client.sessionSealed) throw new WshLinkError('WSH_NOT_SEALED', `the session with ${podId} is not sealed`, { podId, reason: 'not-sealed' });
       try {
@@ -753,7 +754,7 @@ export class WshPeerLinks {
     })();
     let timer;
     const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new WshLinkError('WSH_UNREACHABLE', `${podId} did not answer within ${this.#connectTimeoutMs} ms`, { podId })), budgetMs);
+      timer = setTimeout(() => reject(new WshLinkError('WSH_UNREACHABLE', `${podId} did not answer within ${this.#connectTimeoutMs} ms`, { podId })), timerMs(budgetMs));
     });
     try {
       await Promise.race([attempt, timeout]);
@@ -809,7 +810,7 @@ export class WshPeerLinks {
     if (conn.superseded || conn.ended) return;
     conn.superseded = true;
     this.#stats.superseded++;
-    const grace = setTimeout(() => this.#end(conn, 'superseded'), this.#supersedeGraceMs);
+    const grace = setTimeout(() => this.#end(conn, 'superseded'), timerMs(this.#supersedeGraceMs));
     grace.unref?.();
     conn.graceTimer = grace;
     try {
@@ -975,7 +976,7 @@ export class WshPeerLinks {
       } catch (err) {
         if (FATAL.has(err.code)) { this.#unwant(podId); this.#fail(err, { podId }); } else this.#scheduleRedial(podId);
       }
-    }, delay);
+    }, timerMs(delay));
     w.timer.unref?.();
   }
 }

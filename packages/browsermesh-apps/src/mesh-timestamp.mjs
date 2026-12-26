@@ -73,6 +73,7 @@
 
 import { TimestampAuthority } from './peer-timestamp.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Shared envelope `type` for both witness-collection directions (request/response, tagged by `kind`). */
 const DEFAULT_ENVELOPE_TYPE = 'mesh-timestamp'
@@ -196,7 +197,7 @@ export function createTimestampService({
               ctx.emit('timestamp:witness-timeout', { requestId, expected: targets.length, received: responses.size })
             }
             resolve(responses)
-          }, witnessTimeoutMs)
+          }, timerMs(witnessTimeoutMs))
           pendingWitnessRequests.set(requestId, { resolve, timer, responses, expectedCount: new Set(targets).size, targets: new Set(targets) })
         })
 

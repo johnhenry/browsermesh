@@ -223,6 +223,7 @@
 import { optionalPeer } from './internal/optional-peers.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const DEFAULT_SWIM_ENVELOPE_TYPE = 'swarm-swim'
 const DEFAULT_HEARTBEAT_ENVELOPE_TYPE = 'swarm-heartbeat'
@@ -412,7 +413,7 @@ export function createSwarmService(opts = {}) {
         }
       }
       heartbeatTick()
-      let heartbeatTimer = setInterval(heartbeatTick, heartbeatMs)
+      let heartbeatTimer = setInterval(heartbeatTick, timerMs(heartbeatMs))
 
       const unsubscribeHeartbeat = ctx.onIncomingData(heartbeatEnvelopeType, (fromPubKey, msg) => {
         coordinator.election.receiveHeartbeat(fromPubKey, msg?.timestamp)
@@ -502,7 +503,7 @@ export function createSwarmService(opts = {}) {
           const timer = setTimeout(() => {
             pendingJoinRequests.delete(requestId)
             reject(new Error(`mesh-swarm: join request to ${targetPodId} timed out after ${timeoutMs}ms`))
-          }, timeoutMs)
+          }, timerMs(timeoutMs))
           pendingJoinRequests.set(requestId, { peer: targetPodId, resolve, reject, timer })
         })
         try {
@@ -616,7 +617,7 @@ export function createSwarmService(opts = {}) {
           const timer = setTimeout(() => {
             pendingSubmitRequests.delete(requestId)
             reject(new Error(`mesh-swarm: submit-task request to ${targetPodId} timed out after ${timeoutMs}ms`))
-          }, timeoutMs)
+          }, timerMs(timeoutMs))
           pendingSubmitRequests.set(requestId, { peer: targetPodId, resolve, reject, timer })
         })
         try {

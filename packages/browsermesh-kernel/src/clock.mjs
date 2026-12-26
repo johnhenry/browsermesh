@@ -8,6 +8,8 @@
  * @module clock
  */
 
+import { timerMs } from './internal/timer-ms.mjs';
+
 /**
  * Clock providing monotonic and wall-clock time plus async sleep.
  */
@@ -25,7 +27,7 @@ export class Clock {
   constructor({ monoFn, wallFn, sleepFn } = {}) {
     this.#monoFn = monoFn || (() => performance.now());
     this.#wallFn = wallFn || (() => Date.now());
-    this.#sleepFn = sleepFn || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    this.#sleepFn = sleepFn || (ms => new Promise(resolve => setTimeout(resolve, timerMs(ms))));
   }
 
   /**

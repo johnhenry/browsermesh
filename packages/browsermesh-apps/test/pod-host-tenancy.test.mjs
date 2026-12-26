@@ -370,7 +370,7 @@ describe('hosted pod tenancy within one resource', () => {
     for (const statusTimeoutMs of [0, -1, NaN, null]) assert.throws(() => createPodHostService({ driver, statusTimeoutMs }), /statusTimeoutMs/)
     const { status } = driver
     const slow = async (...args) => { await new Promise((resolve) => setTimeout(resolve, 50)); return status.apply(driver, args) }
-    for (const [statusTimeoutMs, result] of [[10, POD_HOST_ERROR.ETIMEDOUT], [Infinity, 'spawned']]) {
+    for (const [statusTimeoutMs, result] of [[10, POD_HOST_ERROR.ETIMEDOUT], [2 ** 31, 'spawned'], [Infinity, 'spawned']]) {
       const { api } = attachService(hostNode, undefined, createPodHostService({ driver, statusTimeoutMs }))
       driver.status = slow
       assert.equal(await api.dispatch(bob.podId, 'spawn', SPEC(`p-${statusTimeoutMs}`)).then(() => 'spawned', (err) => err.code), result)

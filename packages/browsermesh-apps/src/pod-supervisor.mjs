@@ -60,6 +60,7 @@ import {
   policyWantsRestart,
   restartDelayMs,
 } from './restart-policy.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /**
  * Audit record kinds this file writes that are NOT already covered by
@@ -566,7 +567,7 @@ export function createPodSupervisor({
       runRestart(entry, reason).catch((err) => {
         log('supervisor:restart-failed', { ref: entry.ref, error: err?.message || String(err) })
       })
-    }, delayMs)
+    }, timerMs(delayMs))
     if (typeof entry.backoffTimer === 'object' && typeof entry.backoffTimer.unref === 'function') {
       entry.backoffTimer.unref()
     }
@@ -745,10 +746,10 @@ export function createPodSupervisor({
     reconcileTimer = doSetTimeout(function tick() {
       reconcile().catch((err) => log('supervisor:reconcile-failed', { error: err?.message || String(err) }))
       if (!stopped) {
-        reconcileTimer = doSetTimeout(tick, reconcileIntervalMs)
+        reconcileTimer = doSetTimeout(tick, timerMs(reconcileIntervalMs))
         if (typeof reconcileTimer === 'object' && typeof reconcileTimer.unref === 'function') reconcileTimer.unref()
       }
-    }, reconcileIntervalMs)
+    }, timerMs(reconcileIntervalMs))
     if (typeof reconcileTimer === 'object' && typeof reconcileTimer.unref === 'function') reconcileTimer.unref()
   }
 

@@ -9,6 +9,8 @@
  *   cd packages/browsermesh-apps && node --import ./test/_setup-globals.mjs --test test/peer-verification.test.mjs
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -351,7 +353,7 @@ export class VerificationQuorum {
           settled = true
           reject(new Error(`Timeout after ${timeoutMs}ms`))
         }
-      }, timeoutMs)
+      }, timerMs(timeoutMs))
 
       this.#scheduler.dispatch(peerId, job).then(
         (result) => {

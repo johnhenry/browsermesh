@@ -9,6 +9,7 @@
  */
 import { encodeBody, decodeBody } from './internal/rpc-body.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const DEFAULT_ENVELOPE_TYPE = 'mesh-rpc'
 const DEFAULT_REQUEST_TIMEOUT_MS = 10000
@@ -71,7 +72,7 @@ export function createMeshRpcService({
           return
         }
         const controller = new AbortController()
-        const timer = setTimeout(() => controller.abort(new DOMException('RPC handler deadline exceeded', 'TimeoutError')), requestTimeoutMs)
+        const timer = setTimeout(() => controller.abort(new DOMException('RPC handler deadline exceeded', 'TimeoutError')), timerMs(requestTimeoutMs))
         timer.unref?.()
         incoming.set(key, { controller, timer })
         incomingCounts.set(from, (incomingCounts.get(from) || 0) + 1)
@@ -133,7 +134,7 @@ export function createMeshRpcService({
           const timer = setTimeout(() => {
             ctx.emit('mesh-rpc:request-timeout', { to: target, method, path })
             cancel(requestId, new Error(`mesh-rpc: request ${method} ${path} to ${target} timed out after ${timeoutMs}ms`))
-          }, timeoutMs)
+          }, timerMs(timeoutMs))
           pending.set(requestId, { target, resolve, reject, signal, onAbort, timer })
           signal?.addEventListener('abort', onAbort, { once: true })
           // Return the promise before a slow send can time out or reject it.
