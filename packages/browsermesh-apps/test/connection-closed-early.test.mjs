@@ -48,7 +48,7 @@ async function meshNode(t, options = {}) {
   const dial = (conn, opts = {}) => {
     current = conn
     answers = opts.answers !== false
-    return node.connectToPeer(PEER, { webrtc: PEER }, { answerTimeoutMs: 100, openTimeoutMs: 5000 })
+    return node.connectToPeer(PEER, { webrtc: PEER }, { answerTimeoutMs: opts.answerTimeoutMs ?? 100, openTimeoutMs: 5000 })
   }
   return { node, dial }
 }
@@ -90,6 +90,24 @@ describe('connectToPeer: the connection is closed before it was open', () => {
     hasNothing(node)
   })
 
+  it('at once when it closes while the dial waits for the answer', async (t) => {
+    const { node, dial } = await meshNode(t)
+    const conn = fakeConnection()
+    setTimeout(() => conn.close(), 30)
+    const start = performance.now()
+    await assert.rejects(dial(conn, { answers: false, answerTimeoutMs: 5000 }), EARLY)
+    assert.ok(performance.now() - start < 2000, 'not after the timeout')
+    hasNothing(node)
+  })
+
+  it('it says so when the answer cannot be applied because of the close', async (t) => {
+    const { node, dial } = await meshNode(t)
+    const conn = fakeConnection()
+    conn.handleAnswer = async () => { conn.state = 'closed'; throw new Error('InvalidStateError') }
+    await assert.rejects(dial(conn), EARLY)
+    hasNothing(node)
+  })
+
   it('closed at any step after it opened: a session is there only while it is open', async (t) => {
     for (let steps = 0; steps < 30; steps += 1) {
       const { node, dial } = await meshNode(t)
@@ -118,6 +136,13 @@ describe('connectToPeer: a negotiation that fails for another reason', () => {
     const session = await dial(fakeConnection(), { answers: false })
     assert.equal(session.transport, null)
     assert.equal(node.hasActiveSession(PEER), true)
+  })
+
+  it('also when the answer is refused and the connection stays', async (t) => {
+    const { dial } = await meshNode(t)
+    const conn = fakeConnection()
+    conn.handleAnswer = async () => { throw new Error('the answer was refused') }
+    assert.equal((await dial(conn)).transport, null)
   })
 
   it('that session is replaced by the one of a connection that opens later, and ends with it', async (t) => {

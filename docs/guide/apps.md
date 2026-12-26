@@ -98,7 +98,7 @@ const session = await node.connectToPeer(otherPodId, { webrtc: otherPodId })
 if (!session.transport) throw new Error('no transport to ' + otherPodId)
 ```
 
-It does reject when the connection was made and closed again before it was open, with `code: 'CONNECTION_CLOSED_EARLY'`: the other node refused it (its link admission is full, for example), or a side did not prove its identity (`error.bindingFailure` then says why, else it is `null`). No session stays, so `hasActiveSession()` is `false`.
+It does reject when the connection was made and closed again before it was open, with `code: 'CONNECTION_CLOSED_EARLY'`: the other node refused it (its link admission is full, for example), or a side did not prove its identity (`error.bindingFailure` then says why, else it is `null`). No session stays, so `hasActiveSession()` is `false`. An answer that is refused because its signature does not verify makes no connection, so it still resolves with `transport: null`.
 
 - **A fresh identity on every call**, unless you pass `identityManager` (one that already holds the identity, for example backed by `core`'s `IndexedDBIdentityStorage`) and `identity: { podId }`.
 - **WebRTC identity binding is on by default.** Each side proves its pod key over the DTLS fingerprints, and nothing a peer sends is delivered before its proof verified. A peer on `transport` older than 0.6.0 sends no proof and is closed after `webrtcBindingTimeoutMs` (10 s) with `peer:binding-failed`. `webrtcAllowUnboundPeers: true` accepts such peers, unverified. `webrtcIdentityBinding: false` turns it off.
