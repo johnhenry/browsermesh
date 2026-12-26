@@ -120,7 +120,8 @@ From the top down, one direction at a time.
    that one Wisp stream within one grant, without stalling the others. A client that sends past its grant gets the stream closed
    `0x49`.
 2. **The session's `up` stream.** The provider reads `up` only as fast as it routes frames, so a provider that has queued
-   `maxQueuedBytes` (16 MiB) for a session stops returning credit, and the page's writes wait.
+   `maxQueuedBytes` (16 MiB) for a session, and half as much again beside it, stops returning credit, and the page's writes
+   wait. In between it still handles CONNECT and CLOSE, and data for destinations with nothing waiting (#553).
 3. **The link and the data channel**, below (shared with the other direction).
 
 **Provider to client (the page downloads).**
