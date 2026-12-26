@@ -1238,6 +1238,8 @@ export class HandshakeCoordinator {
    */
   #glareWaiters = new Map()
 
+  /** When a peer was asked for another offer because this side closed before its answer. @type {Map<string, number>} */
+  #askedAgainAt = new Map()
   /** When a peer whose offer was answered in vain may be answered again. @type {Map<string, number>} */
   #answerFrom = new Map()
 
@@ -1550,6 +1552,7 @@ export class HandshakeCoordinator {
         } catch (err) {
           if (!entry.next) {
             this.#answerAgainFrom(remotePodId, from)
+            if (err?.code === CLOSED_EARLY && err.answerSent === false) this.#askForAnotherOffer(remotePodId)
             throw err
           }
         } finally {
@@ -1589,6 +1592,30 @@ export class HandshakeCoordinator {
       else entry.abort(REPLACED)
     }
     replaceAfter(time)
+  }
+
+  /**
+   * This side of a new connection closed by itself before its answer went out, and the peer waits for that answer. Tell it: it
+   * then offers once more (#664). It takes the second request as the sign, as one alone can have crossed its offer. A dial that
+   * waits here asks by itself. Not again within the time of a dial, so that connections that keep failing do not go on for good.
+   */
+  #askForAnotherOffer(remotePodId) {
+    const last = this.#askedAgainAt.get(remotePodId)
+    if (last !== undefined && Date.now() - last < DEFAULT_TIMEOUT_MS) return
+    if (this.#glareWaiters.has(remotePodId) || this.#signalingClient.connected === false || !this.#signalingClient.requestOffer) return
+    this.#onLog(2, `Asking ${remotePodId} for another offer: the connection closed by itself before the answer was sent`)
+    this.#askedAgainAt.delete(remotePodId) // so that the oldest stay in front
+    this.#askedAgainAt.set(remotePodId, Date.now())
+    for (const [podId, at] of this.#askedAgainAt) {
+      if (Date.now() - at < DEFAULT_TIMEOUT_MS) break
+      this.#askedAgainAt.delete(podId)
+    }
+    try {
+      this.#signalingClient.requestOffer(remotePodId)
+      this.#signalingClient.requestOffer(remotePodId)
+    } catch (e) {
+      this.#onLog(1, `Could not ask ${remotePodId} for an offer: ${e?.message ?? e}`)
+    }
   }
 
   /** Do not answer a peer again before `time`. Entries that have passed are dropped here. */
@@ -1946,6 +1973,7 @@ export class HandshakeCoordinator {
       establishedAt: Date.now(),
     }
     entry.connected = true
+    this.#askedAgainAt.delete(remotePodId)
     this.#onLog(2, message)
     this.#fire('connected', { remotePodId, transport, sessionInfo })
     return { transport, sessionInfo }

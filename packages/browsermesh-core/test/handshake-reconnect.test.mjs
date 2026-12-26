@@ -877,6 +877,58 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
     assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
   })
 
+  /** lo dials. The first `times` connections of hi close before the answer is sent; with `both`, those of lo too. */
+  async function closedBeforeAnswer({ times = 1, both = false, answerSent = false } = {}) {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    let n = 0
+    const w = world({ drop: (kind) => {
+      if (kind !== 'answer' || ++n > times) return false
+      queueMicrotask(() => {
+        const t = w.hi.live()[0]
+        t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY', answerSent }))
+        t.over(false)
+        if (both) w.lo.live()[0].over(false)
+      })
+      return true
+    } })
+    let result = null
+    w.lo.coord.connectToPeer(HI, { timeout: 15_000 }).then((session) => { result = { session } }, (error) => { result = { error } })
+    await flush()
+    const run = async (ms) => { for (let i = 0; i < ms / 50; i++) { mock.timers.tick(50); await flush() } }
+    return { w, run, result: () => result, asks: () => w.sent.filter(({ kind }) => kind === 'ask').length }
+  }
+
+  it('lo dials, and hi closes before its answer is sent: hi asks, lo offers again after 3 s, and the dial connects (#664)', async () => {
+    const { w, run, result, asks } = await closedBeforeAnswer()
+    assert.equal(asks(), 2)
+    await run(2950)
+    assert.deepEqual([w.lo.made.length, result()], [1, null])
+    await run(1000)
+    assert.equal(result()?.session?.transport.state, 'connected')
+    assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
+  })
+
+  it('the same every time, on one side or on both: it ends, and nothing stays open (#664)', async () => {
+    for (const both of [false, true]) {
+      const { w, run, result, asks } = await closedBeforeAnswer({ times: Infinity, both })
+      await run(60_000)
+      assert.ok(result()?.error)
+      assert.equal(asks(), 2)
+      assert.equal(w.lo.made.length, 2)
+      assert.deepEqual([w.lo.live().length, w.hi.live().length], [0, 0])
+      mock.timers.reset()
+    }
+  })
+
+  it('hi does not ask when its answer was sent, or its transport does not say: lo may have closed on purpose (#664)', async () => {
+    for (const answerSent of [true, null]) {
+      const { run, asks } = await closedBeforeAnswer({ answerSent })
+      await run(5000)
+      assert.equal(asks(), 0)
+      mock.timers.reset()
+    }
+  })
+
   it('requests while an offer waits for its answer: one replaces nothing, more do it once, and an answer in time prevents it (#662)', async () => {
     const start = async (dialler) => {
       mock.timers.enable({ apis: ['setTimeout', 'Date'] })

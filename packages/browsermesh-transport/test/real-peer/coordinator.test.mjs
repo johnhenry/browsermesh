@@ -139,6 +139,13 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
   })
 
+  it('the answering side loses the first connection before its answer is sent, and the other one dials: the dial connects (#664)', async () => {
+    const p = pair({ described: (me, n, pc) => { if (me === HI && n === 1) ndc.RTCPeerConnection.prototype.close.call(pc) } })
+    await p.lo.coord.connectToPeer(HI, { timeout: 15_000 })
+    await talk(p)
+    await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
+  })
+
   it('a channel that the peer opens right after close() is not taken (#594)', async () => {
     const p = pair()
     await p.lo.coord.connectToPeer(HI)
