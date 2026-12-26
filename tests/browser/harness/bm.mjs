@@ -942,7 +942,7 @@ const bm = {
    * Build the node. `realm` is the `realm` option as plain data (`{ pinnedId, descriptor, policy, credential? }`), or absent for a
    * node with no realm. Resolves with what the test asserts on; the node stays in `bm.realmNodeState` for later slices.
    */
-  async realmNode({ realm, label = 'realm-page' } = {}) {
+  async realmNode({ realm, label = 'realm-page', serve = [] } = {}) {
     const { createMeshNode } = await import('@johnhenry/browsermesh-apps')
     const { MeshIdentityManager } = await import('@johnhenry/browsermesh-core')
     const { WebSocketTransport } = await import('@johnhenry/browsermesh-pod')
@@ -964,9 +964,13 @@ const bm = {
       identity: { podId },
       signalingTransport: transport,
       iceServers: [],
-      ...(realm ? { realm: { ...realm, onEvent: (event) => events.push(event?.type ?? String(event)) } } : {}),
+      ...(realm ? { realm: { ...realm, onEvent: (event) => events.push(JSON.parse(JSON.stringify(event))) } } : {}),
     })
-    bm.realmNodeState = { node, transport, identityManager, events }
+    bm.realmNodeState = { node, transport, identityManager, events, channels: new Map() }
+    // Each protocol answers what it is sent. Who may open it is the node's own access check, `protocol:<name>:open`.
+    for (const name of serve) {
+      node.services.get('mesh-protocols').api.serveProtocol(name, (channel) => { channel.onMessage((m) => channel.send({ from: channel.peer, echo: m })) })
+    }
     return {
       podId: node.podId,
       samePod: node.podId === podId,
@@ -977,6 +981,49 @@ const bm = {
       realmPackageLoaded: performance.getEntriesByType('resource').some((e) => new URL(e.name).pathname.startsWith('/pkg/browsermesh-realm/')),
     }
   },
+  realmEvents(type) { return bm.realmNodeState.events.filter((e) => !type || e.type === type) },
+  realmAdmission() { return bm.realmNodeState.node.admission.stats() },
+  realmHasSession(peer) { return bm.realmNodeState.node.hasActiveSession(peer) },
+  realmGrants(peer) { return bm.realmNodeState.node.registry.listRealmGrants({ peerKey: peer }).map(({ role, serial, epoch, notAfter }) => ({ role, serial, epoch, notAfter })) },
+  /** Which of these scopes (`resource:action`) this page's registry allows `peer`. */
+  realmAllowed(peer, scopes) {
+    return scopes.filter((scope) => {
+      const i = scope.lastIndexOf(':')
+      return bm.realmNodeState.node.registry.checkAccess(peer, scope.slice(0, i), scope.slice(i + 1)).allowed
+    })
+  },
+  /** Link to `host` over WebRTC and present `credential` (text; `null`: the guest role). */
+  realmPresent(host, credential, opts = {}) {
+    return bm.realmNodeState.node.realm.present(host, { credential, timeoutMs: 30_000, auth: { answerTimeoutMs: 25_000, openTimeoutMs: 25_000 }, ...opts })
+  },
+  realmRenew(host, credential) { return bm.realmNodeState.node.realm.renew(host, credential, { timeoutMs: 20_000 }) },
+  /** A later descriptor of the realm, as its operator hands it to a member. */
+  async realmOffer(text) { return (await bm.realmNodeState.node.realm.store.offer(text, { linkId: 'operator' })).ok },
+  /** Open protocol `name` on `host` and send it `message`: its answer, or why it was refused. The channel stays open, see `realmCallOpen`. */
+  async realmCall(host, name, message) {
+    const st = bm.realmNodeState
+    try {
+      let answer
+      const answered = new Promise((resolve) => { answer = resolve })
+      let ended
+      const closed = new Promise((resolve) => { ended = resolve })
+      const channel = await st.node.services.get('mesh-protocols').api.openProtocol(host, name, {
+        timeoutMs: 20_000,
+        setup: (ch) => { ch.onMessage(answer); ch.onClose(() => { st.channels.delete(name); ended({ ended: true }) }) },
+      })
+      st.channels.set(name, channel)
+      channel.send(message)
+      return { ok: true, answer: await Promise.race([answered, closed]) }
+    } catch (e) { return { ok: false, reason: e.reason ?? e.message } }
+  },
+  /** Link to `host` as any node does, with nothing to present. */
+  async realmConnect(host) {
+    try {
+      await bm.realmNodeState.node.connectToPeer(host, { webrtc: host }, { answerTimeoutMs: 25_000, openTimeoutMs: 25_000 })
+      return { ok: true }
+    } catch (e) { return { ok: false, reason: e.message } }
+  },
+  realmCallOpen(name) { return bm.realmNodeState.channels.has(name) },
   realmNodeStatus() { return bm.realmNodeState?.node.realm?.status() ?? null },
   async realmNodeStop() {
     const st = bm.realmNodeState

@@ -108,7 +108,13 @@ Locally you may point Playwright at a browser you already have with
 - The full node in a page (`realm-node.spec.mjs`, #479): `createMeshNode` from the apps package root, which no other
   spec loads, boots under the strict policy with the `realm` option (the realm package imported lazily, the signed
   descriptor made in the test process and handed in as text) and `node.realm` holds the descriptor; without the option
-  the realm package is never fetched. Joining a realm from a page is not covered yet (the later slices of #479).
+  the realm package is never fetched.
+- Pages that join a realm over the real data channel (`realm-join.spec.mjs`, #479), host and members each a page with the full
+  node, the credentials issued in the test process: a member is admitted, opens the protocol of its role and is refused another
+  one; without a credential, or with somebody else's, a page is refused. A stranger that presents nothing is held on a restricted
+  link, counts against `maxRestricted`, and is dropped at the deadline. A renewal replaces the grant; when the credential runs
+  out, its serial is revoked or a new epoch comes, the grant and the open channel end. In open mode a page joins as a guest. The
+  open realm there has a root key: a node does not take a descriptor of the authority-less form.
 - The six modules of the apps package that need an optional peer or a mesh URL at once (`optional-peers.spec.mjs`, #550), each used
   between two peers: a `CloudStorage` put and get over real IndexedDB, the relay backend, the DHT, the swarm, a mesh WebSocket and a
   serverless fetch. Without the `peers/...` import, the error names it. `createMeshNode()` with the DHT and the swarm needs no import.
