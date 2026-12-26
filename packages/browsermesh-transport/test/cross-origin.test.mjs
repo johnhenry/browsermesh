@@ -517,6 +517,17 @@ describe('CrossOriginBridge: who can answer', () => {
     assert.equal(b.peerCount, 0)
   })
 
+  it('a timeout longer than a timer can wait does not end the request at once', async () => {
+    const target = makeWindow()
+    const b = new CrossOriginBridge({ localPodId: 'pod-1', defaultTimeout: 2 ** 31 })
+    b.registerPeer('b', { origin: 'https://b.test' })
+    const answer = b.send('b', 'balance', {}, target)
+    answer.catch(() => {})
+    await new Promise((r) => setTimeout(r, 20))
+    b.handleMessage(makeEvent({ type: XO_RESPONSE, requestId: target.sent[0].msg.requestId, fromPodId: 'b', result: 'real', error: null }, 'https://b.test', target))
+    assert.equal(await answer, 'real')
+  })
+
   it('the origin of a peer can be given as a URL', async () => {
     for (const origin of ['https://b.test', 'https://b.test/', 'HTTPS://B.Test:443/app?x#y']) {
       const target = makeWindow()
@@ -553,6 +564,18 @@ describe('CrossOriginBridge: who can answer', () => {
     post('other', 'https://b.test', makeWindow())
     post('real', 'https://b.test', target)
     assert.equal((await done).peerId, 'real')
+    assert.equal(listeners.size, 0)
+
+    for (const origin of ['https://b.test/', 'HTTPS://B.Test:443/app?x#y']) { // (#586)
+      const again = CrossOriginHandshake.initiate(target, origin, { timeout: 500 })
+      assert.equal(target.sent.at(-1).origin, 'https://b.test')
+      post('evil', 'https://evil.test', target)
+      post('real', 'https://b.test', target)
+      assert.equal((await again).peerId, 'real', origin)
+    }
+    const sent = target.sent.length
+    for (const origin of ['*', 'null', 'b.test', '', undefined, 'file:///x']) await assert.rejects(CrossOriginHandshake.initiate(target, origin, { timeout: 500 }), /one exact origin/, String(origin))
+    assert.equal(target.sent.length, sent, 'nothing is sent to an origin that is refused')
     assert.equal(listeners.size, 0)
   })
 })

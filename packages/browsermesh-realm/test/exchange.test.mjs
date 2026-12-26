@@ -59,6 +59,14 @@ async function world({ realm, registry: regOpts, verifier: vOpts, now = NOW } = 
 }
 
 describe("realm exchange: happy paths", () => {
+  it("a timeoutMs longer than a timer can wait does not end the exchange at once", async () => {
+    for (const timeoutMs of [2 ** 31, 1e12]) {
+      const w = await world();
+      const { result } = await w.connect(w.r.aliceKey, await w.cred(), { timeoutMs });
+      assert.equal(result.ok, true, `${timeoutMs}: ${result.reason}`);
+    }
+  });
+
   it("invite mode: a stranger with a valid credential is granted the role's scopes, then told, then promoted (in that order)", async () => {
     const w = await world();
     const { w: wr, result } = await w.connect(w.r.aliceKey, await w.cred());

@@ -19,6 +19,7 @@
 
 import { randomHex, randomRequestId, randomUUID } from './internal/secure-id.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -955,7 +956,7 @@ export function createEscrowService(opts = {}) {
           const timer = setTimeout(() => {
             pendingRequests.delete(requestId)
             reject(new Error(`escrow: ${op} request to ${targetPubKey} timed out after ${requestTimeoutMs}ms`))
-          }, requestTimeoutMs)
+          }, timerMs(requestTimeoutMs))
           pendingRequests.set(requestId, { peer: targetPubKey, resolve, reject, timer })
         })
 

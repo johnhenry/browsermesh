@@ -131,6 +131,7 @@
 import { MeshOrchestrator } from './orchestrator.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Shared envelope `type` for both orchestrator request/response directions (tagged by `kind`), mirroring `mesh-compute.mjs`'s `'mesh-compute'` shape. */
 const DEFAULT_ORCHESTRATOR_ENVELOPE_TYPE = 'mesh-orchestrator'
@@ -210,7 +211,7 @@ export function createOrchestratorService({
           const timer = setTimeout(() => {
             pendingDispatches.delete(requestId)
             reject(new Error(`mesh-orchestrator: ${action} on ${podId} timed out after ${dispatchTimeoutMs}ms`))
-          }, dispatchTimeoutMs)
+          }, timerMs(dispatchTimeoutMs))
           pendingDispatches.set(requestId, { peer: podId, resolve, reject, timer })
         })
 

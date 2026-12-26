@@ -972,7 +972,14 @@ founder for it.
   changes for up to 30 s after the link is back, or until the next `put()` or `delete()`.
 - **`put()` waits 2 s for a replica.** On a slow link it can answer `'local-only'` before all is sent. The rest is still sent while the
   store is open and the link holds, and the event `cloud-storage:replicated` (`{ bucket, key, to }`) tells when a replica has the object:
-  `store.on('cloud-storage:replicated', …)`. If the link breaks before that, the data is not sent again by itself; `put()` the object again.
+  `store.on('cloud-storage:replicated', …)`. If the link breaks before that, the data is not sent again by itself, unless
+  you turn on `replicaCatchUp`; `put()` the object again.
+- **`replicaCatchUp: true`** (off by default) sends a replica later what it missed: because it was away, the link broke, or it was made a
+  replica after the objects were stored. This happens when it connects and when it is designated, one run at a time for each replica. It is
+  asked first what it has, so only the rest is sent, and `cloud-storage:replicated` tells for each object. A peer sends only objects that
+  were `put()` on it, and only to replicas that it designated since the store was opened (`becomeAdmin()` does this for `replicaPeers`).
+  With many objects that can be a lot of data as soon as a replica connects. A replica needs no new release for it, except that one with
+  0.31.0 or earlier is sent nothing, as it does not confirm the list.
 - **`get()` while the object is still being sent** to this peer works too: it takes each chunk as it arrives. It fails when a chunk is
   missing and the peers with access to the bucket send nothing for 3 s (1.5 s if they have sent nothing since it asked), or much else
   but not this chunk. After 30 s it gives a chunk up in any case. When a peer that says it has the chunk does not send it within 3 s, the

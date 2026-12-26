@@ -86,6 +86,7 @@
  */
 
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 import { sendAnswer } from './internal/send-answer.mjs'
 
 // ---------------------------------------------------------------------------
@@ -464,7 +465,7 @@ export class FileClient {
           err.code = 'FILE_TIMEOUT'
           reject(err)
         }
-      }, timeoutMs)
+      }, timerMs(timeoutMs))
 
       // Register pending request
       this.#pendingRequests.set(requestId, { resolve, reject, timer, pubKey })

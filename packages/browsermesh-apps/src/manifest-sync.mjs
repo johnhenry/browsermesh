@@ -129,7 +129,7 @@
  * ---------------------------------------------------------------------------
  * Observability events (`ctx.emit()`, Phase 1 of the mesh-KV-and-
  * observability plan -- see `mesh-service.mjs`'s module doc comment for the
- * full convention this follows). Five curated events, not a mechanical
+ * full convention this follows). Curated events, not a mechanical
  * conversion of this file's `onLog` calls:
  *
  *   - `manifest-sync:entry-merged` `{bucketId, from, keys}` -- at least one
@@ -145,6 +145,12 @@
  *     broadcasting this bucket's changes to `pubKey`.
  *   - `manifest-sync:unwatching` `{bucketId, pubKey}` -- `api.unwatch()`
  *     stopped broadcasting to `pubKey`.
+ *   - `manifest-sync:peer-restarted` `{bucketId, pubKey}` -- the store of a
+ *     peer that has confirmed pages before was opened anew. What it has
+ *     confirmed may be gone.
+ *   - `manifest-sync:peer-confirms` `{bucketId, pubKey}` -- a peer has stored
+ *     a page: the first one ever, or the first since it refused one or did
+ *     not answer.
  *   - `manifest-sync:entry-not-sent` `{bucketId, pubKey, key, bytes, error}`
  *     -- one entry alone is larger than a message may be, and the link to
  *     `pubKey` refused it: `pubKey` does not learn of this object.
@@ -156,6 +162,7 @@ import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync
 import { LWWMap } from '@johnhenry/browsermesh-primitives'
 import { LIST_PAGE_BYTES, MAX_LINK_MESSAGE_BYTES } from './internal/link-limits.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route manifest-sync payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'manifest-sync'
@@ -166,7 +173,7 @@ const WINDOW = 4
 /** How long a page waits for an answer: from a peer that has never answered (0.31.0 does not), and from one that has. */
 const FIRST_ANSWER_MS = 2000
 const ANSWER_MS = 30_000
-const REPLACED = { ok: false, reason: 'the object was replaced meanwhile' }
+const REPLACED = { ok: false, reason: 'the object was replaced meanwhile', replaced: true }
 
 /** Pause after `WINDOW` pages, and after a list of more than one page, to a peer that does not answer. */
 const NO_ANSWER_PAUSE_MS = 100
@@ -265,6 +272,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
        * @type {Map<string, {watched: boolean, confirmed: Map<string, number>, epoch: string|null, answers: boolean|null, refused: boolean, silence: any,
        *   wanted: Set<{key: string, timestamp: number, settle: (result: {ok: boolean, reason?: string}) => void}>,
        *   waiting: Map<number, {entries: Array<[string, object]>, settle: (ok: boolean) => void, done: Promise<boolean>}>,
+       *   confirms: boolean,
        *   tail: Promise<void>, queued: Promise<void>|null, notBefore: number, retryMs: number, timer: any}>}
        */
       const targets = new Map()
@@ -278,7 +286,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         let target = targets.get(pubKey)
         if (!target) {
           target = {
-            watched: false, confirmed: new Map(), epoch: null, answers: null, refused: false, silence: null, wanted: new Set(), waiting: new Map(),
+            watched: false, confirmed: new Map(), epoch: null, answers: null, refused: false, confirms: false, silence: null, wanted: new Set(), waiting: new Map(),
             tail: Promise.resolve(), queued: null, notBefore: 0, retryMs: RETRY_MS, timer: null,
           }
           targets.set(pubKey, target)
@@ -475,7 +483,9 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         target.answers = true
         if (typeof theirs === 'string' && theirs !== target.epoch) {
           target.confirmed.clear()
+          const restarted = target.epoch !== null
           target.epoch = theirs
+          if (restarted) ctx.emit('manifest-sync:peer-restarted', { bucketId, pubKey: fromPubKey })
         }
         if (ok === true) for (const [key, reg] of sent.entries) target.confirmed.set(key, reg.timestamp)
         else {
@@ -485,6 +495,9 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         settleWanted(target)
         if (ok !== true) for (const want of target.wanted) want.settle({ ok: false, reason: 'the peer does not accept objects from this one' })
         sent.settle(ok === true)
+        const before = target.confirms
+        target.confirms = ok === true
+        if (target.confirms && !before) ctx.emit('manifest-sync:peer-confirms', { bucketId, pubKey: fromPubKey })
       }
 
       /**
@@ -519,7 +532,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       /** Wait for the answer to a page. `undefined` if none came in time. */
       async function answered(sent, ms) {
         let timer
-        const late = new Promise((resolve) => { timer = setTimeout(resolve, ms) })
+        const late = new Promise((resolve) => { timer = setTimeout(resolve, timerMs(ms)) })
         try { return await Promise.race([sent.done, late]) } finally { clearTimeout(timer) }
       }
 
@@ -603,6 +616,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       /** The peer does not answer pages: nobody can say what it has. */
       function noAnswers(target) {
         target.answers = false
+        target.confirms = false
         for (const want of target.wanted) {
           want.settle({ ok: false, reason: 'the peer does not confirm that it has the object in its list (release 0.31.0 and earlier do not)' })
         }
@@ -613,7 +627,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
        * have it, and wait until it has stored it. Does not reject. A peer
        * that is not watched is sent nothing: it gets the list from the peer
        * that granted it access.
-       * @returns {Promise<{ok: true}|{ok: false, reason: string}>}
+       * @returns {Promise<{ok: true}|{ok: false, reason: string, replaced?: boolean}>} `replaced`: this version is not in the list any more.
        */
       async function stored(pubKey, key, timestamp) {
         const target = targets.get(pubKey)
@@ -647,7 +661,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
 
       function later(pubKey, target, ms) {
         if (closed || !(target.watched || target.wanted.size > 0) || targets.get(pubKey) !== target || target.timer) return
-        target.timer = setTimeout(() => { target.timer = null; broadcast(pubKey, target) }, ms)
+        target.timer = setTimeout(() => { target.timer = null; broadcast(pubKey, target) }, timerMs(ms))
         target.timer.unref?.()
       }
 

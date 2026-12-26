@@ -14,6 +14,7 @@ import { MESH_TYPE } from '@johnhenry/browsermesh-primitives';
 import { silentCatch } from './silent-catch.mjs'
 import { guardVerifyFn, isVerifyOrderError } from './internal/verify-order.mjs'
 import { EscrowManager } from './peer-escrow.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /**
  * A wire `ESCROW_CREATE` the router refused (see `PaymentRouter.attachEscrowLedger`).
@@ -1601,7 +1602,7 @@ export class PaymentRouter {
             .catch((e) => silentCatch('payments', 'manager-checkExpired', e));
         }
       }
-    }, intervalMs);
+    }, timerMs(intervalMs));
   }
 
   /** Stop escrow-timeout enforcement. Call on pod teardown. */

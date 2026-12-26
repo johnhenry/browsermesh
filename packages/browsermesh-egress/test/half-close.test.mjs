@@ -84,6 +84,15 @@ describe('half-close through the Node dial', () => {
     assert.equal(text(await readAll(second)), 'bye')
   })
 
+  it('limits longer than a timer can wait do not end a connection at once', { timeout: 20_000 }, async () => {
+    const origin = await startOrigin((s) => s.on('data', (d) => setTimeout(() => s.end(d), 100)))
+    const long = Object.fromEntries(['idleMs', 'maxDurationMs', 'upWaitMs', 'connectTimeoutMs', 'meterIntervalMs'].map((name) => [name, 2 ** 31]))
+    const { link } = await realDial({ origin, limits: long })
+    const socket = await link.connect('pkg.test', origin.port)
+    await socket.write(bytes('ping'))
+    assert.equal(text(await readAll(socket)), 'ping')
+  })
+
   it('a consumer that half-closes and never reads is ended by the idle bound, and the slot is freed', { timeout: 20_000 }, async () => {
     const origin = await startOrigin((s) => { s.resume() }) // never answers, never ends
     const { link, provider } = await realDial({ origin, limits: { maxConnectionsPerConsumer: 1, idleMs: 300 } })

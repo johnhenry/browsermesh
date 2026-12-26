@@ -225,6 +225,7 @@
 import { parseMeshRequest } from '@johnhenry/browsermesh-primitives'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route mesh-websocket payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'mesh-websocket'
@@ -391,7 +392,7 @@ export class BrowserMeshWebSocket {
       if (this.#readyState !== CONNECTING) return
       this.#dispatch('error', { type: 'error', message: `BrowserMeshWebSocket: open handshake to ${this.#remotePodId} timed out after ${openTimeoutMs}ms` })
       this.#finalizeClose(1006, 'open handshake timed out')
-    }, openTimeoutMs)
+    }, timerMs(openTimeoutMs))
 
     Promise.resolve(this.#peerNode.sendTo(this.#remotePodId, {
       type: this.#envelopeType,

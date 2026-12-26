@@ -94,6 +94,7 @@ import { PLACEMENT_AUDIT } from './orchestrator.mjs'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { assertJsonSize } from './internal/json-text.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Envelope type of a host-metadata request. Not one of the eight verbs -- see the module doc comment. */
 export const POD_HOST_DESCRIBE = 'pod-host:describe'
@@ -327,7 +328,7 @@ export function createPodHostService({
         try {
           const pod = await Promise.race([findPod(name), new Promise((_resolve, reject) => {
             if (statusTimeoutMs === Infinity) return
-            timer = setTimeout(() => reject(new PodHostDriverError(POD_HOST_ERROR.ETIMEDOUT, `the driver did not say whether there is a pod '${name}'`, { name })), statusTimeoutMs)
+            timer = setTimeout(() => reject(new PodHostDriverError(POD_HOST_ERROR.ETIMEDOUT, `the driver did not say whether there is a pod '${name}'`, { name })), timerMs(statusTimeoutMs))
           })])
           if (pod === null && owners.get(name)?.over === false) {
             starting.delete(name)
@@ -896,7 +897,7 @@ export function createPodHostClient({ peerNode, ctx, timeoutMs = DEFAULT_POD_HOS
           `pod host '${hostPubKey}' did not answer '${envelope.verb || envelope.type}' within ${timeoutMs}ms`,
           { host: hostPubKey, requestId: envelope.requestId },
         ))
-      }, timeoutMs)
+      }, timerMs(timeoutMs))
       // Never hold a Node process open for an in-flight request.
       if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref()
 

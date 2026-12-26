@@ -69,6 +69,7 @@
  * No browser-only imports.
  */
 import { encodeValue, decodeValue, toBase64, fromBase64 } from './internal/channel-codec.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 export const CHANNEL_ENVELOPE_TYPE = 'mesh-channel'
 export const CHANNEL_VERSION = 1
@@ -519,7 +520,7 @@ export function createChannelCore({
         const e = err(ChannelErrorCode.UNSUPPORTED, 'unsupported', 'the peer did not answer the channel handshake (it may not support mesh-channel)')
         close(e, { notifyRemote: false })
         reject(e)
-      }, timeoutMs)
+      }, timerMs(timeoutMs))
       // Not unref'd: a caller awaiting open() must hear back even if nothing else keeps the process alive.
       readyPromise.then(resolve, reject).finally(() => clearTimeout(timer))
     })
@@ -546,7 +547,7 @@ export function createChannelCore({
         transmit(frame('x', { id })).catch(() => {})
       }
       const onAbort = () => fail(err(ChannelErrorCode.CANCELLED, 'cancelled', 'request aborted'))
-      const timer = setTimeout(() => fail(err(ChannelErrorCode.CANCELLED, 'timeout', `request ${method} timed out after ${timeoutMs}ms`)), timeoutMs)
+      const timer = setTimeout(() => fail(err(ChannelErrorCode.CANCELLED, 'timeout', `request ${method} timed out after ${timeoutMs}ms`)), timerMs(timeoutMs))
       timer.unref?.()
       pending.set(id, { resolve, reject, onProgress, timer, signal, onAbort })
       signal?.addEventListener('abort', onAbort, { once: true })

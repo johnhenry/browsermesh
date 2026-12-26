@@ -15,6 +15,7 @@
  */
 
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -416,7 +417,7 @@ export class AgentClient {
           err.code = 'AGENT_TIMEOUT'
           reject(err)
         }
-      }, timeoutMs)
+      }, timerMs(timeoutMs))
 
       // Register pending request
       this.#pendingRequests.set(requestId, { resolve, reject, timer })

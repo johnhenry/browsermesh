@@ -12,6 +12,7 @@
 
 import { QueueFullError } from './errors.mjs';
 import { DEFAULTS } from './constants.mjs';
+import { timerMs } from './internal/timer-ms.mjs';
 
 /**
  * A bounded, FIFO operation queue with deferred execution.
@@ -81,7 +82,7 @@ export class OperationQueue {
       let timerId;
       try {
         const timeoutPromise = new Promise((_, rej) => {
-          timerId = setTimeout(() => rej(new Error('Drain timeout')), this.#drainTimeoutMs);
+          timerId = setTimeout(() => rej(new Error('Drain timeout')), timerMs(this.#drainTimeoutMs));
         });
         const result = await Promise.race([executeFn(operation), timeoutPromise]);
         clearTimeout(timerId);

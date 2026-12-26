@@ -10,6 +10,8 @@
  *   node --test web/packages/mesh-primitives/test/test-transport.test.mjs
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+
 // ---------------------------------------------------------------------------
 // Limits
 // ---------------------------------------------------------------------------
@@ -194,7 +196,7 @@ export class LocalChannel {
         if (peer.state === 'open') {
           peer.#deliver(event)
         }
-      }, totalDelay)
+      }, timerMs(totalDelay))
       this.#pendingTimers.add(timer)
     }
   }
@@ -421,7 +423,7 @@ export class TestMesh {
 
     // Auto-heal after duration
     if (fault.duration && fault.duration > 0) {
-      setTimeout(() => this.#healPartition(fault), fault.duration)
+      setTimeout(() => this.#healPartition(fault), timerMs(fault.duration))
     }
   }
 

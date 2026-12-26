@@ -116,6 +116,10 @@ If the last messages before `close()` matter, wait for the other side's answer t
 (measured with 0.33.7: a message sent 100 ms before the close, to a receiver that was busy for 300 ms, never arrived). A pause before
 `close()` is not enough, as the receiver can be busy for longer.
 
+The sending side loses messages too, in browsers as well: what has not left within the 3 s after `close()` is lost. Most of a large send
+right before `close()` arrives in Chromium; up to 0.15.0 only the first messages did (measured: 1 to 5 of 128). Do not
+count on it: only the other side's answer says that all has arrived.
+
 ## Holding a stream peer to the rules (opt-in)
 
 `StreamMultiplexer` hands every inbound frame to its stream as it arrives and,

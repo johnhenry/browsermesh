@@ -24,11 +24,12 @@ import { webmcpTools, serveMcpOverDuplex } from '@johnhenry/wsh/page'
 import { podIdToFingerprint } from '@johnhenry/wsh/identity'
 import { MCP_PROTOCOL, MCP_ACTIONS, TOOL_SCOPE_NAME } from './scopes.mjs'
 import { createModernLayer } from './modern.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const realmTimers = () => ({
-  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, timerMs(ms)),
   clearTimeout: (id) => globalThis.clearTimeout(id),
-  setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
+  setInterval: (fn, ms) => globalThis.setInterval(fn, timerMs(ms)),
   clearInterval: (id) => globalThis.clearInterval(id),
 })
 

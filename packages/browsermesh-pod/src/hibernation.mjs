@@ -42,6 +42,7 @@ import {
   PodHostDriverError,
   createHostEvent,
 } from './host-protocol.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** The defaults. `discoveryWindowMs` is shorter than the 1.5 s a first boot waits; it has not been measured on a deployed host. */
 export const HIBERNATION_DEFAULTS = Object.freeze({
@@ -158,7 +159,7 @@ export function createHibernatingDriver(inner, opts = {}) {
   const eligible = opts.eligible ?? (() => true)
   const now = opts.now ?? Date.now
   const setTimer = opts.setTimer ?? ((fn, ms) => {
-    const timer = setTimeout(fn, ms)
+    const timer = setTimeout(fn, timerMs(ms))
     if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref()
     return timer
   })

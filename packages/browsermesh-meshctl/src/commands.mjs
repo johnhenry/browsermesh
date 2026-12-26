@@ -21,6 +21,7 @@ import { UsageError } from './output.mjs'
 import { validatePodSpec } from '@johnhenry/browsermesh-pod'
 import { PLACEMENT_BOUNDARY } from '@johnhenry/browsermesh-apps'
 import { selectAutoHost, selectPlannedHost } from './auto-placement.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** @param {*} value @returns {string[]} */
 function asArray(value) {
@@ -487,7 +488,7 @@ export async function cmdWatch(session, { positionals }, { writeLine, signal, po
   }
 
   await registerInterest()
-  const timer = setInterval(() => { registerInterest().catch(() => {}) }, pollMs)
+  const timer = setInterval(() => { registerInterest().catch(() => {}) }, timerMs(pollMs))
   if (typeof timer.unref === 'function') timer.unref()
 
   await new Promise((resolve) => {

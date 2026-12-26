@@ -50,6 +50,8 @@
  * No browser-only imports at module level.
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+
 // @johnhenry/browsermesh-transport (an optional peerDependency) is imported
 // lazily, at each of the two `WebRTCTransportAdapter` call sites below, not
 // eagerly here -- so this module doesn't force it on every consumer of
@@ -198,7 +200,7 @@ export function createWebRTCTransportFactory({
       releaseHalfOpen(key, entry)
       log('webrtc-negotiator:half-open-timed-out', { from: remotePodId, connectionId })
       closeQuietly(conn)
-    }, halfOpenTimeoutMs)
+    }, timerMs(halfOpenTimeoutMs))
     entry.timer?.unref?.()
   }
 
@@ -248,7 +250,7 @@ export function createWebRTCTransportFactory({
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(new Error('WebRTC DataChannel did not open in time'))
-      }, timeoutMs)
+      }, timerMs(timeoutMs))
       conn.onStateChange((state) => {
         if (state === 'connected' && conn.isOpen) {
           clearTimeout(timer)
@@ -444,7 +446,7 @@ export function createWebRTCTransportFactory({
       const timer = setTimeout(() => {
         unsubscribe()
         reject(new Error(`WebRTC negotiation with ${remotePodId} timed out waiting for an answer`))
-      }, answerTimeoutMs)
+      }, timerMs(answerTimeoutMs))
       const unsubscribe = signaling.onAnswer((fromPodId, answer, answerConnectionId = DEFAULT_CONNECTION_ID) => {
         if (fromPodId !== remotePodId || answerConnectionId !== connectionId) return
         clearTimeout(timer)

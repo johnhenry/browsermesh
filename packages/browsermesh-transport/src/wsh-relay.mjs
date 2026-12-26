@@ -15,6 +15,7 @@
 
 import { podIdToFingerprint } from '@johnhenry/browsermesh-primitives';
 import { WshLinkError } from './wsh-links.mjs';
+import { timerMs } from './internal/timer-ms.mjs';
 
 export const WSH_RELAY_PROTOCOL = 'wsh-relay';
 const POD_ID = /^[A-Za-z0-9_-]{43}$/;
@@ -195,7 +196,7 @@ export class WshRelay {
       session.leg = leg;
       session.fromRequester = (bytes) => { this.#touch(session, bytes.byteLength); return leg.send(bytes); };
       this.#touch(session, 0);
-      session.timers.push(setTimeout(() => this.#end(session, 'time-budget'), this.#limits.maxDurationMs));
+      session.timers.push(setTimeout(() => this.#end(session, 'time-budget'), timerMs(this.#limits.maxDurationMs)));
       for (const t of session.timers) t.unref?.();
       this.#audit('relay-open', { requester, target });
       try {
@@ -212,7 +213,7 @@ export class WshRelay {
     session.bytes += bytes;
     if (session.bytes > this.#limits.maxBytes) { this.#end(session, 'byte-budget'); return; }
     clearTimeout(session.idle);
-    session.idle = setTimeout(() => this.#end(session, 'idle'), this.#limits.idleMs);
+    session.idle = setTimeout(() => this.#end(session, 'idle'), timerMs(this.#limits.idleMs));
     session.idle.unref?.();
   }
 

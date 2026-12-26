@@ -4,6 +4,7 @@ import { encodeWireData } from './wire-data.mjs'
 import { resolveIceTransportPolicy } from './webrtc.mjs'
 import { DataChannelSendQueue, resolveSendBuffer } from './data-channel-send-queue.mjs'
 import { padTo, unpad } from '@johnhenry/browsermesh-primitives';
+import { timerMs } from './internal/timer-ms.mjs';
 /**
 // STATUS: INTEGRATED — wired into the `Pod` lifecycle (@johnhenry/browsermesh-pod), proven via E2E testing
  * websocket.mjs -- WebSocket, WebRTC & WebTransport Adapters.
@@ -335,7 +336,7 @@ export class WebSocketTransport {
         if (this.#ws !== next.ws || !this.connected) continue;
         try { next.ws.send(next.wire); } catch (e) { this._fireEvent('error', e); }
       }
-    }, Math.max(0, at - now));
+    }, timerMs(Math.max(0, at - now)));
     this.#jitterTimers.add(timer);
   }
 
@@ -481,7 +482,7 @@ export class WebSocketTransport {
     this._fireEvent('reconnect', { attempt: this.#reconnectAttempts });
 
     const delay = this.#reconnectDelayMs * Math.pow(2, this.#reconnectAttempts - 1);
-    await new Promise(r => setTimeout(r, delay));
+    await new Promise(r => setTimeout(r, timerMs(delay)));
 
     if (this.#userClosed) return;
 
@@ -511,7 +512,7 @@ export class WebSocketTransport {
         this.#dispatch(ping);
         this.#stats.lastPingMs = Date.now();
       } catch (e) { silentCatch('websocket', 'ignore-send-errors-during-heartbeat', e) }
-    }, this.#heartbeatIntervalMs);
+    }, timerMs(this.#heartbeatIntervalMs));
   }
 
   /**

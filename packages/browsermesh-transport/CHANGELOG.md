@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.2
+
+### Patch Changes
+
+- 0b5ddfd: README: what has not left within the 3 s after `close()` of a WebRTC connection is lost, on the sending side and in browsers too.
+
 ## 0.15.1
 
 ### Patch Changes

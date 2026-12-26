@@ -1,3 +1,5 @@
+import { timerMs } from './timer-ms.mjs'
+
 // Shared helpers for TorrentManager (peer-torrent.mjs) and
 // createTorrentService (mesh-torrent.mjs): byte-input normalisation, the
 // default in-memory manifest store, and reference-counted chunk release.
@@ -121,7 +123,7 @@ export async function saveChunks(store, pieces, computeCid) {
  * @param {() => number} [opts.now]
  * @param {(ms: number) => Promise<void>} [opts.sleep]
  */
-export function createByteBucket({ rate, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function createByteBucket({ rate, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, timerMs(ms))) }) {
   const unlimited = !(rate > 0) || !Number.isFinite(rate)
   let tokens = rate
   let last = now()

@@ -1918,3 +1918,224 @@ describe('CloudStorage: "replicated" means that the replica has the data and fin
     assert.deepEqual(replicated.map((e) => e.key), ['next'])
   })
 })
+
+// ---------------------------------------------------------------------------
+// A replica that was away (#568)
+// ---------------------------------------------------------------------------
+
+describe('CloudStorage: replicaCatchUp sends a replica the data that it missed (#568)', { concurrency: true }, () => {
+  const data = (n, seed = 7) => new Uint8Array(n).map((_, i) => (i * seed + (i >> 8)) & 255)
+
+  /** alice stores, bob is her replica. `pushed`: the chunks that alice sent, in order. */
+  async function pair(t, { options = { replicaCatchUp: true }, designate = true, drop, ...busOptions } = {}) {
+    const [alice, bob] = [await createPeer('alice'), await createPeer('bob')]
+    markConnected(alice, bob)
+    markConnected(bob, alice)
+    const pushed = []
+    let up = true
+    const bus = createBus({
+      maxMessageBytes: MAX_LINK_MESSAGE_BYTES,
+      ...busOptions,
+      onSend: ({ data: m }) => { if (m.kind === 'chunk-push') pushed.push(m.cid) },
+      drop: (to, m) => !up || drop?.(m) === true,
+    })
+    const openB = (dbName = freshDbName('late-b')) => new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(bob), dbName, manifestWaitMs: 300, founder: alice.podId })
+    const aName = freshDbName('late-a')
+    const openA = () => new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(alice), dbName: aName, ...options })
+    const a = openA()
+    const p = {
+      a, b: openB(), openA, openB, pushed, bobId: bob.podId, replicated: [],
+      away() { up = false; alice.registry.disconnect(bob.podId); bob.registry.disconnect(alice.podId) },
+      back() { up = true; alice.registry.connect(bob.podId); bob.registry.connect(alice.podId) },
+      /** Alice is away, so what bob reads must be his own. */
+      async hasAlone(key, expected) {
+        p.away()
+        assert.deepEqual(new Uint8Array(await p.b.get(key)), expected)
+      },
+    }
+    t.after(async () => { await a.close(); await p.b.close() })
+    a.on('cloud-storage:replicated', ({ key }) => p.replicated.push(key))
+    if (designate === null) return p // the test does it all
+    await a.becomeAdmin()
+    await a.grant(bob.podId, ['read', 'write', 'list'])
+    if (designate) await a.designateReplica(bob.podId)
+    return p
+  }
+
+  it('stored while it was away: it gets the data when it is back, the event tells, and nothing is sent twice', async (t) => {
+    const p = await pair(t)
+    p.away()
+    const [one, two] = [data(300_000, 3), data(50_000, 5)]
+    assert.equal((await p.a.put('one', one)).durability, 'local-only')
+    await p.a.put('two', two)
+    assert.deepEqual(p.pushed, [])
+    p.back()
+    await waitFor(() => p.replicated.length === 2, 10_000, 'both objects')
+    assert.deepEqual([...p.replicated].sort(), ['one', 'two'])
+    p.away()
+    p.back()
+    await new Promise((r) => setTimeout(r, 700))
+    assert.equal(p.pushed.length, new Set(p.pushed).size)
+    assert.equal(p.replicated.length, 2)
+    await p.hasAlone('one', one)
+    await p.hasAlone('two', two)
+  })
+
+  it('off by default: only put() sends data', async (t) => {
+    const p = await pair(t, { options: {} })
+    p.away()
+    await p.a.put('one', data(50_000))
+    p.back()
+    await p.a.put('two', data(10))
+    await waitFor(async () => (await p.b.list()).length === 2, 3000, 'the list')
+    await new Promise((r) => setTimeout(r, 700))
+    assert.equal(p.pushed.length, 1)
+    assert.deepEqual(p.replicated, ['two'])
+  })
+
+  it('a peer that is made a replica later gets what is stored', async (t) => {
+    const p = await pair(t, { designate: false })
+    const body = data(100_000, 3)
+    await p.a.put('early', body)
+    assert.deepEqual(p.pushed, [])
+    await p.a.designateReplica(p.bobId)
+    await waitFor(() => p.replicated.includes('early'), 10_000, 'the object')
+    await p.hasAlone('early', body)
+  })
+
+  it('the link breaks halfway: the rest is sent, and not what has arrived', async (t) => {
+    const p = await pair(t, { bytesPerMs: 1000, overtakeBytes: 2000 })
+    const body = data(3_000_000, 3)
+    const put = p.a.put('big', body)
+    await waitFor(() => p.pushed.length >= 20, 10_000, 'some chunks')
+    p.away()
+    await put
+    const before = p.pushed.length
+    p.back()
+    await waitFor(() => p.replicated.includes('big'), 60_000, 'the object')
+    const all = new Set(p.pushed).size
+    assert.ok(p.pushed.length - before < all, `${p.pushed.length - before} of ${all} chunks were sent after the break`)
+    await p.hasAlone('big', body)
+  })
+
+  it('a deleted or replaced object is not sent', async (t) => {
+    const p = await pair(t)
+    p.away()
+    await p.a.put('gone', data(200_000, 3))
+    await p.a.delete('gone')
+    await p.a.put('new', data(200_000, 5))
+    const last = data(1000, 9)
+    await p.a.put('new', last)
+    p.back()
+    await waitFor(() => p.replicated.includes('new'), 10_000, 'the object')
+    assert.equal(p.pushed.length, 1)
+    await p.hasAlone('new', last)
+  })
+
+  it('150 objects: each is sent once', async (t) => {
+    const p = await pair(t)
+    p.away()
+    for (let i = 0; i < 150; i += 1) await p.a.put(`k${i}`, data(100, i + 1))
+    p.back()
+    await waitFor(() => p.replicated.length === 150, 20_000, 'all objects')
+    assert.equal(p.pushed.length, 150)
+  })
+
+  it('a replica that takes the data and never says what it has is not sent everything', async (t) => {
+    const p = await pair(t, { drop: (m) => m.kind === 'chunk-have-response' })
+    p.away()
+    for (let i = 0; i < 5; i += 1) await p.a.put(`k${i}`, data(100, i + 1))
+    p.back()
+    await waitFor(() => p.pushed.length > 0, 10_000, 'the first object')
+    await new Promise((r) => setTimeout(r, 1500))
+    assert.equal(p.pushed.length, 1)
+  })
+
+  it('a peer that is no longer a replica is sent nothing', async (t) => {
+    const p = await pair(t)
+    p.away()
+    await p.a.put('one', data(1000))
+    await p.a.revoke(p.bobId, ['replica'])
+    p.back()
+    await p.a.put('two', data(1000, 3)) // sends the list at once
+    await waitFor(async () => (await p.b.list()).length === 2, 10_000, 'the list') // it can still read
+    await new Promise((r) => setTimeout(r, 700))
+    assert.deepEqual(p.pushed, [])
+  })
+
+  it('a replica that lost its storage and comes back gets everything again', async (t) => {
+    const p = await pair(t)
+    const body = data(1000)
+    await p.a.put('one', body)
+    await waitFor(() => p.replicated.length === 1, 5000, 'the object')
+    p.away()
+    await p.b.close()
+    p.b = p.openB(freshDbName('late-b-empty'))
+    p.back()
+    await p.a.grant(p.bobId, ['read', 'write', 'list', 'replica'])
+    await waitFor(() => p.pushed.length === 2, 10_000, 'the data again')
+    await waitFor(() => p.replicated.length === 2, 10_000, 'the event')
+    await p.hasAlone('one', body)
+  })
+
+  it('the storing peer was restarted: the data is sent when it names its replica again, as an application does at each start', async (t) => {
+    const p = await pair(t)
+    p.away()
+    const body = data(1000)
+    await p.a.put('one', body)
+    await p.a.close()
+    const a2 = p.openA()
+    t.after(() => a2.close())
+    p.back()
+    await a2.becomeAdmin()
+    await a2.designateReplica(p.bobId)
+    await waitFor(() => p.pushed.length === 1, 10_000, 'the data')
+    await p.hasAlone('one', body)
+  })
+
+  for (const count of [1, 2, 5]) {
+    it(`the replica is away while the storing peer starts, for longer than an answer is waited for: ${count} objects`, async (t) => {
+      const p = await pair(t)
+      p.away()
+      for (let i = 0; i < count; i += 1) await p.a.put(`k${i}`, data(100, i + 1))
+      await p.a.close()
+      const a2 = p.openA()
+      t.after(() => a2.close())
+      await a2.becomeAdmin()
+      await a2.designateReplica(p.bobId)
+      await new Promise((r) => setTimeout(r, 3000))
+      p.back()
+      await waitFor(() => p.pushed.length === count, 10_000, 'the data')
+      await new Promise((r) => setTimeout(r, 1500))
+      assert.equal(p.pushed.length, count, 'each is sent once')
+    })
+  }
+
+  it('a new store names its replica while that is away', async (t) => {
+    for (const ms of [500, 3000]) {
+      const p = await pair(t, { designate: null })
+      p.away()
+      await p.a.becomeAdmin()
+      for (let i = 0; i < 5; i += 1) await p.a.put(`k${i}`, data(100, i + 1))
+      await p.a.grant(p.bobId, ['read', 'write', 'list'])
+      await p.a.designateReplica(p.bobId)
+      await new Promise((r) => setTimeout(r, ms))
+      p.back()
+      await waitFor(() => p.replicated.length === 5, 10_000, `the data (${ms} ms)`)
+      assert.equal(p.pushed.length, 5)
+      assert.equal((await p.b.list()).length, 5)
+    }
+  })
+
+  it('close() ends a run', async (t) => {
+    const p = await pair(t, { bytesPerMs: 200, overtakeBytes: 2000 })
+    p.away()
+    await p.a.put('big', data(3_000_000, 3))
+    p.back()
+    await waitFor(() => p.pushed.length > 0, 10_000, 'the first chunk')
+    await p.a.close()
+    const sent = p.pushed.length
+    await new Promise((r) => setTimeout(r, 500))
+    assert.ok(p.pushed.length - sent <= 1)
+  })
+})

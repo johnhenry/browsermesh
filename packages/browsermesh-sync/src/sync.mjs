@@ -12,6 +12,7 @@
 import {
   VectorClock, LWWRegister, GCounter, PNCounter, ORSet, RGA, LWWMap,
 } from '@johnhenry/browsermesh-primitives';
+import { timerMs } from './internal/timer-ms.mjs';
 
 /** @type {readonly string[]} Supported CRDT type identifiers. */
 const CRDT_TYPES = Object.freeze([
@@ -344,7 +345,7 @@ export class MeshSyncEngine {
     const id = setInterval(() => {
       const payload = this.prepareSyncPayload(docId);
       if (payload) syncFn(payload);
-    }, intervalMs);
+    }, timerMs(intervalMs));
     this.#autoSyncIntervals.set(docId, id);
     return () => this.stopAutoSync(docId);
   }

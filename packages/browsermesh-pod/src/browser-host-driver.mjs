@@ -59,6 +59,7 @@ import {
 } from './host-protocol.mjs'
 import { POD_MESSAGE, createMessage } from './messages.mjs'
 import { DEFAULT_DISCOVERY_CHANNEL, BROWSER_HOST_READY } from './browser-host-child.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 export { DEFAULT_DISCOVERY_CHANNEL }
 
@@ -215,7 +216,7 @@ export function createInPageDriver({
           `pod '${record.name}' did not announce '${BROWSER_HOST_READY}' within ${ms}ms`,
           { name: record.name },
         ))
-      }, ms)
+      }, timerMs(ms))
       function onReady() {
         clearTimeout(timer)
         resolve()
