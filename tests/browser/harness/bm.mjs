@@ -216,22 +216,23 @@ const bm = {
   /**
    * `identity: true` proves this page's pod key on every connection (see `rtcIdentityCreate`). `unsigned: true` sends the
    * descriptions without their signature, as an older release does. `keep: true` gives every offer to the connection this page
-   * already has, as `WebRTCMeshManager` does; otherwise only a renegotiation goes there. `older: true` does with a
-   * renegotiation what an earlier release does: the offer has no `glare`, and the peer's offer is always taken. `delayMs`:
-   * how long what this page sends is under way.
+   * already has, as `WebRTCMeshManager` does; otherwise only a renegotiation goes there. `delayMs`: how long what this page
+   * sends is under way (`bm.rtc.delayMs` changes it). `againMs`: every renegotiation offer is delivered a second time, this much later.
+   * `without`: the signalling leaves these fields of a description out.
    */
-  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, unsigned = false, keep = false, older = false, delayMs = 0 }) {
+  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, unsigned = false, keep = false, delayMs = 0, againMs = 0, without = [] }) {
     const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
-    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0, candidates: [] }
+    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0, candidates: [], delayMs }
     bm.rtc = st
 
     const signal = (payload) => {
       const { auth, ...description } = payload.description ?? {}
-      const envelope = unsigned && auth ? { ...payload, description } : payload
-      if (older && envelope.description) { envelope.description = { ...envelope.description }; delete envelope.description.glare }
+      const envelope = (unsigned && auth) || without.length ? { ...payload, description: payload.description && { ...description, ...(auth && !unsigned && { auth }) } } : payload
+      for (const field of without) delete envelope.description?.[field]
       const text = JSON.stringify({ type: 'signal', target: remote, envelope })
-      if (delayMs) setTimeout(() => st.ws.send(text), delayMs)
+      if (st.delayMs) setTimeout(() => st.ws.send(text), st.delayMs)
       else st.ws.send(text)
+      if (againMs && envelope.renegotiation) setTimeout(() => st.ws.send(text), st.delayMs + againMs)
     }
     const fresh = () => {
       // No STUN, no TURN: host candidates only, so the link is loopback.
@@ -245,6 +246,7 @@ const bm = {
       conn.onIceCandidate((candidate) => { st.candidates.push(JSON.parse(JSON.stringify(candidate))); signal({ kind: 'ice', candidate }) })
       conn.onMessage((data) => { st.inbox.push(data); for (const cb of st.listeners) cb(data) })
       conn.onStateChange((state) => st.events.push(state))
+      conn.onResendOffer?.((offer) => signal({ kind: 'offer', description: offer, renegotiation: true })) // not in earlier releases
       st.conn = conn
       return conn
     }
@@ -256,13 +258,7 @@ const bm = {
       const msg = JSON.parse(event.data)
       if (msg.type !== 'signal') return
       const { kind, description, candidate, renegotiation } = msg.envelope
-      if (kind === 'offer' && older && renegotiation) {
-        const pc = bm.rtcMade.at(-1)
-        await pc.setRemoteDescription({ type: 'offer', sdp: description.sdp })
-        const answer = await pc.createAnswer()
-        await pc.setLocalDescription(answer)
-        signal({ kind: 'answer', description: { type: 'answer', sdp: answer.sdp, renegotiation: true } })
-      } else if (kind === 'offer') {
+      if (kind === 'offer') {
         const conn = (renegotiation || keep) && st.conn ? st.conn : fresh()
         // A description the connection refuses (it does not verify) is recorded, not applied.
         try { signal({ kind: 'answer', description: await conn.handleOffer(description) }) } catch (e) { st.refusals.push(e.message) }
