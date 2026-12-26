@@ -5,7 +5,7 @@ import { test, expect, until, exposeHostCandidates } from './fixtures.mjs'
 // session descriptions it applied (identity-binding.mjs).
 
 /** Two isolated pages, each with a pod identity, registered with the signalling server. */
-async function pair(open, origin, { identity, requireSignedDescription = false }) {
+async function pair(open, origin, { identity, requireSignedDescription = false, ...more }) {
   const alice = await open(origin, { isolated: true })
   const bob = await open(origin, { isolated: true })
   await exposeHostCandidates(alice)
@@ -13,8 +13,8 @@ async function pair(open, origin, { identity, requireSignedDescription = false }
   const ids = identity
     ? { a: await alice.evaluate(() => window.bm.rtcIdentityCreate()), b: await bob.evaluate(() => window.bm.rtcIdentityCreate()) }
     : { a: 'pod-alice', b: 'pod-bob' }
-  await alice.evaluate((i) => window.bm.rtcRegister({ local: i.a, remote: i.b, identity: i.identity, requireSignedDescription: i.requireSignedDescription }), { ...ids, identity, requireSignedDescription })
-  await bob.evaluate((i) => window.bm.rtcRegister({ local: i.b, remote: i.a, identity: i.identity, requireSignedDescription: i.requireSignedDescription }), { ...ids, identity, requireSignedDescription })
+  await alice.evaluate((i) => window.bm.rtcRegister({ ...i.more, local: i.a, remote: i.b, identity: i.identity, requireSignedDescription: i.requireSignedDescription }), { ...ids, identity, requireSignedDescription, more })
+  await bob.evaluate((i) => window.bm.rtcRegister({ ...i.more, local: i.b, remote: i.a, identity: i.identity, requireSignedDescription: i.requireSignedDescription }), { ...ids, identity, requireSignedDescription, more })
   return { alice, bob, ids }
 }
 
@@ -134,4 +134,87 @@ test('with signed descriptions required, descriptions swapped by the signalling 
     expect(await alice.evaluate(() => window.bm.rtc.inbox)).toEqual([])
     expect(await bob.evaluate(() => window.bm.rtc.inbox)).toEqual([])
   }, { requireSignedDescription: true })
+})
+
+// What was proven, was proven of one connection: a description that is not of that connection does not inherit it.
+for (const unsigned of [false, true]) {
+  const who = unsigned ? 'descriptions without a signature (an older peer)' : 'signed descriptions'
+  const bound = async ({ servers, open }) => {
+    const p = await pair(open, servers.a, { identity: true, unsigned, keep: true })
+    await p.alice.evaluate(() => { window.bm.rtcWatch(); return window.bm.rtcOffer() })
+    await until(p.alice, () => window.bm.rtcOpen())
+    await until(p.bob, () => window.bm.rtcOpen())
+    return p
+  }
+  const carries = async ({ alice, bob }, n) => {
+    await alice.evaluate((x) => window.bm.rtcSend({ alice: x }), n)
+    await bob.evaluate((x) => window.bm.rtcSend({ bob: x }), n)
+    await until(bob, (x) => window.bm.rtc.inbox.some((m) => m.alice === x), n)
+    await until(alice, (x) => window.bm.rtc.inbox.some((m) => m.bob === x), n)
+  }
+
+  test(`${who}: a renegotiation offer with another certificate is refused, and the bound connection goes on`, async ({ servers, open }) => {
+    const p = await bound({ servers, open })
+    const other = await open(servers.a, { isolated: true })
+    await exposeHostCandidates(other)
+    const offer = await other.evaluate(() => window.bm.otherOffer())
+    const taken = await p.bob.evaluate((o) => window.bm.rtcTake({ ...o, renegotiation: true }), offer)
+    if (taken.answer) {
+      // Not refused: see how far it gets.
+      await other.evaluate((a) => window.bm.otherAnswered(a), { answer: taken.answer, candidates: await p.bob.evaluate(() => window.bm.rtc.candidates) })
+      await other.evaluate(() => new Promise((r) => { setTimeout(r, 3000) }))
+      await other.evaluate(() => { try { window.bm.other.channel.send('"other"') } catch { /* not open */ } })
+      await other.evaluate(() => new Promise((r) => { setTimeout(r, 300) }))
+    }
+    expect({ taken, ...await status(p.bob), inbox: await p.bob.evaluate(() => window.bm.rtc.inbox) })
+      .toMatchObject({ taken: { refused: expect.stringMatching(unsigned ? /other-certificate/ : /unsigned/) }, state: 'connected', bound: true, inbox: [] })
+    await carries(p, 1)
+  })
+
+  test(`${who}: ICE restarts from both sides, a new track, and a peer that starts over`, async ({ servers, open }) => {
+    const p = await bound({ servers, open })
+    const { alice, bob } = p
+    await carries(p, 1)
+    let answered = 1
+    for (const [from, before] of [[alice], [bob], [alice, () => { window.bm.rtcMade.at(-1).addTransceiver('audio') }], [bob]]) {
+      if (before) await from.evaluate(before)
+      const n = await from.evaluate(() => window.bm.rtc.answered)
+      await from.evaluate(() => window.bm.rtcRenegotiate())
+      await until(from, (x) => window.bm.rtc.answered > x, n)
+      for (const page of [alice, bob]) expect(await status(page)).toMatchObject({ state: 'connected', bound: true, refusals: [] })
+      await carries(p, ++answered)
+    }
+    // The same pod with a new RTCPeerConnection, and so a new certificate: a page that was loaded again.
+    await alice.evaluate(() => window.bm.rtcOffer())
+    await until(alice, () => window.bm.rtcOpen())
+    await until(bob, () => window.bm.rtcOpen())
+    for (const page of [alice, bob]) expect(await status(page)).toMatchObject({ state: 'connected', bound: true, failure: null, refusals: [] })
+    await carries(p, 99)
+  })
+}
+
+test('a check of the proof that is still running says nothing about the connection that took over meanwhile', async ({ servers, open }) => {
+  const { alice, bob } = await pair(open, servers.a, { identity: true, unsigned: true, keep: true })
+  const other = await open(servers.a, { isolated: true })
+  await exposeHostCandidates(other)
+  const offer = await other.evaluate(() => window.bm.otherOffer())
+  // bob's check of a signature waits until it is let go.
+  await bob.evaluate(() => {
+    const { verify } = SubtleCrypto.prototype
+    window.checks = 0
+    window.letGo = null
+    const gate = new Promise((resolve) => { window.letGo = resolve })
+    SubtleCrypto.prototype.verify = async function (...args) { window.checks++; await gate; return verify.apply(this, args) }
+  })
+  await alice.evaluate(() => window.bm.rtcOffer())
+  await until(bob, () => window.checks > 0)
+  const taken = await bob.evaluate((o) => { window.bm.rtc.candidates = []; return window.bm.rtcTake(o) }, offer)
+  await other.evaluate((a) => window.bm.otherAnswered(a), { answer: taken.answer, candidates: await bob.evaluate(() => window.bm.rtc.candidates) })
+  await until(other, () => window.bm.other.channel.readyState === 'open')
+  await bob.evaluate(() => { window.letGo() })
+  await bob.evaluate(() => new Promise((r) => { setTimeout(r, 300) }))
+  await other.evaluate(() => window.bm.other.channel.send('"other"'))
+  await bob.evaluate(() => new Promise((r) => { setTimeout(r, 300) }))
+  expect(await status(bob)).toMatchObject({ bound: false, failure: null })
+  expect(await bob.evaluate(() => window.bm.rtc.inbox)).toEqual([])
 })
