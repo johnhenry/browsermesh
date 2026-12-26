@@ -33,7 +33,7 @@ async function waitFor(fn, what, timeoutMs = 10_000) {
   throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${what}`)
 }
 
-/** `drop(from, to, data)`: a message that is lost without an error. `'refuse'`: the receiver does not take it, and says so. */
+/** `drop(from, to, data)`: a message that is lost without an error. `'hang'`: sending it never ends. `'refuse'`: the receiver does not take it, and says so. */
 function createLinks({ drop } = {}) {
   const nodes = new Map()
   const down = new Set()
@@ -67,6 +67,7 @@ function createLinks({ drop } = {}) {
           links.sent.push({ from: podId, to, data: copy, size })
           const lost = drop?.(podId, to, copy)
           if (lost === 'refuse') setTimeout(() => { for (const cb of listeners) cb(to, { type: data.type, resource: RESOURCE, answer: { id: data.page.id, i: data.page.i, epoch: 'refuses', taken: false } }) }, 2 * DELAY_MS)
+          if (lost === 'hang') return new Promise(() => {})
           if (lost) return
           const queue = links.download.has(to) ? to : link
           const at = Math.max(busyUntil.get(queue) ?? 0, performance.now()) + size / (links.download.get(to) ?? BYTES_PER_MS)
@@ -324,6 +325,38 @@ describe('an admin that cannot be told', { concurrency: true }, () => {
     assert.deepEqual([bob.notTold, alice.notTold], [[alice.podId], []])
     assert.equal(links.sent.filter(({ data }) => data.want).length, 6)
   })
+})
+
+describe('a message that never goes out', { concurrency: true }, () => {
+  for (const kind of ['have', 'page']) {
+    const setUp = async (t) => {
+      let hangs = false
+      const made = await createAdmins(t, 2, { drop: (from, to, data) => (hangs && from === made.admins[0].podId && data[kind] && !data.have?.ack ? 'hang' : false) })
+      return { ...made, setHangs: (value) => { hangs = value } }
+    }
+
+    it(`${kind}: the admin is told when it connects again`, { timeout: 60_000 }, async (t) => {
+      const { links, admins: [alice, bob], setHangs } = await setUp(t)
+      setHangs(true)
+      alice.api.grant('carol', 'read').catch(() => {})
+      alice.api.revoke('nobody', 'read').catch(() => {}) // a page, if nothing else sends one
+      await sleep(4000)
+      links.disconnect(alice.podId, bob.podId)
+      setHangs(false)
+      links.connect(alice.podId, bob.podId)
+      await alice.api.grant('dave', 'read').catch(() => {})
+      await waitFor(() => knows('carol', 'read')(bob) && knows('dave', 'read')(bob), 'bob knows of both', 15_000)
+    })
+
+    it(`${kind}: without a new connection it is told after the time limit`, { timeout: 90_000 }, async (t) => {
+      const { admins: [alice, bob], setHangs } = await setUp(t)
+      setHangs(true)
+      alice.api.grant('carol', 'read').catch(() => {})
+      await sleep(4000)
+      setHangs(false)
+      await waitFor(() => knows('carol', 'read')(bob), 'bob knows of it', 60_000)
+    })
+  }
 })
 
 describe('admins with an earlier release', () => {

@@ -68,6 +68,8 @@ const MAX_PAUSE_MS = 60_000
 /** The wait after a try that failed: up to this, then up to twice as long, and so on. */
 const RETRY_MS = 1_000
 export const MAX_TRIES = 6
+/** More than `send()` takes at most. */
+const SEND_WAIT_MS = 60_000
 /** Grants that follow each other are told together. */
 const NEWS_MS = 50
 /** While this one fetches, the others are not told of a log that is not complete: they would ask for it. A grant made here waits this long only. */
@@ -140,7 +142,8 @@ export function decodeTable(text) {
  * @param {import('../grant-log.mjs').GrantLog} opts.grantLog
  * @param {() => Set<string>} opts.adminNodes - The nodes of the other admins, none if this one is no admin.
  * @param {() => Set<string>} opts.sources - The nodes to fetch from first while the log does not show its admins.
- * @param {(to: string, message: object) => Promise<void>} opts.send - Rejects if `to` is not connected.
+ * @param {(to: string, message: object) => Promise<void>} opts.send - Rejects if `to` is not connected, and with
+ *   `code: 'GRANT_LOG_NOT_CONFIRMED'` if the message does not go out in time.
  * @param {(to: string, elements: string[], may: () => boolean) => Promise<{store: string}|false>} opts.sendElements - In pages, while
  *   `may()`. `store`: the open store that confirmed them. `false`: it does not answer pages. Rejects with
  *   `code: 'GRANT_LOG_NOT_CONFIRMED'` if they were not taken, with another error if it is not connected.
@@ -257,8 +260,13 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       one.acked = false
       one.busy = false
       const digest = grantLog.digest()
-      await send(id, { have: { digest, store } })
-      if (!one.acked) await pause(one, ms)
+      const woken = pause(one, SEND_WAIT_MS) // by an answer, or a new connection: the last one may never take the message
+      try {
+        await Promise.race([send(id, { have: { digest, store } }), woken])
+      } finally {
+        one.wake?.()
+      }
+      if (!one.acked && !one.connected) await pause(one, ms)
       if (one.acked && !one.busy) one.told = digest
       return one.acked
     }
