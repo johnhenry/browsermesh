@@ -191,10 +191,11 @@ for (const older of [false, true]) {
   ]) {
     test(`both sides restart ICE ${how}${older ? ', one of them with an earlier release' : ''}`, async ({ servers, open }) => {
       test.setTimeout(120_000)
-      const { alice, bob } = await pair(open, servers.a, { identity: true, older, delayMs, againMs })
+      const { alice, bob } = await pair(open, servers.a, { identity: true, older, againMs })
       await alice.evaluate(() => window.bm.rtcOffer())
       await until(alice, () => window.bm.rtcOpen())
       await until(bob, () => window.bm.rtcOpen())
+      for (const page of [alice, bob]) await page.evaluate((ms) => { window.bm.rtc.delayMs = ms }, delayMs)
       const answered = async () => (await Promise.all([alice, bob].map((page) => page.evaluate(() => window.bm.rtc.answered)))).reduce((a, b) => a + b)
       const carries = async (n) => {
         for (const [page, other] of [[alice, bob], [bob, alice]]) {

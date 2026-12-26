@@ -1782,10 +1782,12 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
       pc.createAnswer = same(pc.createAnswer.bind(pc))
     }
     for (let round = 0; round < 3; round += 1) {
-      // Their offers may be the same as before, to the letter, and then each side has the answer ready.
+      // Their offers are the same as before, to the letter, and still those of a new restart.
       const [offer, other] = [await restart(low), await restart(high)]
       const answers = await Promise.allSettled([high.conn.handleOffer(offer), low.conn.handleOffer(other)])
-      await Promise.allSettled([low, high].map(({ conn }, i) => conn.handleAnswer(answers[i].value)))
+      assert.equal(answers.filter(({ reason }) => reason?.ignored).length, 1)
+      const kept = answers.findIndex(({ value }) => value)
+      await [low, high][kept].conn.handleAnswer(answers[kept].value)
       assert.deepEqual([low.pc.signalingState, high.pc.signalingState], ['stable', 'stable'])
       await high.conn.handleAnswer(await low.conn.handleOffer(await restart(high)))
       assert.deepEqual([low.pc.signalingState, high.pc.signalingState], ['stable', 'stable'])

@@ -672,7 +672,8 @@ export class WebRTCPeerConnection {
         throw Object.assign(new Error('Ignored: an old offer that came late'), { ignored: true })
       }
       const answered = this.#answeredOffer
-      if (answered?.sdp === offer.sdp) {
+      // Where a restart changes nothing in the offer (`#peerRestarts`), the same one may be the next restart.
+      if (answered?.sdp === offer.sdp && (offer.renegotiation !== true || this.#peerRestarts)) {
         // It is in use already: the signalling delivered it twice, or the answer did not arrive. An own offer made since
         // stays, but the peer may have ignored it in favour of this one.
         if (this.#ownOffer?.offer) this.#resendOwnOffer()
@@ -770,18 +771,22 @@ export class WebRTCPeerConnection {
     const before = this.#peerGeneration
     const next = generationOf(sdp)
     const isNew = before !== null && next !== null && next !== before
+    const restarts = this.#peerRestarts
     if (next !== null) this.#peerGeneration = next
-    if (isNew) this.#endGeneration(before)
+    if (isNew) {
+      this.#endGeneration(before)
+      this.#peerRestarts = true
+    }
     try {
       await this.#step(pc, () => pc.setRemoteDescription({ type, sdp }))
     } catch (err) {
       if (this.#pc === pc && this.#peerGeneration === next) {
         this.#peerGeneration = before
+        this.#peerRestarts = restarts
         if (isNew) this.#pastGenerations.delete(before)
       }
       throw err
     }
-    if (isNew) this.#peerRestarts = true
   }
 
   /** The descriptions and candidates of this generation are old from here on. One that is in use is not: libdatachannel has the same in every offer. */

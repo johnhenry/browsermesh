@@ -217,20 +217,20 @@ const bm = {
    * `identity: true` proves this page's pod key on every connection (see `rtcIdentityCreate`). `unsigned: true` sends the
    * descriptions without their signature, as an older release does. `keep: true` gives every offer to the connection this page
    * already has, as `WebRTCMeshManager` does; otherwise only a renegotiation goes there. `delayMs`: how long what this page
-   * sends is under way. `againMs`: every renegotiation offer is delivered a second time, this much later.
+   * sends is under way (`bm.rtc.delayMs` changes it). `againMs`: every renegotiation offer is delivered a second time, this much later.
    */
   async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, unsigned = false, keep = false, delayMs = 0, againMs = 0 }) {
     const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
-    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0, candidates: [] }
+    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0, candidates: [], delayMs }
     bm.rtc = st
 
     const signal = (payload) => {
       const { auth, ...description } = payload.description ?? {}
       const envelope = unsigned && auth ? { ...payload, description } : payload
       const text = JSON.stringify({ type: 'signal', target: remote, envelope })
-      if (delayMs) setTimeout(() => st.ws.send(text), delayMs)
+      if (st.delayMs) setTimeout(() => st.ws.send(text), st.delayMs)
       else st.ws.send(text)
-      if (againMs && envelope.renegotiation) setTimeout(() => st.ws.send(text), delayMs + againMs)
+      if (againMs && envelope.renegotiation) setTimeout(() => st.ws.send(text), st.delayMs + againMs)
     }
     const fresh = () => {
       // No STUN, no TURN: host candidates only, so the link is loopback.
