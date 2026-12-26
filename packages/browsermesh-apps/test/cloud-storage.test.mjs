@@ -1802,6 +1802,7 @@ describe('CloudStorage: replicaCatchUp sends a replica the data that it missed (
     }
     t.after(async () => { await a.close(); await p.b.close() })
     a.on('cloud-storage:replicated', ({ key }) => p.replicated.push(key))
+    if (designate === null) return p // the test does it all
     await a.becomeAdmin()
     await a.grant(bob.podId, ['read', 'write', 'list'])
     if (designate) await a.designateReplica(bob.podId)
@@ -1937,6 +1938,40 @@ describe('CloudStorage: replicaCatchUp sends a replica the data that it missed (
     await a2.designateReplica(p.bobId)
     await waitFor(() => p.pushed.length === 1, 10_000, 'the data')
     await p.hasAlone('one', body)
+  })
+
+  for (const count of [1, 2, 5]) {
+    it(`the replica is away while the storing peer starts, for longer than an answer is waited for: ${count} objects`, async (t) => {
+      const p = await pair(t)
+      p.away()
+      for (let i = 0; i < count; i += 1) await p.a.put(`k${i}`, data(100, i + 1))
+      await p.a.close()
+      const a2 = p.openA()
+      t.after(() => a2.close())
+      await a2.becomeAdmin()
+      await a2.designateReplica(p.bobId)
+      await new Promise((r) => setTimeout(r, 3000))
+      p.back()
+      await waitFor(() => p.pushed.length === count, 10_000, 'the data')
+      await new Promise((r) => setTimeout(r, 1500))
+      assert.equal(p.pushed.length, count, 'each is sent once')
+    })
+  }
+
+  it('a new store names its replica while that is away', async (t) => {
+    for (const ms of [500, 3000]) {
+      const p = await pair(t, { designate: null })
+      p.away()
+      await p.a.becomeAdmin()
+      for (let i = 0; i < 5; i += 1) await p.a.put(`k${i}`, data(100, i + 1))
+      await p.a.grant(p.bobId, ['read', 'write', 'list'])
+      await p.a.designateReplica(p.bobId)
+      await new Promise((r) => setTimeout(r, ms))
+      p.back()
+      await waitFor(() => p.replicated.length === 5, 10_000, `the data (${ms} ms)`)
+      assert.equal(p.pushed.length, 5)
+      assert.equal((await p.b.list()).length, 5)
+    }
   })
 
   it('close() ends a run', async (t) => {

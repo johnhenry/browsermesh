@@ -614,6 +614,7 @@ export class CloudStorage {
     // A replica was designated, or its store was opened anew.
     manifestSyncHandle.on('manifest-sync:watching', ({ pubKey }) => chunkReplicationHandle.api.catchUp(pubKey))
     manifestSyncHandle.on('manifest-sync:peer-restarted', ({ pubKey }) => chunkReplicationHandle.api.catchUp(pubKey, { restarted: true }))
+    manifestSyncHandle.on('manifest-sync:peer-confirms', ({ pubKey }) => chunkReplicationHandle.api.catchUp(pubKey, { onlyUnfinished: true }))
     chunkReplicationHandle.on('chunk-replication:object-replicated', ({ key, to }) => {
       this.#events.emit('cloud-storage:replicated', { bucket, key, to })
     })

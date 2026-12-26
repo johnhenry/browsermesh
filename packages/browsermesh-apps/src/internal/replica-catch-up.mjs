@@ -6,6 +6,9 @@
  * One run at a time per replica. It goes through the objects in groups: the replica confirms that they are in its list, it is
  * asked which chunks it has (`chunk-have-query`, that `get()` uses too), and the others are sent, in the lane that `put()` uses.
  * What a replica has confirmed is not asked again while this node knows it.
+ *
+ * A replica that has just come back may not take the list yet: its grants are still on the way, or it did not answer before. Such a
+ * run is unfinished, and there is another one when the replica takes the list (`accepts()`).
  */
 
 /** Objects in one group. */
@@ -21,7 +24,7 @@ const MAX_RETRY_MS = 5 * 60_000
  * @param {(pubKey: string) => boolean} deps.isReplica - A designated replica that is connected now.
  * @param {() => Promise<Array<{key: string, timestamp: number, cids: string[]}>>} deps.objects - What this node stored.
  * @param {(cid: string) => Promise<boolean>} deps.holds - Is the chunk here?
- * @param {(pubKey: string, key: string, timestamp: number) => Promise<{ok: boolean, reason?: string}>} deps.listed
+ * @param {(pubKey: string, key: string, timestamp: number) => Promise<{ok: boolean, reason?: string, replaced?: boolean}>} deps.listed
  * @param {(pubKey: string, cids: string[]) => Promise<Set<string>>} deps.whichHas - The ones that the replica says it has.
  * @param {(pubKey: string, cids: string[]) => Promise<void>} deps.push - Resolves when the replica has all of them.
  * @param {(pubKey: string, object: {key: string, cids: string[]}) => void} deps.onComplete - The replica has an object that was
@@ -29,7 +32,7 @@ const MAX_RETRY_MS = 5 * 60_000
  * @param {Function} deps.log
  */
 export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichHas, push, onComplete, log }) {
-  /** @type {Map<string, {done: Map<string, number>, owed: Set<string>, answers: boolean, running: boolean, again: boolean, skipped: boolean, timer: any, retryMs: number}>} */
+  /** @type {Map<string, {done: Map<string, number>, owed: Set<string>, answers: boolean, running: boolean, again: boolean, skipped: boolean, refused: string|null, accepts: boolean, timer: any, retryMs: number}>} */
   const replicas = new Map()
   /** The puts under way: they send their object themselves. @type {Set<string>} */
   const putting = new Set()
@@ -38,7 +41,7 @@ export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichH
   function stateOf(pubKey) {
     let state = replicas.get(pubKey)
     if (!state) {
-      state = { done: new Map(), owed: new Set(), answers: false, running: false, again: false, skipped: false, timer: null, retryMs: RETRY_MS }
+      state = { done: new Map(), owed: new Set(), answers: false, running: false, again: false, skipped: false, refused: null, accepts: false, timer: null, retryMs: RETRY_MS }
       replicas.set(pubKey, state)
     }
     return state
@@ -63,9 +66,10 @@ export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichH
       const answers = await Promise.all(group.map(({ key, timestamp }) => listed(pubKey, key, timestamp)))
       // Not in its list: deleted or replaced meanwhile, or it does not take the list from here. Then the data is of no use to it.
       const wanted = group.filter((_, i) => answers[i].ok)
+      state.refused ??= answers.find((a) => !a.ok && !a.replaced)?.reason ?? null
       if (wanted.length === 0) {
         refusals += 1
-        if (refusals === MAX_REFUSALS) return log('chunk-replication:catch-up-refused', { to: pubKey, reason: answers[0].reason })
+        if (refusals === MAX_REFUSALS && state.refused !== null) return
         continue
       }
       refusals = 0
@@ -104,10 +108,14 @@ export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichH
     if (state.running) { state.again = true; return }
     state.running = true
     state.again = false
+    state.refused = null
+    state.accepts = false
     sweep(pubKey, state).then(() => {
-      state.retryMs = RETRY_MS
       state.running = false
+      if (state.refused === null) state.retryMs = RETRY_MS
+      else log('chunk-replication:catch-up-refused', { to: pubKey, reason: state.refused })
       if (state.again) start(pubKey)
+      else if (state.refused !== null && state.accepts) later(pubKey, state)
     }, (err) => {
       state.running = false
       log('chunk-replication:catch-up-failed', { to: pubKey, error: err?.message || String(err) })
@@ -126,6 +134,12 @@ export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichH
   return {
     /** The replica is connected, or was designated: look what it lacks. */
     start,
+    /** The replica takes the list, after it did not or was not asked: another run if the last one is unfinished. */
+    accepts(pubKey) {
+      const state = replicas.get(pubKey)
+      if (state?.running) state.accepts = true
+      else if (state && state.refused !== null) later(pubKey, state)
+    },
     /** The replica was restarted: what it confirmed may be gone. */
     forget(pubKey) { replicas.get(pubKey)?.done.clear() },
     putBegins(key, timestamp) { putting.add(idOf(key, timestamp)) },

@@ -1030,9 +1030,11 @@ export function createChunkReplicationService({
         /**
          * Look what a replica lacks of the objects stored here, and send it. Needs the option `catchUp`.
          * @param {string} pubKey - Nothing happens if it is not a connected replica.
-         * @param {{restarted?: boolean}} [opts] - `restarted`: ask again also for what it has confirmed.
+         * @param {{restarted?: boolean, onlyUnfinished?: boolean}} [opts] - `restarted`: ask again also for what it has confirmed.
+         *   `onlyUnfinished`: it accepts the list now. Look again only if it did not in the last run.
          */
-        catchUp(pubKey, { restarted = false } = {}) {
+        catchUp(pubKey, { restarted = false, onlyUnfinished = false } = {}) {
+          if (onlyUnfinished) return void lateData?.accepts(pubKey)
           if (restarted) lateData?.forget(pubKey)
           lateData?.start(pubKey)
         },
