@@ -126,6 +126,9 @@ const MAX_EARLY_FRAMES = 64
  *   (`reason`: `timeout` for a peer that sent no proof, `bad-signature`, `no-fingerprint`, ...), on either
  *   side. `mesh-bootstrap.mjs` turns it into the node event `peer:binding-failed`. A caller's `connect()`
  *   also rejects with the reason in its message.
+ * @param {(closed: { remotePodId: string, connectionId: string, error: Error }) => void} [opts.onClosedEarly]
+ *   Called when a dial fails because its connection was closed before it was open. `error` is what the factory rejects with
+ *   (`code: 'CONNECTION_CLOSED_EARLY'`). `mesh-bootstrap.mjs` hands it to `node.reportClosedEarly()`.
  * @param {number} [opts.openTimeoutMs] - How long to wait for the callee-side
  *   DataChannel to open before giving up on firing `onIncomingConnection`
  *   (the offer/answer exchange itself already succeeded either way).
@@ -144,7 +147,7 @@ const MAX_EARLY_FRAMES = 64
  */
 export function createWebRTCTransportFactory({
   localPodId, meshManager, signaling, onLog, onIncomingConnection, openTimeoutMs: defaultOpenTimeoutMs,
-  onBindingFailure,
+  onBindingFailure, onClosedEarly,
   maxHalfOpenInbound = DEFAULT_MAX_HALF_OPEN_INBOUND,
   halfOpenTimeoutMs = DEFAULT_HALF_OPEN_TIMEOUT_MS,
 }) {
@@ -238,6 +241,16 @@ export function createWebRTCTransportFactory({
     return conn
   }
 
+  function closedEarly(conn) {
+    const err = new Error(conn.bindingFailure
+      ? `WebRTC connection with ${conn.remotePodId ?? 'the peer'} closed: identity binding failed: ${conn.bindingFailure}`
+      : `WebRTC connection with ${conn.remotePodId ?? 'the peer'} closed before it opened`)
+    err.code = 'CONNECTION_CLOSED_EARLY'
+    err.closedEarly = true
+    err.bindingFailure = conn.bindingFailure ?? null
+    return err
+  }
+
   /**
    * Resolve once `conn`'s DataChannel is open (immediately if it already
    * is), or reject after `timeoutMs`. Shared by the caller-side factory
@@ -247,6 +260,7 @@ export function createWebRTCTransportFactory({
    */
   async function waitForOpen(conn, timeoutMs) {
     if (conn.isOpen) return
+    if (conn.state === 'closed') throw closedEarly(conn) // before anybody waited: it will not say so again
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(new Error('WebRTC DataChannel did not open in time'))
@@ -259,12 +273,7 @@ export function createWebRTCTransportFactory({
           // Closed before it opened: say why now rather than after the timeout. The transport closes a
           // connection whose peer did not prove its identity, and records the reason.
           clearTimeout(timer)
-          const err = new Error(conn.bindingFailure
-            ? `WebRTC connection with ${conn.remotePodId ?? 'the peer'} closed: identity binding failed: ${conn.bindingFailure}`
-            : `WebRTC connection with ${conn.remotePodId ?? 'the peer'} closed before it opened`)
-          err.closedEarly = true
-          err.bindingFailure = conn.bindingFailure ?? null
-          reject(err)
+          reject(closedEarly(conn))
         }
       })
       // In case it opened between the isOpen check above and registering
@@ -395,6 +404,7 @@ export function createWebRTCTransportFactory({
       // side gets from connectToPeer() -- see PeerNode.adoptIncomingSession().
       if (typeof onIncomingConnection === 'function') {
         await waitForOpen(conn, defaultOpenTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS)
+        if (conn.state === 'closed') throw closedEarly(conn)
         const adapter = await adapterFor(conn)
         try { onIncomingConnection(fromPodId, adapter, connectionId, { restarted }) } finally { adapter.release?.() }
       }
@@ -507,9 +517,13 @@ export function createWebRTCTransportFactory({
     try {
       await adapterFor(conn).catch(() => {}) // listening before the connection can carry a frame (the adapter holds it for the node)
       await waitForOpen(conn, openTimeoutMs)
+      // Closed since: an adapter that is made now would never hear of it.
+      if (conn.state === 'closed') throw closedEarly(conn)
     } catch (err) {
-      if (err?.closedEarly) throw err // the connection was closed, with the reason (see waitForOpen)
-      throw new Error(`WebRTC DataChannel with ${remotePodId} did not open in time`)
+      if (!err?.closedEarly) throw new Error(`WebRTC DataChannel with ${remotePodId} did not open in time`)
+      adapters.delete(conn) // it may have been made after the close, and say that it is connected
+      try { onClosedEarly?.({ remotePodId, connectionId, error: err }) } catch (e) { log('webrtc-negotiator:closed-early-callback-threw', { error: e?.message || String(e) }) }
+      throw err
     }
 
     return adapterFor(conn)
