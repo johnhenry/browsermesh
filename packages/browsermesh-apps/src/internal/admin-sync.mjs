@@ -51,6 +51,8 @@ const TURN_MS = 5_000
 const NEW_MS = 1_500
 const MIN_TURN_BYTES = 64 * 1024
 const MAX_TURN_MS = 30_000
+/** One that has fewer records fetches first, and then says so if it has something that others lack. If it does not, it is asked after this time. */
+const FEWER_MS = 30_000
 /** A log that was just opened tries nodes that are not known when nothing has come for this long. As many are remembered. */
 const UNKNOWN_MS = 2_000
 const MAX_UNKNOWN = 32
@@ -319,7 +321,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     quietSince ??= now
     const held = node.stores.get(theirStore) ?? { id: theirStore, theirs: null, fetched: null, tries: 0, notBefore: 0 }
     node.stores.delete(theirStore)
-    node.stores.set(theirStore, Object.assign(held, { theirs: digest, tries: 0, notBefore: 0 }))
+    node.stores.set(theirStore, Object.assign(held, { theirs: digest, tries: 0, notBefore: Number.parseInt(digest, 10) < Number.parseInt(grantLog.digest(), 10) ? now + FEWER_MS : 0 }))
     if (node.stores.size > MAX_STORES) node.stores.delete(node.stores.keys().next().value)
     fetchNext()
   }
@@ -408,7 +410,9 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       if (ok) {
         store.fetched = theirs
         store.tries = 0
-        if (grantLog.digest() !== theirs) tell(node.node) // there is something here that it lacks
+        if (grantLog.digest() !== theirs) { // there is something here that it lacks, and the others that have the same
+          for (const other of nodes.values()) if (other === node || [...other.stores.values()].some((one) => one.theirs === theirs)) tell(other.node)
+        }
       } else if (store.theirs === theirs) {
         store.tries = isFruitless ? store.tries + 1 : 1
         store.notBefore = performance.now() + backoff(store.tries)
