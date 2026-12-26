@@ -356,6 +356,8 @@ const MAX_QUEUED_BYTES = 4 * 1024 * 1024
 const ANSWER_MS = 10_000
 const MAX_ANSWER_MS = 30_000
 const FIRST_ANSWER_MS = 2_000
+/** How long a message may take to go out: a link that is up may wait for as long as its peer does not read. */
+const SEND_MS = 30_000
 const NO_ANSWER_MS = 500
 /** Between two pages to a peer that does not answer. */
 const NO_ANSWER_PAUSE_MS = 100
@@ -1941,7 +1943,8 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           const message = { resource, orSet: { elements: some.map(asElement), tombstones: [] }, page: { id, i, n: pages.length } }
           if (speaksFor.length > 0) message.speaksFor = speaksFor
           try {
-            await ctx.sendTo(pubKey, envelopeType, message)
+            // An answer, or a new connection, ends the wait too.
+            await sendWithin(pubKey, message, answered.then((answer) => answer === false ? new Promise(() => {}) : undefined))
           } catch (err) {
             peer.waiting.get(key)?.(null)
             throw err
@@ -1959,6 +1962,21 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           if (i < transfer.last) await new Promise((resolve) => setTimeout(resolve, NO_ANSWER_PAUSE_MS))
         }
         return false
+      }
+
+      /** `ctx.sendTo()`, but not for ever: rejects after `SEND_MS`, with the code of a message that was not confirmed. `until` ends the wait earlier. */
+      async function sendWithin(pubKey, message, until) {
+        const sending = ctx.sendTo(pubKey, envelopeType, message)
+        let timer
+        const late = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(notConfirmed(pubKey, `a message did not go out within ${SEND_MS / 1000} s`)), SEND_MS)
+          timer.unref?.()
+        })
+        try {
+          await Promise.race(until ? [sending, late, until] : [sending, late])
+        } finally {
+          clearTimeout(timer)
+        }
       }
 
       function notConfirmed(pubKey, detail, more) {
@@ -2117,7 +2135,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         grantLog,
         adminNodes,
         sources: whomToAsk,
-        send: async (to, message) => { await ctx.sendTo(to, envelopeType, { resource, ...message }) },
+        send: (to, message) => sendWithin(to, { resource, ...message }),
         sendElements: (to, elements, may) => sendPages(to, undefined, { elements, may }),
         onGivenUp: (to) => {
           log('grant-log-service:admin-not-told', { to, resource })

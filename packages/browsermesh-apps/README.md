@@ -996,8 +996,8 @@ founder for it.
   background, and one that was away hears of it when it connects to an admin that knows. An admin that does not take the grants after
   six tries is left alone until something changes; the event `grant-log:admin-not-told` (`{ resource, to }`) names it. A node that
   is not known as an admin and offers its log gets a short answer, at most once a second, while this node has no log yet or gets
-  records, and up to 2.5 seconds after. It learns from it that this node uses the grant log of this resource and that one of these is the
-  case, nothing about what is in the log.
+  records, and up to 2.5 seconds after. It learns from it that this node uses the grant log of this resource and which of the two is the
+  case; a node without a log may also ask it for its log. Nothing about what is in the log.
 - **Clocks that differ.** The newest entry of a key wins. A write takes a later time than the entry that it replaces, so a peer that has
   an entry can replace it, whatever the clocks say. When two peers write the same key without having heard of each other, the one whose
   clock is ahead wins. Entries more than ten years ahead of a peer's clock are not taken over by it until they are within that limit;
