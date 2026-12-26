@@ -50,14 +50,14 @@
     "@johnhenry/browsermesh-apps": ">=0.21.0 <1.0.0"
   },
   "optionalDependencies": {
-    "@johnhenry/browsermesh-core": "^0.16.2",
+    "@johnhenry/browsermesh-core": "^0.16.3",
     "@johnhenry/browsermesh-discovery": "^0.10.1",
     "@johnhenry/browsermesh-pod": "^0.6.3",
     "@johnhenry/browsermesh-primitives": "^0.8.3",
-    "@johnhenry/browsermesh-transport": "^0.16.2",
+    "@johnhenry/browsermesh-transport": "^0.16.3",
     "node-datachannel": "^0.33.7"
   },
   "devDependencies": {
-    "@johnhenry/browsermesh-apps": "^0.34.0"
+    "@johnhenry/browsermesh-apps": "^0.35.0"
   }
 }
