@@ -886,6 +886,19 @@ describe('WebRTCTransport', () => {
     );
   });
 
+  it('does not hold a candidate that is too large until the answer comes', async () => {
+    rtc = createRTC();
+    const p = rtc.connect();
+    setTimeout(() => {
+      signaler._receiveIceCandidate({ candidate: 'x'.repeat(5000), sdpMid: '0' });
+      signaler._receiveIceCandidate({ candidate: 'cand-1', sdpMid: '0' });
+      signaler._receiveAnswer({ type: 'answer', sdp: 'mock-answer-sdp' });
+      if (lastPC._dataChannels[0]) lastPC._dataChannels[0]._open();
+    }, 10);
+    await p;
+    assert.deepEqual(lastPC._iceCandidates, [{ candidate: 'cand-1', sdpMid: '0' }]);
+  });
+
   it('fires ice-candidate event for local candidates', async () => {
     rtc = createRTC();
     const candidates = [];
