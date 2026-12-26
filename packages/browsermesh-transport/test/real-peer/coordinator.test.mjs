@@ -47,6 +47,7 @@ function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1, described 
       sendAnswer: (to, answer) => send(to, 'answer', { answer: plain(answer) }),
       sendIceCandidate: (to, c) => send(to, 'ice', { candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex } }),
       requestOffer: (to) => send(to, 'ask', {}),
+      onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => send(to, 'failed', { iceUfrag }),
     }
     // Every peer connection that is made, to count those that are open.
     const pcs = []

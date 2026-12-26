@@ -635,6 +635,7 @@ export class WebRTCTransport {
   /** When the remote description came, for #closedEarly(). @type {number|null} */
   #describedAt = null;
   #answerSent = null; // the side that answers: whether its answer went out
+  #offeredIceUfrag = null;
 
   /** Rejects the handshakes under way, see #unlessClosed(). @type {Set<Function>} */
   #abortHandshake = new Set();
@@ -861,6 +862,9 @@ export class WebRTCTransport {
 
   // -- Public API ------------------------------------------------------------
 
+  /** The ICE user name fragment of the offer that connect() sent, or null. */
+  get offeredIceUfrag() { return this.#offeredIceUfrag; }
+
   /**
    * Connect as the offerer: create data channel, SDP offer, and wait
    * for answer + data channel open.
@@ -879,6 +883,7 @@ export class WebRTCTransport {
     this.#remoteDescribed = false;
     this.#describedAt = null;
     this.#answerSent = null;
+    this.#offeredIceUfrag = null;
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
     // Listen for local ICE candidates
@@ -940,6 +945,7 @@ export class WebRTCTransport {
       this.#track(offAnswer);
     });
 
+    this.#offeredIceUfrag = /^a=ice-ufrag:(\S+)/m.exec(offer.sdp)?.[1] ?? null;
     await this.#signaler.sendOffer(this.#remotePodId, offer);
     if (!this.#isCurrent(pc)) return;
 
@@ -978,6 +984,7 @@ export class WebRTCTransport {
     this.#remoteDescribed = false;
     this.#describedAt = null;
     this.#answerSent = false;
+    this.#offeredIceUfrag = null;
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
     // Mirror connect()'s wiring, which this answerer path was missing

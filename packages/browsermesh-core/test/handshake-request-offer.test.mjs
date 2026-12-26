@@ -116,6 +116,17 @@ describe('HandshakeCoordinator: the higher id dials a pod that only listens (#50
     assert.deepEqual(lo.calls, { negotiate: 1, create: 0 })
   })
 
+  it('the message that an offer failed reaches the other pod, with the offer it is about, and is not taken for a request', async () => {
+    const { net } = network()
+    const lo = await pod(net, LO)
+    const hi = await pod(net, HI)
+    const heard = []
+    lo.signaler.onOfferFailed((data, from) => heard.push([data.iceUfrag, from]))
+    hi.signaler.sendOfferFailed(LO, 'abcd')
+    await tick()
+    assert.deepEqual([heard, lo.incoming], [[['abcd', HI]], []])
+  })
+
   it('an offline peer: the dial times out, and a later one succeeds', async () => {
     const { net } = network()
     const hi = await pod(net, HI)
