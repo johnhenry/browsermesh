@@ -155,6 +155,7 @@
 import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync'
 import { attachService, createEventBus } from './mesh-service.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
+import { LIST_PAGE_BYTES } from './internal/link-limits.mjs'
 import { createGrantLogService } from './grant-log.mjs'
 
 /** Default `envelope.type` used to route mesh-kv sync payloads on the shared `onIncomingData()` bus. */
@@ -162,6 +163,34 @@ const DEFAULT_ENVELOPE_TYPE = 'mesh-kv'
 
 /** Bare action-scopes `MeshKv.becomeAdmin()` self-grants beyond the `admin` scope `GrantLog.bootstrapAdmin()` itself grants. */
 const SELF_GRANT_ACTIONS = ['read', 'write']
+
+const encoder = new TextEncoder()
+/** @param {*} value @returns {number} */
+const jsonBytes = (value) => encoder.encode(JSON.stringify(value) ?? '').byteLength
+
+/**
+ * A store in pages of at most `LIST_PAGE_BYTES`, each an ordinary message with some of the entries: entries are only ever added
+ * or replaced, and a deletion is an entry of its own, so a page never means that the others were deleted. An entry that is
+ * larger than a page goes alone, after the others.
+ * @param {object} payload - `MeshSyncEngine.prepareSyncPayload()` shape.
+ * @returns {object[]} Payloads, at least one.
+ */
+function pagesOf(payload) {
+  const around = jsonBytes({ ...payload, crdt: { entries: {} } })
+  const pages = []
+  const large = []
+  let bytes = Infinity
+  for (const entry of Object.entries(payload.crdt.entries)) {
+    const size = jsonBytes(entry[0]) + jsonBytes(entry[1]) + 2 // ':' and ','
+    if (around + size > LIST_PAGE_BYTES) { large.push([entry]); continue }
+    if (bytes + size > LIST_PAGE_BYTES) { pages.push([]); bytes = around }
+    pages.at(-1).push(entry)
+    bytes += size
+  }
+  const all = [...pages, ...large]
+  if (all.length < 2) return [payload]
+  return all.map((entries) => ({ ...payload, crdt: { ...payload.crdt, entries: Object.fromEntries(entries) } }))
+}
 
 /** @param {string} storeId @returns {string} */
 function docIdFor(storeId) {
@@ -236,6 +265,8 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
       /** @type {number} monotonic clock backing local write timestamps -- see #nextTimestamp() below. */
       let clock = 0
 
+      let closed = false
+
       /**
        * A monotonic millisecond-ish clock for local `set()`/`delete()`
        * timestamps, duplicated from `cloud-storage-backend.mjs`'s own
@@ -269,13 +300,41 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
 
       /**
        * Send this store's current state to one peer. Safe to call
-       * repeatedly -- CRDT merge on the receiving end is idempotent.
+       * repeatedly -- CRDT merge on the receiving end is idempotent. A
+       * store larger than one page goes out in several. While that is on its
+       * way to a peer, further calls for the peer share one more round after it.
        * @param {string} pubKey
-       * @returns {Promise<void>}
+       * @returns {Promise<void>} Rejects if a page could not be sent. The other pages are sent all the same.
        */
-      async function syncWith(pubKey) {
-        const payload = engine.prepareSyncPayload(docId)
-        await ctx.sendTo(pubKey, envelopeType, { docId, payload })
+      function syncWith(pubKey) {
+        const running = rounds.get(pubKey)
+        if (running) {
+          const watched = watchTargets.has(pubKey)
+          running.next ??= running.done.catch(() => {}).then(() => {
+            if (!closed && (!watched || watchTargets.has(pubKey))) return syncWith(pubKey)
+          })
+          return running.next
+        }
+        const pages = pagesOf(engine.prepareSyncPayload(docId))
+        if (pages.length === 1) return Promise.resolve(ctx.sendTo(pubKey, envelopeType, { docId, payload: pages[0] }))
+        const round = { done: sendPages(pubKey, pages), next: null }
+        rounds.set(pubKey, round)
+        const over = () => { if (rounds.get(pubKey) === round) rounds.delete(pubKey) }
+        round.done = round.done.then(over, (err) => { over(); throw err })
+        return round.done
+      }
+
+      /** @type {Map<string, {done: Promise<void>, next: Promise<void>|null}>} pubKey -> the pages on their way to it. */
+      const rounds = new Map()
+
+      async function sendPages(pubKey, pages) {
+        const watched = watchTargets.has(pubKey)
+        let failed = null
+        for (const payload of pages) {
+          if (closed || (watched && !watchTargets.has(pubKey))) return // it lost its access meanwhile
+          try { await ctx.sendTo(pubKey, envelopeType, { docId, payload }) } catch (err) { failed ??= err }
+        }
+        if (failed) throw failed
       }
 
       // Broadcast to every watched peer whenever the engine's document
@@ -292,7 +351,6 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
       // Remote input -- the ONLY path untrusted data enters this service.
       // See the module doc comment for why filtering happens here, on the
       // raw wire payload, strictly before any merge.
-      let closed = false
       const whenGrantsAreKnown = afterGrants(grantsPending, (from) => log('mesh-kv:message-dropped', { storeId, from, reason: 'too many wait for a grant that is being checked' }))
       const unsubscribeIncoming = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
         if (!data || data.docId !== docId || !data.payload || data.payload.type !== 'lww-map') return

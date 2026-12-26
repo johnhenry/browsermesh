@@ -127,6 +127,8 @@
  *   node --import ./test/_setup-globals.mjs --test test/peer-terminal.test.mjs
  */
 
+import { sendAnswer } from './internal/send-answer.mjs'
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -736,7 +738,12 @@ export function createTerminalService(opts = {}) {
         }
 
         try {
-          await ctx.sendTo(fromPubKey, responseEnvelopeType, response)
+          await sendAnswer(
+            (message) => ctx.sendTo(fromPubKey, responseEnvelopeType, message),
+            response,
+            (error) => ({ requestId: response.requestId, output: `Error: ${error}`, exitCode: 1 }),
+            response.denied ? undefined : `the command ended with exit code ${response.exitCode}`,
+          )
         } catch (err) {
           log('terminal:response-send-failed', { to: fromPubKey, requestId: response.requestId, error: err?.message || String(err) })
         }
