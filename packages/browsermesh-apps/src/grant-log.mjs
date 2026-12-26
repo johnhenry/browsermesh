@@ -199,7 +199,9 @@
  * `revokeCapabilities()` diffing already runs), with `{pubKey, before, after,
  * added, removed}` (`before`/`after` are the pre/post `Set<string>` of
  * effective scopes for that `pubKey` on this resource; `added`/`removed` are
- * arrays of the scopes that actually changed). This reuses the diff
+ * arrays of the scopes that actually changed), and `overridden`: for each
+ * scope that was revoked with `revoke()` here and that a newer grant has
+ * brought back, `{scope, by}`, `by` being who signed that grant. This reuses the diff
  * `#replay()` already computes for `PeerRegistry` -- no extra pass over the
  * log. Phase E's key-distribution service uses `before.size === 0 &&
  * after.size > 0` to detect "this pubKey just gained SOME capability on this
@@ -279,6 +281,12 @@
  *     materially more significant transition than an ordinary capability
  *     grant and is worth a dashboard being able to distinguish.
  *
+ *   - `grant-log:revocation-overridden` `{resource, pubKey, scopes, by}` -- a
+ *     grant arrived that is newer than a `revoke()` made here, so `pubKey` has
+ *     `scopes` again. `by`: the admins that signed it. They may have known of
+ *     the revocation or not, the records do not say. If it should hold, call
+ *     `revoke()` again. Only for what was revoked since this log was opened,
+ *     and once for each `revoke()`.
  *   - `grant-log:revocations-confirmed` `{resource, by}` -- the peer `by` has
  *     confirmed every revocation held here.
  *
@@ -498,6 +506,9 @@ export class GrantLog {
 
   /** @type {Set<string>} `keyOf()` of every revocation held. */
   #revoked = new Set()
+
+  /** What was revoked with `revoke()` here, until it is granted here or `#replay()` has told that a newer grant came. @type {Set<string>} */
+  #revokedHere = new Set()
 
   /** Counts the replays, for a caller that keeps something made from the log. */
   #version = 0
@@ -800,8 +811,27 @@ export class GrantLog {
       if (jsonBytes(canonicalJSON(record)) > MAX_RECORD_BYTES) throw new Error(`GrantLog: a record can have at most ${MAX_RECORD_BYTES} bytes; the scope or pubKey is too long`)
       records.push(record)
     }
-    for (const record of records) this.#addLocal(record)
+    for (const record of records) {
+      this.#addLocal(record)
+      if (action === 'revoke') this.#revokedHere.add(keyOf(record))
+      else this.#revokedHere.delete(keyOf(record))
+    }
     await this.#replay()
+  }
+
+  /** The scopes of `added` that were revoked here, and who granted them since. */
+  #takeOverridden(pubKey, added, everAdmins) {
+    const overridden = []
+    for (const scope of added) {
+      if (!this.#revokedHere.delete(keyOf({ pubKey, scope }))) continue
+      let last = null
+      for (const { record } of this.#records.values()) {
+        if (record.pubKey !== pubKey || record.scope !== scope || record.action !== 'grant' || !everAdmins.has(record.signedBy)) continue
+        if (!last || GrantLog.#compareRecords(record, last) > 0) last = record
+      }
+      overridden.push({ scope, by: last?.signedBy ?? null })
+    }
+    return overridden
   }
 
   /**
@@ -1296,8 +1326,9 @@ export class GrantLog {
       if (grantable.length > 0) this.#registry.grantCapabilities(pubKey, grantable)
       if (removed.length > 0) this.#registry.revokeCapabilities(pubKey, removed)
 
+      const overridden = this.#takeOverridden(pubKey, added, next.everAdmins)
       if ((added.length > 0 || removed.length > 0) && this.#onGrantChange) {
-        this.#onGrantChange({ pubKey, before, after, added, removed })
+        this.#onGrantChange({ pubKey, before, after, added, removed, overridden })
       }
     }
 
@@ -1543,12 +1574,17 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         // publishing this file's own curated ctx.emit() vocabulary -- see
         // module doc comment's "Observability events" section.
         onGrantChange(change) {
-          const { pubKey, added, removed } = change
+          const { pubKey, added, removed, overridden } = change
           if (added.length > 0) {
             ctx.emit('grant-log:grant-applied', { resource, pubKey, added })
             if (added.includes(grantLog.adminScope)) {
               ctx.emit('grant-log:admin-changed', { resource, pubKey, action: 'granted' })
             }
+          }
+          if (overridden.length > 0) {
+            ctx.emit('grant-log:revocation-overridden', {
+              resource, pubKey, scopes: overridden.map(({ scope }) => scope), by: [...new Set(overridden.map(({ by }) => by))],
+            })
           }
           if (removed.length > 0) {
             ctx.emit('grant-log:revoke-applied', { resource, pubKey, removed })

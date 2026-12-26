@@ -248,6 +248,44 @@ for (const Store of [CloudStorage, MeshKv]) {
   })
 }
 
+for (const Store of [CloudStorage, MeshKv]) {
+  it(`${Store.name}: an admin is told when a newer grant arrives that overrides its revocation`, async (t) => {
+    const { bus, alice, bob, carol } = await stores(t, ['alice', 'bob', 'carol'], { Store })
+    await alice.store.grant(carol.podId, 'admin')
+    await waitFor(() => carol.has(carol).length === 4, 'carol is an admin')
+    const told = []
+    const prefix = Store === MeshKv ? 'mesh-kv' : 'cloud-storage'
+    for (const peer of [alice, carol]) peer.store.on(`${prefix}:revocation-overridden`, (data) => told.push([peer.label, data]))
+
+    // alice's clock is ahead, and carol does not hear of her grant. (It was revoked before, so that it changes something.)
+    await alice.store.revoke(bob.podId, 'write')
+    await waitFor(() => carol.has(bob).length === 2, 'carol knows that')
+    bus.disconnect(alice, carol)
+    bus.disconnect(bob, carol)
+    const { now } = Date
+    t.mock.method(Date, 'now', () => now() + 60_000)
+    await alice.store.grant(bob.podId, 'write').catch(() => {}) // carol is not connected
+    t.mock.restoreAll()
+    await carol.store.revoke(bob.podId, ['write', 'list']).catch(() => {})
+    assert.deepEqual(told, [])
+    bus.connect(alice, carol)
+    await alice.store.grant(bob.podId, 'write').catch(() => {}) // sends the log
+    await waitFor(() => told.length > 0, 'carol is told')
+    const name = Store === MeshKv ? { storeId: 'photos' } : { bucket: 'photos' }
+    assert.deepEqual(told, [['carol', { ...name, pubKey: bob.podId, scopes: ['write'], by: [alice.podId] }]])
+    assert.equal(carol.has(bob).includes(`${carol.has(bob)[0].split(':').slice(0, 2).join(':')}:write`), true)
+
+    // Again, now that the grant is known.
+    bus.connect(bob, carol)
+    await carol.store.revoke(bob.podId, 'write')
+    await waitFor(() => alice.has(bob).every((scope) => !scope.endsWith(':write')), 'the revocation holds')
+    assert.equal(told.length, 1)
+    // A grant that is made here is no surprise.
+    await carol.store.grant(bob.podId, 'write')
+    assert.equal(told.length, 1)
+  })
+}
+
 describe('CloudStorage: what a revoked peer that still has the key can read', () => {
   it('not what another admin stores later, nor an object that it had not fetched', async (t) => {
     const { alice, bob, carol } = await stores(t, ['alice', 'bob', 'carol'])
