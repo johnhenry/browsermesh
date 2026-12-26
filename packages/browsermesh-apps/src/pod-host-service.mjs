@@ -83,6 +83,7 @@ import {
   POD_HOST_VERBS,
   POD_HOST_ERROR,
   POD_LANE,
+  POD_LIFECYCLE,
   PodHostDriverError,
   createHostRequest,
   createHostResponse,
@@ -92,6 +93,7 @@ import {
 import { PLACEMENT_AUDIT } from './orchestrator.mjs'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
+import { assertJsonSize } from './internal/json-text.mjs'
 
 /** Envelope type of a host-metadata request. Not one of the eight verbs -- see the module doc comment. */
 export const POD_HOST_DESCRIBE = 'pod-host:describe'
@@ -118,6 +120,9 @@ function redactSpec(spec) {
 
 /** Default ACL resource every verb is checked against. */
 export const DEFAULT_POD_HOST_RESOURCE = 'pod-host'
+
+/** Default of `statusTimeoutMs`. */
+const DEFAULT_STATUS_TIMEOUT_MS = 5_000
 
 /** Default `createPodHostClient()` request timeout, in ms. */
 export const DEFAULT_POD_HOST_TIMEOUT_MS = 10_000
@@ -214,6 +219,9 @@ export function podHostRuntimePeer(description, extra = {}) {
  *   `shellBackend` in `describe()`.
  * @param {string} [opts.hostLabel] - Human-readable host name, echoed in
  *   `describe()` and in audit records.
+ * @param {number} [opts.statusTimeoutMs=5000] - The longest a `spawn` waits
+ *   for `driver.status()` to say whether the name is free. Then it fails with
+ *   `ETIMEDOUT`. `Infinity`: no limit.
  * @param {Function} [opts.onLog] - `(event, data) => void` debug logging.
  * @returns {import('./mesh-service.mjs').MeshService}
  */
@@ -224,7 +232,9 @@ export function createPodHostService({
   onLog,
   hostLabel,
   shellBackend,
+  statusTimeoutMs = DEFAULT_STATUS_TIMEOUT_MS,
 } = {}) {
+  if (!(statusTimeoutMs > 0)) throw new Error('createPodHostService: statusTimeoutMs must be over 0')
   if (!driver || typeof driver !== 'object') {
     throw new Error('createPodHostService: driver is required')
   }
@@ -255,7 +265,8 @@ export function createPodHostService({
       /**
        * Which requesters are interested in which pod, for event fan-out.
        * A peer becomes interested by successfully addressing a pod by name
-       * (spawning it, or driving any other named verb against it).
+       * (spawning it, or driving any other named verb against it). Being
+       * here is not enough: `mayWatch()` is asked again for every event.
        * @type {Map<string, Set<string>>} pod name -> pubKeys
        */
       const interested = new Map()
@@ -265,20 +276,110 @@ export function createPodHostService({
        * spawner sees a pod's `env` values and `run.input` in `status`/`list`
        * results; everyone else sees the names with the values redacted. A pod
        * the service did not spawn has no owner, so it is redacted for all.
-       * @type {Map<string, string>} pod name -> pubKey
+       * Set when a spawn begins, so that the earlier owner of a reused name
+       * has no part in the new pod, not while it starts either.
+       *
+       * One entry per spawn: a name that changed hands and came back has
+       * another one. `begun`: the driver has the new pod. Until then the name
+       * still stands for what is left of the earlier one. `over`: that pod is
+       * gone. `contested`: a driver without `status()` is asked to spawn the
+       * name again, so the pod it has may be somebody else's by now.
+       * @type {Map<string, {pubKey: string, begun: boolean, over: boolean, contested: boolean}>} pod name -> owner
        */
       const owners = new Map()
+      const newOwner = (pubKey, begun) => ({ pubKey, begun, over: false, contested: false })
+      const owns = (pubKey, name) => owners.get(name)?.pubKey === pubKey
+      /** Names whose spawn is under way. */
+      const starting = new Set()
 
       /**
-       * A copy of a pod status as `pubKey` may see it.
+       * Whether the driver has a pod `name`, one that is gone too. `null` if
+       * it has no `status`. Rejects if it cannot say: that is no "no".
+       * @param {string} name
+       * @returns {Promise<object|undefined|null>}
+       */
+      async function findPod(name) {
+        if (typeof driver.status !== 'function') return null
+        try {
+          return (await driver.status(name)) ?? undefined
+        } catch (err) {
+          if (err?.code === POD_HOST_ERROR.ENOENT) return undefined
+          throw err
+        }
+      }
+
+      /**
+       * Take the name for `pubKey` if a spawn of it can succeed. If there is
+       * a pod, it stays its owner's and the spawn is refused here: by the time
+       * the driver is asked it could be gone, and the new one would run as the
+       * earlier owner's. Only of a driver without `status()` is this not known.
+       * One spawn of a name at a time: a second one is refused here, as the
+       * driver could start it first, and it would then run as the other's.
+       * @param {string} name
+       * @param {string} pubKey
+       * @returns {Promise<boolean>} `false`: not known, the driver must decide.
+       */
+      async function claimName(name, pubKey) {
+        const exists = () => new PodHostDriverError(POD_HOST_ERROR.EEXIST, `pod '${name}' already exists`, { name })
+        if (starting.has(name)) throw exists()
+        starting.add(name)
+        let timer
+        try {
+          const pod = await Promise.race([findPod(name), new Promise((_resolve, reject) => {
+            if (statusTimeoutMs === Infinity) return
+            timer = setTimeout(() => reject(new PodHostDriverError(POD_HOST_ERROR.ETIMEDOUT, `the driver did not say whether there is a pod '${name}'`, { name })), statusTimeoutMs)
+          })])
+          if (pod === null && owners.get(name)?.over === false) {
+            starting.delete(name)
+            return false
+          }
+          if (pod && pod.state !== POD_LIFECYCLE.GONE) throw exists()
+        } catch (err) {
+          starting.delete(name)
+          throw err
+        } finally {
+          clearTimeout(timer)
+        }
+        owners.set(name, newOwner(pubKey, false))
+        interested.delete(name)
+        return true
+      }
+
+      /**
+       * Whether `pubKey` may have the events of pod `name` now: it still holds
+       * a verb on the host, and owns the pod or holds a verb on the pod.
+       * @param {string} pubKey
+       * @param {string} name
+       * @returns {boolean}
+       */
+      function mayWatch(pubKey, name) {
+        const holdsVerbOn = (target) => POD_HOST_VERBS.some((verb) => ctx.registry.checkAccess(pubKey, target, verb).allowed)
+        return holdsVerbOn(resource) && (owns(pubKey, name) || holdsVerbOn(`${resource}/${name}`))
+      }
+
+      /**
+       * A copy of a pod status as `pubKey` may see it. The driver may take its
+       * time, and the name can change hands meanwhile, also twice: the pod is
+       * the requester's only if the same spawn gave it the name before the
+       * driver was asked and now. If the driver did not have the new pod then,
+       * one that is gone may be what is left of the earlier one.
        * @param {string} pubKey
        * @param {*} status
+       * @param {(name: string) => {entry: object|undefined, begun: boolean}} before - The owner when the driver was asked.
        * @returns {*}
        */
-      function presentStatus(pubKey, status) {
+      function presentStatus(pubKey, status, before) {
         if (!status || typeof status !== 'object' || !status.spec) return status
-        if (owners.get(status.name) === pubKey) return status
-        return { ...status, spec: redactSpec(status.spec) }
+        const { entry, begun } = before(status.name)
+        const isOwn = entry !== undefined && entry.pubKey === pubKey && owners.get(status.name) === entry && !entry.contested &&
+          (begun || status.state !== POD_LIFECYCLE.GONE)
+        return isOwn ? status : { ...status, spec: redactSpec(status.spec) }
+      }
+
+      /** What `presentStatus()` needs to know later. */
+      function ownersNow() {
+        const then = new Map([...owners].map(([name, entry]) => [name, { entry: entry.contested ? undefined : entry, begun: entry.begun }]))
+        return (name) => then.get(name) ?? { entry: undefined, begun: false }
       }
 
       /**
@@ -297,13 +398,11 @@ export function createPodHostService({
        * @returns {Promise<'owner'|'granted'|'unknown'|'status-only'|'denied'>}
        */
       async function podStanding(pubKey, verb, name) {
-        if (owners.get(name) === pubKey) return 'owner'
-        if (!owners.has(name)) {
-          try {
-            await driver.status(name)
-          } catch {
-            return 'unknown'
-          }
+        if (!owners.has(name) && await findPod(name) === undefined && !owners.has(name)) return 'unknown'
+        if (owns(pubKey, name)) {
+          // Another verb would reach what is left of the earlier pod.
+          if (owners.get(name).begun || verb === POD_HOST_VERB.STATUS) return 'owner'
+          throw new PodHostDriverError(POD_HOST_ERROR.EBUSY, `pod '${name}' has not started yet`, { name })
         }
         if (ctx.registry.checkAccess(pubKey, `${resource}/${name}`, verb).allowed) return 'granted'
         return verb === POD_HOST_VERB.STATUS ? 'status-only' : 'denied'
@@ -419,6 +518,7 @@ export function createPodHostService({
       async function respond(pubKey, requestId, body) {
         try {
           const response = createHostResponse(requestId, body)
+          assertJsonSize(response.result) // before the link writes it: running out of memory would end the host
           await ctx.sendTo(pubKey, POD_HOST_RESPONSE, {
             requestId: response.requestId,
             ok: response.ok,
@@ -427,7 +527,10 @@ export function createPodHostService({
             ts: response.ts,
           })
         } catch (err) {
-          log('pod-host:respond-failed', { to: pubKey, requestId, error: err?.message || String(err) })
+          const message = PodHostDriverError.from(err).message
+          log('pod-host:respond-failed', { to: pubKey, requestId, error: message })
+          // The requester would wait until its timeout.
+          if (body.ok) await respond(pubKey, requestId, { ok: false, error: { code: POD_HOST_ERROR.EINVAL, message: `the answer could not be sent: ${message}` } })
         }
       }
 
@@ -529,9 +632,16 @@ export function createPodHostService({
 
         // 3b. Tenancy: a pod belongs to the requester that spawned it.
         const podName = validated.value.name
-        let mayWatch = true
+        let interestedNow = false
+        let claimed = false
+        const unanswered = (err) => {
+          const driverError = PodHostDriverError.from(err)
+          log('pod-host:verb-failed', { from: pubKey, verb, code: driverError.code, error: driverError.message })
+          ctx.emit('pod-host:completed', { from: pubKey, verb, requestId, ok: false, code: driverError.code })
+          throw driverError
+        }
         if (podName && verb !== POD_HOST_VERB.SPAWN) {
-          const standing = await podStanding(pubKey, verb, podName)
+          const standing = await podStanding(pubKey, verb, podName).catch(unanswered)
           if (standing === 'denied') {
             log('pod-host:denied', { from: pubKey, verb, reason: 'not-owner' })
             ctx.emit('pod-host:denied', { from: pubKey, verb, requestId, reason: 'not-owner' })
@@ -539,7 +649,10 @@ export function createPodHostService({
             throw new PodHostDriverError(POD_HOST_ERROR.EACCES, `not the owner of pod '${podName}' and not granted '${verb}' on it`, { verb, lane })
           }
           // `status` of a pod that is not yours is allowed (redacted) but says nothing of its events.
-          mayWatch = standing !== 'status-only'
+          // Nor does asking for a pod that does not exist: somebody else may use the name later.
+          interestedNow = standing === 'owner' || standing === 'granted'
+        } else if (verb === POD_HOST_VERB.SPAWN) {
+          interestedNow = claimed = await claimName(podName, pubKey).catch(unanswered)
         }
 
         ctx.emit('pod-host:request', { from: pubKey, verb, requestId })
@@ -548,7 +661,7 @@ export function createPodHostService({
         // `dispatch()`, and a requester that only became "interested" once
         // the call returned would miss every event about the pod it just
         // created.
-        if (podName && mayWatch) noteInterest(podName, pubKey)
+        if (interestedNow) noteInterest(podName, pubKey)
         if (verb === POD_HOST_VERB.SPAWN) {
           await recordAudit(PLACEMENT_AUDIT.STARTED, {
             requester: pubKey, requestId, name: validated.value.name,
@@ -556,9 +669,17 @@ export function createPodHostService({
         }
 
         // 4. Dispatch.
+        const contested = verb === POD_HOST_VERB.SPAWN && !claimed ? owners.get(podName) : undefined
+        if (contested) contested.contested = true
+        let before = ownersNow()
         try {
           const result = await dispatch(verb, validated.value)
-          if (verb === POD_HOST_VERB.SPAWN) owners.set(validated.value.name, pubKey)
+          if (verb === POD_HOST_VERB.SPAWN) {
+            if (claimed) owners.get(podName).begun = true
+            else owners.set(podName, newOwner(pubKey, true))
+            noteInterest(podName, pubKey)
+            before = ownersNow()
+          }
           if (verb === POD_HOST_VERB.SPAWN) {
             await recordAudit(PLACEMENT_AUDIT.READY, {
               requester: pubKey, requestId, name: validated.value.name, state: result?.state ?? null,
@@ -569,14 +690,21 @@ export function createPodHostService({
             })
           }
           ctx.emit('pod-host:completed', { from: pubKey, verb, requestId, ok: true, code: null })
-          return Array.isArray(result) ? result.map((entry) => presentStatus(pubKey, entry)) : presentStatus(pubKey, result)
+          return Array.isArray(result) ? result.map((entry) => presentStatus(pubKey, entry, before)) : presentStatus(pubKey, result, before)
         } catch (err) {
           const driverError = PodHostDriverError.from(err)
+          if (claimed && owns(pubKey, podName)) {
+            owners.delete(podName)
+            interested.delete(podName)
+          }
           log('pod-host:verb-failed', { from: pubKey, verb, code: driverError.code, error: driverError.message })
           ctx.emit('pod-host:completed', {
             from: pubKey, verb, requestId, ok: false, code: driverError.code,
           })
           throw driverError
+        } finally {
+          if (claimed) starting.delete(podName)
+          if (contested) contested.contested = false
         }
       }
 
@@ -596,9 +724,19 @@ export function createPodHostService({
         ctx.emit('pod-host:event', { kind: event.kind, data: event.data })
         const name = event.data?.name
         if (!name) return
+        const to = event.kind === POD_HOST_EVENT_KIND.LIFECYCLE ? event.data.to : undefined
+        const owner = owners.get(name)
+        if (owner) {
+          if (to === POD_LIFECYCLE.BOOTING || to === POD_LIFECYCLE.REGISTERED) {
+            owner.begun = true
+            owner.over = false
+          } else if (!owner.begun) return // the rest of the earlier pod, which was not this owner's
+          if (to === POD_LIFECYCLE.GONE || event.kind === POD_HOST_EVENT_KIND.EXIT) owner.over = true
+        }
         const targets = interested.get(name)
         if (!targets) return
         for (const pubKey of [...targets]) {
+          if (!mayWatch(pubKey, name)) continue
           ctx.sendTo(pubKey, POD_HOST_EVENT, { kind: event.kind, data: event.data, ts: event.ts })
             .catch((err) => {
               log('pod-host:event-forward-failed', { to: pubKey, error: err?.message || String(err) })

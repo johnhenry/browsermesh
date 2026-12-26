@@ -28,8 +28,9 @@ async function waitFor(fn, what, timeoutMs = 20_000) {
   }
 }
 
-/** Two pods. `route(kind, n, deliver)` decides what happens to the n-th message of a kind; by default it is delivered, after `delay` ms. */
-function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1 } = {}) {
+/** Two pods. `route(kind, n, deliver)` decides what happens to the n-th message of a kind; by default it is delivered, after `delay` ms.
+ * `described(me, n, pc)`: the n-th peer connection of a pod has its remote description. */
+function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1, described } = {}) {
   const listeners = { [LO]: {}, [HI]: {} }
   const counts = {}
   const pod = (me) => {
@@ -52,6 +53,10 @@ function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1 } = {}) {
     class PC extends ndc.RTCPeerConnection {
       constructor(config) { super(config); this.over = false; pcs.push(this) }
       close() { this.over = true; super.close() }
+      async setRemoteDescription(description) {
+        await super.setRemoteDescription(description)
+        described?.(me, pcs.indexOf(this) + 1, this)
+      }
     }
     const coord = new HandshakeCoordinator({
       localPodId: me, signalingClient, iceServers: [], transportFactory: new TransportFactory({ _RTCPeerConnection: PC }),
@@ -100,6 +105,31 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
       assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1])
     })
   }
+
+  for (const [dialler, other] of [['lo', HI], ['hi', LO]]) {
+    for (const both of [false, true]) {
+      it(`the first connection closes by itself after the answer (${both ? 'both sides notice' : 'the answering side does not notice'}): a dial from ${dialler} connects all the same (#570)`, async () => {
+        const p = pair({
+          described: (me, n, pc) => {
+            if (me !== LO || n !== 1) return
+            ndc.RTCPeerConnection.prototype.close.call(pc) // as if by itself: nothing in the transport has called it
+            if (both) ndc.RTCPeerConnection.prototype.close.call(p.hi.pcs[0])
+          },
+        })
+        await p[dialler].coord.connectToPeer(other, { timeout: 10_000 })
+        await talk(p)
+        assert.equal(p.lo.pcs.length, 2)
+        await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
+      })
+    }
+  }
+
+  it('only the answering side loses the first connection, and it dials: the dial connects all the same (#570)', async () => {
+    const p = pair({ described: (me, n, pc) => { if (me === HI && n === 1) setTimeout(() => ndc.RTCPeerConnection.prototype.close.call(pc), 0) } })
+    await p.hi.coord.connectToPeer(LO, { timeout: 15_000 })
+    await talk(p)
+    await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
+  })
 
   it('the side that answers knows how long ICE took (#572)', async () => {
     const p = pair()
@@ -156,6 +186,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
         const p = pair({ delay })
         await p.lo.coord.connectToPeer(HI)
         await talk(p)
+        let lost = false
         for (let i = 0; i < 3; i++) {
           const far = p[closer === 'lo' ? 'hi' : 'lo'].sessions.at(-1)
           await p[closer].sessions.at(-1).close()
@@ -164,13 +195,14 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
             // The packet that tells of the close got lost: the other side cannot know (#562). Rare, and not what this test is about.
             t.diagnostic('a close did not arrive')
             dial.catch(() => {})
+            lost = true
             break
           }
           await dial
           await waitFor(() => p.lo.sessions.length === i + 2 && p.hi.sessions.length === i + 2, 'the new session on both sides')
           await talk(p)
         }
-        assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1])
+        if (!lost) assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1]) // else the side that closed may have none, and waits for an offer
       }
     })
   }
@@ -200,7 +232,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     assert.deepEqual(seen, { hi: { local: true }, lo: { local: false } })
   })
 
-  it('an answer to an earlier offer comes before the right one: the dial fails after 2 s, and the next one connects (#566)', async () => {
+  it('an answer to an earlier offer comes before the right one: the dial offers again after 2 s and connects (#566, #574)', async () => {
     let old = null
     const p = pair({ route: (kind, n, deliver) => {
       if (kind !== 'answer') return deliver()
@@ -213,10 +245,32 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     await p.lo.pcs[0].close() // the side that offered gives up
     await assert.rejects(gaveUp)
     const t0 = Date.now()
-    await assert.rejects(p.lo.coord.connectToPeer(HI), /two different answers/)
     await p.lo.coord.connectToPeer(HI)
     assert.ok(Date.now() - t0 < 5000, `connected ${Date.now() - t0} ms after the second dial`)
     await talk(p)
+    assert.deepEqual([p.lo.pcs.length, p.lo.open(), p.hi.open()], [3, 1, 1])
+  })
+
+  it('the only answer belongs to the offer of another tab: the dial ends at its timeout, and the next one connects (#579)', async () => {
+    const other = new ndc.RTCPeerConnection({ iceServers: [] })
+    const far = new ndc.RTCPeerConnection({ iceServers: [] })
+    cleanups.push(() => { other.close(); far.close() })
+    other.createDataChannel('mesh')
+    await other.setLocalDescription(await other.createOffer())
+    await far.setRemoteDescription(other.localDescription)
+    await far.setLocalDescription(await far.createAnswer())
+    const answer = { type: 'answer', sdp: far.localDescription.sdp }
+    const p = pair({ route: (kind, n, deliver) => {
+      if (kind === 'offer' && n === 1) p.toLo('answer', { answer })
+      else deliver()
+    } })
+    const from = Date.now()
+    await assert.rejects(p.lo.coord.connectToPeer(HI, { timeout: 1500 }), { code: 'CONNECTION_TIMEOUT' })
+    assert.ok(Date.now() - from < 3000, `${Date.now() - from} ms`)
+    assert.deepEqual([p.lo.open(), p.lo.sessions.length], [0, 0])
+    await p.lo.coord.connectToPeer(HI)
+    await talk(p)
+    assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1])
   })
 
   it('the first answer is lost: the first dial times out, the next one connects, from either side (#559)', { timeout: 60_000 }, async () => {

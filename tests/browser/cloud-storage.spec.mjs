@@ -50,12 +50,14 @@ test('CloudStorage: 1 MB goes from a page to a Node peer and back, pushed and fe
       await down.becomeAdmin()
       await down.grant(remote, ['read', 'list', 'write'])
       if (replica) await down.designateReplica(remote)
-      expect((await down.put('k', data)).durability).toBe(durability)
+      const res = await down.put('k', data)
+      expect(res.durability, res.reason).toBe(durability)
       expect(await inPage(page, 'same', down.bucket, SIZE)).toBe(true)
 
       const up = here(`up-${replica}`, remote)
       await inPage(page, 'open', { bucket: up.bucket, replica })
-      expect(await inPage(page, 'put', up.bucket, SIZE)).toBe(durability)
+      const sent = await inPage(page, 'put', up.bucket, SIZE)
+      expect(sent.durability, sent.reason).toBe(durability)
       expect(Buffer.from(await up.get('k')).equals(Buffer.from(data))).toBe(true)
     }
   } finally {

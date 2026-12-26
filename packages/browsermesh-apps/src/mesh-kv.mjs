@@ -154,6 +154,7 @@
 
 import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync'
 import { attachService, createEventBus } from './mesh-service.mjs'
+import { afterGrants } from './internal/after-grants.mjs'
 import { createGrantLogService } from './grant-log.mjs'
 
 /** Default `envelope.type` used to route mesh-kv sync payloads on the shared `onIncomingData()` bus. */
@@ -194,6 +195,8 @@ function resourceFor(storeId) {
  * @param {string} opts.storeId - Store identifier. The synced document id
  *   and the ACL resource checked are both `kv:<storeId>`.
  * @param {string} [opts.envelopeType='mesh-kv']
+ * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer
+ *   sends waits for the grants that arrived before it. Without it, a write that comes while a grant is being checked is refused.
  * @param {(api: {storeId: string, docId: string, resource: string,
  *   get: (key: string) => *, set: (key: string, value: *) => void,
  *   delete: (key: string) => void, keys: (prefix?: string) => string[],
@@ -207,7 +210,7 @@ function resourceFor(storeId) {
  * @param {Function} [opts.onLog]
  * @returns {import('./mesh-service.mjs').MeshService}
  */
-export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_TYPE, onReady, onLog } = {}) {
+export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_TYPE, grantsPending, onReady, onLog } = {}) {
   if (!storeId || typeof storeId !== 'string') {
     throw new Error('createMeshKvService: storeId is required and must be a non-empty string')
   }
@@ -289,10 +292,15 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
       // Remote input -- the ONLY path untrusted data enters this service.
       // See the module doc comment for why filtering happens here, on the
       // raw wire payload, strictly before any merge.
+      let closed = false
+      const whenGrantsAreKnown = afterGrants(grantsPending, (from) => log('mesh-kv:message-dropped', { storeId, from, reason: 'too many wait for a grant that is being checked' }))
       const unsubscribeIncoming = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
         if (!data || data.docId !== docId || !data.payload || data.payload.type !== 'lww-map') return
-        handleIncoming(fromPubKey, data.payload).catch((err) => {
-          log('mesh-kv:merge-failed', { storeId, from: fromPubKey, error: err?.message || String(err) })
+        whenGrantsAreKnown(fromPubKey, () => {
+          if (closed) return
+          handleIncoming(fromPubKey, data.payload).catch((err) => {
+            log('mesh-kv:merge-failed', { storeId, from: fromPubKey, error: err?.message || String(err) })
+          })
         })
       })
 
@@ -375,8 +383,7 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
 
         /** Stop broadcasting to `pubKey`. */
         unwatch(pubKey) {
-          watchTargets.delete(pubKey)
-          ctx.emit('mesh-kv:unwatching', { storeId, pubKey })
+          if (watchTargets.delete(pubKey)) ctx.emit('mesh-kv:unwatching', { storeId, pubKey })
         },
 
         syncWith,
@@ -387,6 +394,7 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
       return {
         api,
         teardown() {
+          closed = true
           unsubscribeBroadcast()
           unsubscribeIncoming()
         },
@@ -482,6 +490,10 @@ export class MeshKv {
     const grantLogHandle = attachService(node, network, createGrantLogService({
       resource: this.#resource,
       founder,
+      onGrantChange: ({ pubKey, after, removed }) => {
+        // Stop sending it the store, also if another admin took it away. It may keep `read` and lose something else.
+        if (removed.length > 0 && !after.has(`${this.#resource}:read`)) this.#kvApi?.unwatch(pubKey)
+      },
       onReady: (api) => { grantLogApi = api },
       onLog: this.#onLog,
     }))
@@ -489,6 +501,7 @@ export class MeshKv {
 
     const kvHandle = attachService(node, network, createMeshKvService({
       storeId: store,
+      grantsPending: grantLogApi.pending,
       onLog: this.#onLog,
     }))
     this.#kvApi = kvHandle.api
@@ -613,11 +626,16 @@ export class MeshKv {
    * @param {string} pubKey
    * @param {string|string[]} scopes
    * @returns {Promise<void>}
+   * @throws {Error} `code: 'GRANT_LOG_NOT_CONFIRMED'` if the peer has answered before and does not confirm the grant, for
+   *   example because its store is closed. The grant is made here; call `grant()` again when the store is open.
    */
   async grant(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]
     await this.#grantLogApi.grant(pubKey, list)
     await this.#grantLogApi.syncWith(pubKey)
+    // It may have been revoked meanwhile, here or by another admin.
+    const isGranted = () => this.#grantLogApi.effective().grants[pubKey] !== undefined
+    if (!isGranted()) return
     this.#kvApi.watch(pubKey)
     // Same known race/workaround as CloudStorage.grant() -- see that
     // file's module doc comment, point 4: the recipient's
@@ -626,9 +644,11 @@ export class MeshKv {
     // grantLogApi.syncWith() can arrive and be ACL-checked before the
     // recipient's registry has actually absorbed the grant. CRDT merge is
     // idempotent, so resending at increasing delays is a cheap, safe
-    // self-heal.
+    // self-heal. Since #577 a recipient checks the grants that have arrived
+    // first, so this is for recipients with an earlier release.
     for (const delayMs of [0, 20, 150]) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+      if (!isGranted()) return
       await this.#kvApi.syncWith(pubKey)
     }
   }
@@ -637,13 +657,18 @@ export class MeshKv {
    * Revoke `pubKey`'s one or more bare capability actions on this store.
    * @param {string} pubKey
    * @param {string|string[]} scopes
-   * @returns {Promise<void>}
+   * @returns {Promise<{confirmed: string[], unconfirmed: Array<{peer: string, reason: string, hasAccess: boolean, signsOn?: string}>}>}
+   *   Which peers have confirmed that they know every revocation so far, and
+   *   which have not, with the reason. A peer in `unconfirmed` may still serve
+   *   `pubKey` what it holds. It is told again until it confirms, and when it
+   *   connects, as long as this instance is open. Resolves when each connected
+   *   peer has answered, after 10 seconds at the latest.
+   * @throws {Error} Only if nothing was revoked.
    */
   async revoke(pubKey, scopes) {
     const list = Array.isArray(scopes) ? scopes : [scopes]
-    await this.#grantLogApi.revoke(pubKey, list)
-    await this.#grantLogApi.syncWith(pubKey)
-    this.#kvApi.unwatch(pubKey)
+    await this.#grantLogApi.revoke(pubKey, list) // `onGrantChange` above stops the updates
+    return this.#grantLogApi.revocationsConfirmed()
   }
 
   /**

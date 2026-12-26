@@ -151,6 +151,7 @@
 
 import { FederatedCompute } from './peer-compute.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 /** Shared envelope `type` for both compute request/response directions (tagged by `kind`), mirroring `mesh-verification.mjs`'s `'mesh-verification'` shape. */
 const DEFAULT_COMPUTE_ENVELOPE_TYPE = 'mesh-compute'
@@ -319,7 +320,7 @@ export function createComputeService({
         pendingDispatches.delete(msg.requestId)
         clearTimeout(pending.timer)
         if (msg.error) {
-          pending.reject(new Error(msg.error))
+          pending.reject(new Error(remoteErrorText(msg.error)))
         } else {
           pending.resolve(msg.result)
         }

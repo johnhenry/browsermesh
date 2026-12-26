@@ -17,6 +17,7 @@
 
 import { MESH_TYPE } from '@johnhenry/browsermesh-primitives';
 import { silentCatch } from './silent-catch.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 // ---------------------------------------------------------------------------
 // Wire Constants (re-exported from canonical registry)
@@ -1186,7 +1187,7 @@ export class AppRPC {
       if (pending) {
         this.#pending.delete(message.id);
         if (message.error) {
-          pending.reject(new Error(message.error));
+          pending.reject(new Error(remoteErrorText(message.error)));
         } else {
           pending.resolve(message.result);
         }

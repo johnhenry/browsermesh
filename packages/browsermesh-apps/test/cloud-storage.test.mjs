@@ -1601,6 +1601,109 @@ describe('CloudStorage: "replicated" means that the replica has the data and fin
     assert.equal(await b.list().then((l) => l.length >= 0), true)
   })
 
+  it('a replica that is still checking the signature of the grant takes the object when it is done (#577)', async (t) => {
+    // Only bob checks signatures here: alice made the records.
+    const { subtle } = globalThis.crypto
+    const { verify } = subtle
+    let done
+    const checked = new Promise((resolve) => { done = resolve })
+    t.mock.method(subtle, 'verify', async (...args) => { await checked; return Reflect.apply(verify, subtle, args) })
+    const { bob, a, b } = await withReplica(t)
+    let result = null
+    const put = a.put('k', data(1_000_000)).then((res) => { result = res })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(result, null, `answered before the replica knew the grant: ${JSON.stringify(result)}`)
+    done()
+    await put
+    assert.deepEqual([result.durability, result.replicatedTo, result.reason], ['replicated', [bob.podId], undefined])
+    assert.deepEqual(await b.get('k'), data(1_000_000))
+  })
+
+  it('and still refuses it when the grant is not valid', async (t) => {
+    const { subtle } = globalThis.crypto
+    t.mock.method(subtle, 'verify', async () => { await new Promise((resolve) => setTimeout(resolve, 20)); return false })
+    await assert.rejects(withReplica(t), { code: 'GRANT_LOG_NOT_CONFIRMED' })
+  })
+
+  /** A gate for the signature checks of records that `applies()` says; `open()` lets them go on. */
+  function holdChecks(t, applies) {
+    const { subtle } = globalThis.crypto
+    const { verify } = subtle
+    const gate = Promise.withResolvers()
+    t.mock.method(subtle, 'verify', async (...args) => {
+      if (applies(dec.decode(args[3]))) await gate.promise
+      return Reflect.apply(verify, subtle, args)
+    })
+    return gate.resolve
+  }
+
+  it('grants of a peer that nobody named hold up only that peer (#577)', async (t) => {
+    const { alice, bob, a, b, bus } = await withReplica(t)
+    const mallory = await createPeer('mallory')
+    const m = new CloudStorage({ bucket: BUCKET, node: bus.nodeFor(mallory), dbName: freshDbName('found-m') })
+    t.after(() => m.close())
+    const open = holdChecks(t, (record) => record.includes(mallory.podId))
+    await m.becomeAdmin()
+    await m.grant(bob.podId, ['read'])
+    await m.put('from-mallory', 'x')
+    const from = Date.now()
+    for (const key of ['one', 'two']) assert.equal((await a.put(key, 'x')).durability, 'replicated')
+    assert.ok(Date.now() - from < 1000, `${Date.now() - from} ms`)
+    open()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.deepEqual((await b.list()).map(({ key }) => key).sort(), ['one', 'two'])
+    assert.equal(await b.founder(), alice.podId)
+  })
+
+  it('also when such a peer sends 500 grants every 50 ms', async (t) => {
+    const { bob, a, bus } = await withReplica(t)
+    const mallory = await createPeer('mallory')
+    const node = bus.nodeFor(mallory)
+    const signedByPubKeyBytes = Buffer.from(await mallory.wallet.getPublicKeyBytes(mallory.podId)).toString('base64url')
+    const signature = Buffer.alloc(64, 1).toString('base64url')
+    let at = 0
+    const flood = setInterval(() => {
+      const elements = Array.from({ length: 500 }, () => ({
+        element: JSON.stringify({ pubKey: mallory.podId, scope: `s3:${BUCKET}:write`, action: 'grant', at: ++at, signedBy: mallory.podId, signedByPubKeyBytes, signature }),
+        tags: [`t${at}`],
+      }))
+      node.sendTo(bob.podId, { type: 'grant-log', resource: `s3:${BUCKET}`, orSet: { elements, tombstones: [] } })
+    }, 50)
+    t.after(() => clearInterval(flood))
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    for (let i = 0; i < 10; i++) assert.equal((await a.put(`k${i}`, 'x')).durability, 'replicated', `put ${i}`)
+  })
+
+  it('a revocation that arrived before an object takes effect before it (#577)', async (t) => {
+    const { bob, a, b, bus } = await withReplica(t)
+    const carol = await createPeer('carol')
+    await a.grant(carol.podId, ['write'])
+    await a.grant(bob.podId, ['read']) // brings bob the whole log
+    const node = bus.nodeFor(carol)
+    const write = (key) => node.sendTo(bob.podId, {
+      type: 'manifest-sync',
+      docId: `manifest:${BUCKET}`,
+      payload: {
+        id: `manifest:${BUCKET}`,
+        type: 'lww-map',
+        crdt: { entries: { [key]: { value: { chunks: [], size: 0, contentType: 'text/plain', metadata: {}, version: 1, updatedAt: 1 }, timestamp: Date.now(), nodeId: carol.podId, tombstone: false } } },
+        version: {},
+      },
+    })
+    const keys = async () => (await b.list()).map(({ key }) => key)
+    await write('before')
+    await waitFor(async () => (await keys()).includes('before'), 2000, 'the first object of carol')
+    const open = holdChecks(t, () => true)
+    const told = a.revoke(carol.podId, ['write'])
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    await write('after')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    open()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await told
+    assert.deepEqual(await keys(), ['before'])
+  })
+
   it('a writer that did not designate the replica: local-only, at once, with a reason, and the replica is sent no entry', async (t) => {
     const lists = []
     const { alice, bob, a, bus } = await withReplica(t, {

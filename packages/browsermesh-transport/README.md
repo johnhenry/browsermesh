@@ -98,7 +98,7 @@ parses it (`@johnhenry/browsermesh-apps`' `ctx.onIncomingData()` does). A custom
 ### One transport, one connection
 
 `connect()` and `handleOffer()` resolve when the data channel is open. When a step fails (the signaler throws, the answer cannot be used
-or does not come, a second, different answer comes and the channel is not open 2 s later, the connection closes), they reject, the connection is closed and `close` fires; `connect()` can then be called again,
+or does not come, a second, different answer comes and the channel is not open 2 s later (`error.code` is then `'WEBRTC_TWO_ANSWERS'`), the connection closes (with `'WEBRTC_CLOSED_EARLY'` if that is by itself, within 3 s after the offer or answer of the peer was there)), they reject, the connection is closed and `close` fires; `connect()` can then be called again,
 also in the `close` handler.
 
 `handleOffer()` on a transport that is connecting or connected is refused, and the connection it has is left alone. When two pods offer to

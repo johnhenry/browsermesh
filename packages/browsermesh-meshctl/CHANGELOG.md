@@ -1,5 +1,12 @@
 # @johnhenry/browsermesh-meshctl
 
+## 0.3.3
+
+### Patch Changes
+
+- 9c424db: A pod id that begins with `--` (about 1 in 4096 does) is no longer read as a flag: `meshctl pods spawn <pod id>` and `--host <pod id>` take it as it is.
+- d7d86ea: When no host answers, `meshctl hosts` now says why on stderr, as every other failed command does: `{ ok: false, error: { code, message } }`, with each host's reason in `message`. `code` is the one the hosts share, or `EUNKNOWN` when they failed in different ways. Before, stderr was empty. The document on stdout and the exit code are unchanged. A script that reads stdout and stderr as one stream now gets two documents in this case.
+
 ## 0.3.2
 
 ### Patch Changes

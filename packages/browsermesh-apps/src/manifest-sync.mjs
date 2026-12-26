@@ -153,6 +153,7 @@
 import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync'
 import { LWWMap } from '@johnhenry/browsermesh-primitives'
 import { LIST_PAGE_BYTES, MAX_LINK_MESSAGE_BYTES } from './internal/link-limits.mjs'
+import { afterGrants } from './internal/after-grants.mjs'
 
 /** Default `envelope.type` used to route manifest-sync payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'manifest-sync'
@@ -221,6 +222,8 @@ function resourceFor(bucketId) {
  *   `put`/`delete` ops) are what gets broadcast to watched peers; remote,
  *   ACL-passed writes from other peers are merged back into it.
  * @param {string} [opts.envelopeType='manifest-sync']
+ * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: entries wait for the
+ *   grants that arrived before them. Without it, an entry that comes while a grant is being checked is refused.
  * @param {(api: {bucketId: string, docId: string, watch: (pubKey: string) => void,
  *   unwatch: (pubKey: string) => void, syncWith: (pubKey: string, opts?: {missingOnly?: boolean}) => Promise<void>}) => void} [opts.onReady]
  *   Invoked synchronously inside `attach()` with the service's public API --
@@ -232,7 +235,7 @@ function resourceFor(bucketId) {
  * @param {Function} [opts.onLog]
  * @returns {import('./mesh-service.mjs').MeshService}
  */
-export function createManifestSyncService({ bucketId, cloudStorageBackend, envelopeType = DEFAULT_ENVELOPE_TYPE, onReady, onLog } = {}) {
+export function createManifestSyncService({ bucketId, cloudStorageBackend, envelopeType = DEFAULT_ENVELOPE_TYPE, grantsPending, onReady, onLog } = {}) {
   if (!bucketId || typeof bucketId !== 'string') {
     throw new Error('createManifestSyncService: bucketId is required and must be a non-empty string')
   }
@@ -330,11 +333,14 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       // Remote input -- the ONLY path untrusted data enters this service.
       // See the module doc comment for why filtering happens here, on the
       // raw wire payload, strictly before any merge.
+      const whenGrantsAreKnown = afterGrants(grantsPending, (from) => log('manifest-sync:page-dropped', { bucketId, from, reason: 'too many wait for a grant that is being checked' }))
       const unsubscribeIncoming = ctx.onIncomingData(envelopeType, (fromPubKey, data) => {
         if (!data || data.docId !== docId) return
         if (data.answer) return handleAnswer(fromPubKey, data.answer)
         if (!data.payload || data.payload.type !== 'lww-map') return
-        handleIncoming(fromPubKey, data.payload, Number.isSafeInteger(data.page) ? data.page : null)
+        whenGrantsAreKnown(fromPubKey, () => {
+          if (!closed) handleIncoming(fromPubKey, data.payload, Number.isSafeInteger(data.page) ? data.page : null)
+        })
       })
 
       /** @type {Map<string, {entries: Map<string, {reg: object, bytes: number}>, bytes: number, pages: number[], clock: number}>} Accepted, not stored yet, per sender. */
@@ -682,7 +688,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
           const target = targets.get(pubKey)
           targets.delete(pubKey)
           if (target) drop(target, 'the peer has no access any more')
-          ctx.emit('manifest-sync:unwatching', { bucketId, pubKey })
+          if (target?.watched) ctx.emit('manifest-sync:unwatching', { bucketId, pubKey })
         },
         /**
          * Send this bucket's current manifest state to one peer. Safe to call

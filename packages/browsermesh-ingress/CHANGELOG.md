@@ -1,5 +1,11 @@
 # @johnhenry/browsermesh-ingress
 
+## 0.9.3
+
+### Patch Changes
+
+- 62c44da: `node-datachannel` 0.33.7 or later. Earlier versions occasionally failed a WebRTC handshake with `certificate verify failed`, because it could start before the remote fingerprint was stored.
+
 ## 0.9.2
 
 ## 0.9.1

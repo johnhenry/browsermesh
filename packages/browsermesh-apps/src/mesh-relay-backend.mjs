@@ -49,11 +49,12 @@
  * rationale and the sibling `cloud-storage-backend.mjs` fix.
  */
 
-import { toBase64, fromBase64 } from './internal/base64.mjs'
+import { toBase64, fromBase64Strict } from './internal/base64.mjs'
 import { optionalPeer } from './internal/optional-peers.mjs'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { randomUUID } from './internal/secure-id.mjs'
 import { CreditReceiver, CreditSender, resolveFlowOptions } from './internal/relay-flow.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 /** Default `envelope.type` used to route relay payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'mesh-relay'
@@ -255,7 +256,7 @@ function resolveMeshRelayBackendClass() {
       if (!pending) return
       this.#pending.delete(connId)
       pending.reject(new ConnectionRefusedError(
-        `mesh-relay://${this.#relayPeerPubKey}/${pending.service}${data.reason ? ` (${data.reason})` : ''}`,
+        `mesh-relay://${this.#relayPeerPubKey}/${pending.service}${data.reason ? ` (${remoteErrorText(data.reason, 'no reason given')})` : ''}`,
       ))
       return
     }
@@ -266,8 +267,11 @@ function resolveMeshRelayBackendClass() {
     if (!conn) return
 
     if (op === 'data') {
-      if (typeof data.data !== 'string') return
       if (conn.remoteEnded) return // the host said it was done sending: nothing more is taken from it
+      if (typeof data.data !== 'string') {
+        this.#closeConnection(connId, conn, { notifyHost: true, reason: 'data that is not base64' })
+        return
+      }
       conn.lastActive = Date.now()
       const approx = Math.floor((data.data.length * 3) / 4)
       if (approx > this.#flow.maxBufferedBytesPerConnection
@@ -275,7 +279,11 @@ function resolveMeshRelayBackendClass() {
         this.#closeConnection(connId, conn, { notifyHost: true, reason: 'buffer limit exceeded' })
         return
       }
-      const bytes = fromBase64(data.data)
+      const bytes = fromBase64Strict(data.data)
+      if (!bytes) { // going on without them would leave a hole in the stream
+        this.#closeConnection(connId, conn, { notifyHost: true, reason: 'data that is not base64' })
+        return
+      }
       const verdict = conn.rx.receive(bytes.length)
       if (verdict !== 'ok') {
         this.#closeConnection(connId, conn, {
