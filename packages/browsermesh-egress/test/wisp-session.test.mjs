@@ -252,14 +252,14 @@ describe('floods', () => {
     assert.equal(socks.reduce((n, x) => n + x.written.length, 0), 80, 'every frame got there')
   })
 
-  it('with the default limits, 17 destinations that never take data stop a session with 16 KB frames, and 16 do not', async () => {
+  it('with the default limits, 17 destinations that never take data fill the queue, and only 25 stop a session with 16 KB frames', async () => {
     const { wispBufferFrames, maxWispQueuedBytes } = EGRESS_LIMIT_DEFAULTS
     const s = serve({ takes: false, rules: { caps: { perHost: 32 } }, session: { bufferFrames: wispBufferFrames, maxQueuedBytes: maxWispQueuedBytes } })
     const reads = await s.open(100)
     reads.take()
     const frame = new Uint8Array(16_000)
     let stopped = 0
-    for (let id = 1; id <= 20 && !stopped; id++) {
+    for (let id = 1; id <= 30 && !stopped; id++) {
       await s.open(id)
       // each client sends what it was granted, and hears no CONTINUE
       s.send(...Array.from({ length: wispBufferFrames }, () => encodeData(id, frame)))
@@ -269,8 +269,119 @@ describe('floods', () => {
       await settle(20)
       if (reads.written.length === before) stopped = id
     }
-    assert.equal(stopped, 17)
+    assert.equal(stopped, 25)
     assert.equal(await reasonOf(s), still)
+  })
+
+  describe('while the queue of a session is full', () => {
+    const MiB = 1 << 20
+    /** Streams 1 to 3, whose destinations take nothing, with 1.2 MB sent to them: the queue (1 MiB) is full. */
+    async function full(options = {}) {
+      const s = serve({ takes: false, session: { maxQueuedBytes: MiB, bufferFrames: 64 }, ...options })
+      const stuck = [await s.open(1), await s.open(2), await s.open(3)]
+      for (let i = 0; i < 10; i++) for (const id of [1, 2, 3]) s.send(encodeData(id, new Uint8Array(40_000).fill(i)))
+      await settle(20)
+      return { s, stuck }
+    }
+
+    it('a client that closes its stuck streams gets the session going again', async () => {
+      const { s, stuck } = await full()
+      const socket = await s.open(4)
+      assert.equal(s.sockets.length, 4, 'a CONNECT is answered')
+      s.send(...Array.from({ length: 5 }, (_, i) => encodeData(4, Uint8Array.of(i))))
+      await settle()
+      assert.equal(socket.written.length, 1, 'its destination takes nothing yet, the rest waits')
+      s.send(encodeClose(1, 2), encodeClose(2, 2), encodeClose(3, 2))
+      await settle()
+      assert.ok(stuck.every((x) => x.destroyed))
+      assert.equal(s.guard.counters().streams.open, 1)
+      socket.take()
+      await settle(20)
+      assert.deepEqual(socket.written.map((b) => b[0]), [0, 1, 2, 3, 4])
+      assert.equal(await reasonOf(s), still)
+    })
+
+    it('a stream with a fast destination goes on: more than its first grant, in order, and CONTINUEs for it', async () => {
+      const { s } = await full()
+      const socket = await s.open(4)
+      socket.take()
+      await settle()
+      for (let i = 0; i < 500; i++) {
+        s.send(encodeData(4, new Uint8Array(4000).fill(i % 251)))
+        await settle(1)
+      }
+      await settle(20)
+      assert.equal(socket.written.length, 500)
+      assert.ok(socket.written.every((b, i) => b[0] === i % 251))
+      assert.ok(s.of(4, WISP_TYPE.CONTINUE).length > 5)
+      assert.equal(await reasonOf(s), still)
+    })
+
+    it('what it holds has a limit: the queue, half as much again, and a frame; then nothing is read, and nothing is lost', async () => {
+      const s = serve({ takes: false, rules: { caps: { perHost: 32 } }, session: { maxQueuedBytes: MiB, bufferFrames: 64 } })
+      for (let id = 1; id <= 20; id++) await s.open(id)
+      const bytes = 20 * 10 * 40_000
+      for (let i = 0; i < 10; i++) for (let id = 1; id <= 20; id++) s.send(encodeData(id, new Uint8Array(40_000).fill(i)))
+      await settle(40)
+      const read = bytes - s.unread()
+      assert.ok(read > 1.4 * MiB && read < 1.5 * MiB + 3 * 40_100, `${read} bytes were read`)
+      for (const x of s.sockets) x.take()
+      await settle(300)
+      assert.equal(s.unread(), 0)
+      for (const x of s.sockets) assert.deepEqual(x.written.map((b) => b[0]), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+      assert.equal(await reasonOf(s), still)
+    })
+
+    it('a client that opens, floods and closes in a loop leaves nothing behind', async () => {
+      const { s } = await full()
+      for (let i = 0; i < 100; i++) {
+        s.send(encodeConnect(4, 1, 443, 'a.test'), ...Array.from({ length: 8 }, () => encodeData(4, new Uint8Array(40_000))), encodeClose(4, 2))
+        await settle(4)
+      }
+      assert.equal(s.unread(), 0, 'all of it was read')
+      assert.equal(s.sockets.filter((x) => !x.destroyed).length, 3)
+      assert.equal(await reasonOf(s), still)
+    })
+
+    it('UDP: datagrams go out, also those sent before the socket was there', async () => {
+      const { s } = await full({ udp: true })
+      s.send(encodeConnect(9, WISP_STREAM.UDP, 443, 'a.test'), ...[0, 1, 2].map((i) => encodeData(9, Uint8Array.of(i))))
+      await settle()
+      s.send(encodeData(9, Uint8Array.of(3)))
+      await settle()
+      assert.deepEqual(s.sockets.at(-1).written.map((b) => b[0]), [0, 1, 2, 3])
+    })
+
+    it('a client that leaves is noticed at once', async () => {
+      const { s, stuck } = await full()
+      s.leave()
+      await settle()
+      assert.equal(await s.over, 'consumer-left')
+      assert.ok(stuck.every((x) => x.destroyed))
+    })
+
+    it('destinations that stop and go at random: every stream gets its frames, all and in order', async () => {
+      let seed = 553
+      const random = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor((seed / 2147483648) * n) }
+      for (let run = 0; run < 15; run++) {
+        const s = serve({ takes: false, rules: { caps: { perHost: 32 } }, session: { maxQueuedBytes: 400_000, bufferFrames: 64 } })
+        const sent = []
+        for (let id = 1; id <= 8; id++) { await s.open(id); sent.push(0) }
+        for (let i = 0; i < 480; i++) {
+          const k = random(8)
+          if (sent[k] < 64) s.send(encodeData(k + 1, new Uint8Array(1 + random(30_000)).fill(sent[k]++)))
+          const x = s.sockets[random(8)]
+          if (random(3) === 0) { if (x.takes) x.takes = false; else x.take() }
+          if (random(4) === 0) await settle(1)
+        }
+        for (const x of s.sockets) x.take()
+        await settle(300)
+        assert.equal(s.unread(), 0, `run ${run}`)
+        s.sockets.forEach((x, k) => assert.deepEqual(x.written.map((b) => b[0]), Array.from({ length: sent[k] }, (_, n) => n), `run ${run}, stream ${k + 1}`))
+        assert.equal(await reasonOf(s), still, `run ${run}`)
+        s.leave()
+      }
+    })
   })
 
   it('bytes count when they are written to the destination, not when they arrive', async () => {
