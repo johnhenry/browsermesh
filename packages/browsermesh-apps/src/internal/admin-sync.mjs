@@ -13,7 +13,9 @@
  * It fetches from one admin first, so what it got from that one it does not
  * ask the others for. While hardly anything new comes from that one, the next
  * is asked side by side, for the same from the other end; `MAX_FETCHES` in all.
- * When a log that was just opened does not show its admins soon, a second one is asked in any case: the first may be no admin any more.
+ * When a log that was just opened does not show its admins soon, a second one
+ * is asked in any case: the first may be no admin any more. Of two that each
+ * lack something, the one with fewer records fetches first.
  * Each node has one fetch at a time, and the one that had its turn longest ago
  * is next. When what is fetched has come from another node, the rest is not
  * wanted any more: `{want: {id, stop: true}}`.
@@ -24,7 +26,7 @@
  *
  * `store`: which one is meant, as a node can have several open with this resource.
  *
- * Releases up to 0.32.2 ignore these messages. An admin that does not answer
+ * Releases without this file ignore these messages. An admin that does not answer
  * is sent the grants in pages, unasked: after a random wait, as the others do
  * the same, and only those that are new since it has confirmed the last ones.
  *
