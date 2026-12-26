@@ -709,10 +709,12 @@ export class WebRTCPeerConnection {
    *
    * @param {RTCIceCandidate|object} candidate
    * @returns {Promise<boolean>} Resolves true if the candidate was accepted,
-   *   false if it was rejected. Never rejects.
+   *   false if it was rejected, or if the connection is closed: one that is
+   *   late is as ordinary as one that is early. Never rejects.
    * @throws {Error} Synchronously, if there is no peer connection yet.
    */
   addIceCandidate(candidate) {
+    if (this.#state === 'closed') return Promise.resolve(false)
     if (!this.#pc && this.#verifyingOffer) {
       if (this.#pendingRemoteCandidates.length >= MAX_PENDING_REMOTE_CANDIDATES) return Promise.resolve(false)
       this.#pendingRemoteCandidates.push(candidate)

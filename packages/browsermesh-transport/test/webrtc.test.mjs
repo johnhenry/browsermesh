@@ -927,6 +927,20 @@ describe('WebRTCPeerConnection early ICE candidates', () => {
     })
   })
 
+  it('ignores a candidate that arrives after the connection has closed', async () => {
+    const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
+    assert.throws(() => conn.addIceCandidate({ candidate: 'before the offer' }), /No peer connection/)
+    await conn.createOffer()
+    await conn.handleAnswer({ type: 'answer', sdp: 'mock-answer-sdp' })
+    const pc = _lastMockPC
+    _lastMockDC.onclose() // the peer closed it
+    assert.equal(conn.state, 'closed')
+    assert.equal(await conn.addIceCandidate({ candidate: 'late' }), false)
+    conn.close()
+    assert.equal(await conn.addIceCandidate({ candidate: 'later' }), false)
+    assert.deepEqual(pc._candidates, [])
+  })
+
   it('bounds the hold, so a peer that never answers cannot grow it without limit', async () => {
     const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
     await conn.createOffer()

@@ -419,7 +419,8 @@ export function createWebRTCTransportFactory({
       log('webrtc-negotiator:ice-no-connection', { from: fromPodId, connectionId })
       return
     }
-    conn.addIceCandidate(candidate).catch((err) => {
+    // It throws, and does not reject, while the connection has no offer yet.
+    new Promise((resolve) => { resolve(conn.addIceCandidate(candidate)) }).catch((err) => {
       log('webrtc-negotiator:ice-add-failed', { from: fromPodId, connectionId, error: err?.message || String(err) })
     })
   })
