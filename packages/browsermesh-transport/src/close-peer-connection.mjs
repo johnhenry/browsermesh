@@ -1,0 +1,43 @@
+import { silentCatch } from './silent-catch.mjs'
+
+/** How long a connection stays after its channels were closed, so that the peer hears of it. */
+export const CLOSE_LINGER_MS = 3000
+
+/** What ends the wait of each connection that stays. @type {Set<() => void>} */
+const staying = new Set()
+
+/** The process or the page ends: this is the last moment to tell the peer at all. */
+const endAll = () => { for (const over of [...staying]) over() }
+
+const inNode = typeof globalThis.process?.once === 'function'
+function watchForTheEnd(on) {
+  if (inNode) process[on ? 'on' : 'off']('exit', endAll)
+  else globalThis[on ? 'addEventListener' : 'removeEventListener']?.('pagehide', endAll)
+}
+
+/**
+ * Close an RTCPeerConnection whose data channels were just closed.
+ *
+ * `pc.close()` drops the connection at once. What it still sends to the peer goes out one time only, so when that packet is lost, the
+ * peer notices after 20 to 40 s, when ICE gives up. The close of a data channel is sent again until it has arrived, but only while
+ * the connection is there. So this one stays until the peer has closed too, or for `CLOSE_LINGER_MS`.
+ *
+ * The caller must not take anything from the connection any more. The timer keeps a Node process alive for that time. When the process
+ * or the page ends before, the connection is closed then.
+ * @param {RTCPeerConnection} pc
+ */
+export function closePeerConnection(pc) {
+  const over = () => {
+    clearTimeout(timer)
+    if (staying.delete(over) && staying.size === 0) watchForTheEnd(false)
+    pc.removeEventListener?.('connectionstatechange', changed)
+    try { pc.close() } catch (e) { silentCatch('close-peer-connection', 'close', e) }
+  }
+  const changed = () => { if (pc.connectionState === 'closed' || pc.connectionState === 'failed') over() }
+  let timer
+  if (pc.connectionState !== 'connected' || !pc.addEventListener) return over()
+  timer = setTimeout(over, CLOSE_LINGER_MS)
+  if (staying.size === 0) watchForTheEnd(true)
+  staying.add(over)
+  pc.addEventListener('connectionstatechange', changed)
+}

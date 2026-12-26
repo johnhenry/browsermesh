@@ -1,4 +1,5 @@
 import { silentCatch } from './silent-catch.mjs'
+import { closePeerConnection } from './close-peer-connection.mjs'
 import { encodeWireData } from './wire-data.mjs'
 import { resolveIceTransportPolicy } from './webrtc.mjs'
 import { DataChannelSendQueue, resolveSendBuffer } from './data-channel-send-queue.mjs'
@@ -626,6 +627,9 @@ export class WebRTCTransport {
   /** Whether the remote description is set. */
   #remoteDescribed = false;
 
+  /** Those that close() has closed: nothing is taken from them any more. */
+  #closedChannels = new WeakSet();
+
   /** When the remote description came, for #closedEarly(). @type {number|null} */
   #describedAt = null;
 
@@ -808,7 +812,8 @@ export class WebRTCTransport {
     this.#state = 'closed';
     this.#detachSignaler();
     this.#abort(reason, code);
-    try { this.#pc?.close(); } catch (e) { silentCatch('websocket', 'close-peer-connection', e) }
+    if (local && this.#pc) closePeerConnection(this.#pc);
+    else try { this.#pc?.close(); } catch (e) { silentCatch('websocket', 'close-peer-connection', e) }
     this._fireEvent('close', { local });
   }
 
@@ -1090,15 +1095,18 @@ export class WebRTCTransport {
   }
 
   /**
-   * Close the peer connection.
+   * Close the peer connection. The state is `closed` and `close` is fired at once. The connection below stays until the peer has
+   * closed too, or for 3 s, so that a lost packet does not leave the peer waiting for ICE to give up.
    * @returns {Promise<void>}
    */
   async close() {
     this.#state = 'closing';
     if (this.#dataChannel) {
+      this.#closedChannels.add(this.#dataChannel);
       try { this.#dataChannel.close(); } catch (e) { silentCatch('websocket', 'this', e) }
     }
     if (this.#bulkChannel) {
+      this.#closedChannels.add(this.#bulkChannel);
       try { this.#bulkChannel.close(); } catch (e) { silentCatch('websocket', 'this', e) }
     }
     this.#shutDown('was closed', true);
@@ -1169,6 +1177,7 @@ export class WebRTCTransport {
     });
 
     dc.addEventListener('message', (ev) => {
+      if (this.#closedChannels.has(dc)) return; // the connection stays for a moment, see close()
       const data = ev.data;
       this.#stats.messagesReceived++;
       this.#stats.bytesIn += byteLength(data);

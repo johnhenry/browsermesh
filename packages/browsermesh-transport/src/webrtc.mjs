@@ -14,6 +14,7 @@
 
 import { MeshTransport } from './transport.mjs'
 import { silentCatch } from './silent-catch.mjs'
+import { closePeerConnection } from './close-peer-connection.mjs'
 import { encodeWireData } from './wire-data.mjs'
 import { DataChannelSendQueue, resolveSendBuffer } from './data-channel-send-queue.mjs'
 import {
@@ -990,7 +991,10 @@ export class WebRTCPeerConnection {
   /**
    * Close the connection and clean up all resources.
    */
-  close() {
+  close() { this.#close(true) }
+
+  /** @param {boolean} local - False when the peer or the stack closed first: there is nobody to tell then. */
+  #close(local) {
     const alreadyClosed = this.#state === 'closed'
 
     // Release the underlying objects unconditionally, even when the state is
@@ -1018,6 +1022,8 @@ export class WebRTCPeerConnection {
     clearTimeout(this.#bindingTimer)
     this.#bindingTimer = null
     try {
+      // The connection may stay for a moment, see closePeerConnection(). Nothing is taken from it any more.
+      for (const dc of [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()]) if (dc) dc.onmessage = null
       if (this.#dataChannel) {
         try { this.#dataChannel.close() } catch (e) { silentCatch('webrtc', 'this', e) }
         this.#dataChannel = null
@@ -1031,7 +1037,10 @@ export class WebRTCPeerConnection {
         try { dc.close() } catch (e) { silentCatch('webrtc', 'close-extra', e) }
       }
       if (this.#pc) {
-        try { this.#pc.close() } catch (e) { silentCatch('webrtc', 'this', e) }
+        const pc = this.#pc
+        pc.onicecandidate = null; pc.ondatachannel = null
+        if (local) closePeerConnection(pc)
+        else try { pc.close() } catch (e) { silentCatch('webrtc', 'this', e) }
         this.#pc = null
       }
     } finally {
@@ -1263,7 +1272,7 @@ export class WebRTCPeerConnection {
       if (pcState === 'closed' && this.#state !== 'closed') {
         this.#clearDisconnectedGrace()
         this.#fireError(new Error('PeerConnection closed before the DataChannel opened'))
-        this.close()
+        this.#close(false)
         return
       }
       this.#clearDisconnectedGrace()
@@ -1370,7 +1379,7 @@ export class WebRTCPeerConnection {
       // The remote hung up the control channel. Go through close() rather
       // than just flipping the state, so our own RTCPeerConnection (and any
       // still-open bulk channel) is released too.
-      if (this.#state !== 'closed') this.close()
+      if (this.#dataChannel === dc && this.#state !== 'closed') this.#close(false) // not that of a connection before this one
     }
     dc.onerror = (event) => {
       this.#fireError(event?.error || new Error(`DataChannel (${kind}) error`))

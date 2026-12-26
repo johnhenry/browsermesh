@@ -95,6 +95,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
       await talk(p)
       const [a, b] = [p.lo.sessions[0], p.hi.sessions[0]]
       await p[closer].sessions[0].close()
+      assert.equal(p[closer].open(), 1) // it stays below until the other side has closed too (#594)
       await waitFor(() => a.state === 'closed' && b.state === 'closed', 'the close to reach the other side')
       const second = await p[dialler].coord.connectToPeer(other)
       assert.notEqual(second.transport, first.transport)
@@ -102,7 +103,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
       await b.close()
       await talk(p)
       assert.equal(await p[dialler].coord.connectToPeer(other), second)
-      assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1])
+      await waitFor(() => p.lo.open() === 1 && p.hi.open() === 1, 'the first connection to be let go')
     })
   }
 
