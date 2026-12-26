@@ -36,6 +36,7 @@ import { defaultRole } from "./roles.mjs";
 import { resolveNow } from "./keys.mjs";
 import { parseFrame } from "./frames.mjs";
 import { need } from "./validate.mjs";
+import { timerMs } from "./internal/timer-ms.mjs";
 
 const DEFAULTS = Object.freeze({
   /** Frames accepted from one peer on one link before it is cut off. */
@@ -106,7 +107,7 @@ export function createRealmVerifier({ pinnedId, store, registry, now, skew, trac
       emit({ type: "refused", peerKey, reason, ...(detail ? { detail } : {}) });
       try { await link.send({ t: "realm:result", ok: false, reason }); } catch { /* the link may already be gone */ }
       if (st.gone) return;
-      const timer = setTimeout(() => st.cut?.(), L.refusalCloseMs);
+      const timer = setTimeout(() => st.cut?.(), timerMs(L.refusalCloseMs));
       timer.unref?.();
       st.cut = () => {
         st.cut = null;

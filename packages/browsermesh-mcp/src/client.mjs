@@ -18,6 +18,7 @@
 import { assertProtocolChannel, MeshChannelError, ChannelErrorCode } from '@johnhenry/browsermesh-apps'
 import { MCP_PROTOCOL } from './scopes.mjs'
 import { MODERN_PROTOCOL_VERSION, META_VERSION, META_CLIENT_INFO, META_CLIENT_CAPABILITIES, META_SERVER_INFO, UNSUPPORTED_PROTOCOL_VERSION } from './modern.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** The legacy revision `initialize` asks for (any of wsh's is answered; this one is what earlier releases spoke). The modern revision is `MODERN_PROTOCOL_VERSION`. */
 const LEGACY_PROTOCOL_VERSION = '2025-06-18'
@@ -151,7 +152,7 @@ export function openMcpOnMesh(channel) {
       const onAbort = () => fail(cancelled('cancelled', 'request aborted'), true)
       pending.set(id, { resolve: (value) => { done(); resolve(value) }, reject: fail })
       signal?.addEventListener('abort', onAbort, { once: true })
-      timer = setTimeout(() => fail(cancelled('timeout', `request ${method} timed out after ${timeoutMs}ms`), true), timeoutMs)
+      timer = setTimeout(() => fail(cancelled('timeout', `request ${method} timed out after ${timeoutMs}ms`), true), timerMs(timeoutMs))
       timer.unref?.()
       send({ jsonrpc: '2.0', id, method, params: withMeta(params) }).catch((e) => fail(e))
     })

@@ -21,6 +21,7 @@
  */
 
 import { randomUUID } from './internal/secure-id.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -565,7 +566,7 @@ export class AgentSwarmCoordinator {
    */
   #withTimeout(promise, ms) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Timeout: subtask execution exceeded time limit')), ms)
+      const timer = setTimeout(() => reject(new Error('Timeout: subtask execution exceeded time limit')), timerMs(ms))
       promise.then(
         (val) => { clearTimeout(timer); resolve(val) },
         (err) => { clearTimeout(timer); reject(err) },

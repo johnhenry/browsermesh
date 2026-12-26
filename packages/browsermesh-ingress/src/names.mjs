@@ -13,6 +13,7 @@
  */
 import { ChannelErrorCode, MeshChannelError } from '@johnhenry/browsermesh-apps/mesh-channel'
 import { createRateLimiter } from './limits.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 export const NAMES_PROTOCOL = 'ingress-names'
 export const NAMES_VERSIONS = Object.freeze([1])
@@ -284,7 +285,7 @@ export async function openNameClient(service, ingressPodId, { timeoutMs = 10_000
       const left = channel.close(GOODBYE_REASON)
       if (left && typeof left.then === 'function') {
         let timer
-        await Promise.race([left, new Promise((resolve) => { timer = setTimeout(resolve, closeTimeoutMs); timer.unref?.() })])
+        await Promise.race([left, new Promise((resolve) => { timer = setTimeout(resolve, timerMs(closeTimeoutMs)); timer.unref?.() })])
         clearTimeout(timer)
       }
     },

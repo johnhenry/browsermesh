@@ -65,6 +65,7 @@
 import { toBase64, fromBase64Strict } from './internal/base64.mjs'
 import { decodeWireData } from './internal/wire-envelope.mjs'
 import { CreditReceiver, CreditSender, RELAY_FLOW_DEFAULTS, resolveFlowOptions } from './internal/relay-flow.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const DEFAULT_ENVELOPE_TYPE = 'mesh-relay'
 
@@ -159,7 +160,7 @@ export class MeshRelayHost {
       })
     }
     if (this.#flow.recheckIntervalMs > 0) {
-      this.#recheckTimer = setInterval(() => this.#recheckSync(), this.#flow.recheckIntervalMs)
+      this.#recheckTimer = setInterval(() => this.#recheckSync(), timerMs(this.#flow.recheckIntervalMs))
       this.#recheckTimer.unref?.()
     }
   }
@@ -569,10 +570,10 @@ export class MeshRelayHost {
       conn.idleTimer = null
       if (conn.closed) return
       const left = conn.lastActive + ms - Date.now()
-      if (left > 0) { conn.idleTimer = setTimeout(check, left); conn.idleTimer.unref?.(); return }
+      if (left > 0) { conn.idleTimer = setTimeout(check, timerMs(left)); conn.idleTimer.unref?.(); return }
       this.#closeConnection(key, conn, { notifyPeer: true, reason: 'idle timeout' })
     }
-    conn.idleTimer = setTimeout(check, ms)
+    conn.idleTimer = setTimeout(check, timerMs(ms))
     conn.idleTimer.unref?.()
   }
 

@@ -22,6 +22,7 @@ import {
   signDescription, verifyDescription,
   remoteCertificateFingerprints, certificateMatches,
 } from './identity-binding.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default time to wait for the peer's identity proof once the control channel is open. */
 const DEFAULT_BINDING_TIMEOUT_MS = 10_000
@@ -1293,7 +1294,7 @@ export class WebRTCPeerConnection {
       if (this.#pc?.connectionState !== 'disconnected') return  // recovered
       this.#log(`PeerConnection with ${this.#remotePodId} stayed disconnected`)
       this.#fireError(new Error('PeerConnection state: disconnected'))
-    }, this.#disconnectedGraceMs)
+    }, timerMs(this.#disconnectedGraceMs))
     // A pending grace period must never be the reason a Node process stays
     // alive; browsers have no unref() and do not need one.
     if (typeof this.#disconnectedTimer?.unref === 'function') this.#disconnectedTimer.unref()
@@ -1501,7 +1502,7 @@ export class WebRTCPeerConnection {
     if (this.#bindingRequired) {
       this.#bindingTimer = setTimeout(() => {
         if (!this.#bound) this.#failBinding('timeout')
-      }, this.#bindingTimeoutMs)
+      }, timerMs(this.#bindingTimeoutMs))
       if (typeof this.#bindingTimer?.unref === 'function') this.#bindingTimer.unref()
     }
     const dc = this.#dataChannel
@@ -1848,7 +1849,7 @@ export class WebRTCMeshManager {
           this.#clearReconnectState(remotePodId, connectionId)
         }
       } catch (e) { silentCatch('webrtc', 'reconnect-attempt', e) }
-    }, delay)
+    }, timerMs(delay))
     this.#reconnectTimers.set(key, timer)
   }
 

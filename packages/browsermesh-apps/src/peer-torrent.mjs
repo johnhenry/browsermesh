@@ -32,6 +32,7 @@ import {
   splitIntoChunks,
   saveChunks,
 } from './internal/torrent-store.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -504,7 +505,7 @@ export class TorrentManager {
       }
       timer = setTimeout(() => {
         fail(new Error(`Download timed out after ${timeout}ms`))
-      }, timeout)
+      }, timerMs(timeout))
 
       this.#emit('download:start', { magnetURI })
 

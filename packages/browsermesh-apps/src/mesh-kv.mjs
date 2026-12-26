@@ -157,6 +157,7 @@ import { attachService, createEventBus } from './mesh-service.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
 import { LIST_PAGE_BYTES } from './internal/link-limits.mjs'
 import { createGrantLogService } from './grant-log.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route mesh-kv sync payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'mesh-kv'
@@ -705,7 +706,7 @@ export class MeshKv {
     // self-heal. Since #577 a recipient checks the grants that have arrived
     // first, so this is for recipients with an earlier release.
     for (const delayMs of [0, 20, 150]) {
-      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, timerMs(delayMs)))
       if (!isGranted()) return
       await this.#kvApi.syncWith(pubKey)
     }

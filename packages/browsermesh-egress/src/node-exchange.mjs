@@ -18,6 +18,7 @@ import http from 'node:http'
 import net from 'node:net'
 import tls from 'node:tls'
 import { Readable } from 'node:stream'
+import { timerMs } from './internal/timer-ms.mjs'
 
 const CERT_ERRORS = /^(ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|CERT_[A-Z_]+|ERR_TLS_[A-Z_]+|HOSTNAME_MISMATCH|EE_KEY_TOO_SMALL|CA_MD_TOO_WEAK|ERR_SSL_[A-Z_]+)$/
 
@@ -72,7 +73,7 @@ export function createExchange({ ca } = {}) {
     return new Promise((resolve, reject) => {
       let settled = false
       const fail = (e) => { if (settled) return; settled = true; clearTimeout(timer); closeAll(); reject(e) }
-      const timer = setTimeout(() => fail(coded('TIMEOUT', 'the response head did not arrive in time')), headersTimeoutMs)
+      const timer = setTimeout(() => fail(coded('TIMEOUT', 'the response head did not arrive in time')), timerMs(headersTimeoutMs))
       timer.unref?.()
       const req = http.request({
         // No agent: with a `createConnection` and no agent, this request uses exactly the socket it is given and nothing else.

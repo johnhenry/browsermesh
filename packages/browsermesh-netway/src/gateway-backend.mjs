@@ -68,6 +68,7 @@ import { Listener } from './listener.mjs';
 import { OperationQueue } from './queue.mjs';
 import { ConnectionRefusedError, NetwayError, OperationTimeoutError, SocketClosedError } from './errors.mjs';
 import { GATEWAY_ERROR } from './constants.mjs';
+import { timerMs } from './internal/timer-ms.mjs';
 
 /** Default timeout (ms) for gateway operations that await a server response. */
 const DEFAULT_OPERATION_TIMEOUT_MS = 30_000;
@@ -243,14 +244,14 @@ export class GatewayBackend extends Backend {
       flow.timer = null;
       if (flow.finished) return;
       const left = flow.lastActive + ms - Date.now();
-      if (left > 0) { flow.timer = setTimeout(check, left); flow.timer.unref?.(); return; }
+      if (left > 0) { flow.timer = setTimeout(check, timerMs(left)); flow.timer.unref?.(); return; }
       if (!flow.localEnded) {
         flow.localEnded = true;
         this.#wshClient.sendControl({ type: 0x75, gateway_id: flow.id, reason: 'idle timeout' }).catch(() => {});
       }
       this.#finishFlow(flow, { close: true, reason: 'idle timeout' });
     };
-    flow.timer = setTimeout(check, ms);
+    flow.timer = setTimeout(check, timerMs(ms));
     flow.timer.unref?.();
   }
 
@@ -318,7 +319,7 @@ export class GatewayBackend extends Backend {
       const timer = setTimeout(() => {
         pendingMap.delete(id);
         reject(new OperationTimeoutError(opName));
-      }, this.#operationTimeoutMs);
+      }, timerMs(this.#operationTimeoutMs));
       promise.then(
         (v) => { clearTimeout(timer); resolve(v); },
         (e) => { clearTimeout(timer); reject(e); },

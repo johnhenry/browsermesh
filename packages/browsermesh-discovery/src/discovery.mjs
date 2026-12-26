@@ -1,5 +1,6 @@
 import { silentCatch } from './silent-catch.mjs'
 import { DEFAULT_TTL_MS, validTtl, withReceivedTtl } from './received-ttl.mjs';
+import { timerMs } from './internal/timer-ms.mjs';
 /**
  * discovery.mjs -- Peer discovery and service directory for BrowserMesh.
  *
@@ -856,7 +857,7 @@ export class PexStrategy extends DiscoveryStrategy {
   async start() {
     if (this.active) return;
     this._active = true;
-    this.#timer = setInterval(() => this.#exchangeAll(), this.#exchangeIntervalMs);
+    this.#timer = setInterval(() => this.#exchangeAll(), timerMs(this.#exchangeIntervalMs));
   }
 
   /**
@@ -1479,7 +1480,7 @@ export class DiscoveryManager {
       this.#announceTimer = setInterval(() => {
         this.announce().catch(() => {});
         this._pruneExpired();
-      }, this.#announceInterval);
+      }, timerMs(this.#announceInterval));
       // Unref so it doesn't keep Node alive in tests
       if (this.#announceTimer && typeof this.#announceTimer === 'object' && this.#announceTimer.unref) {
         this.#announceTimer.unref();

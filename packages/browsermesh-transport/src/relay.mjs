@@ -24,6 +24,8 @@
  *   cd packages/browsermesh-transport && node --import ./test/_setup-globals.mjs --test test/relay.test.mjs
  */
 
+import { timerMs } from './internal/timer-ms.mjs';
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -407,7 +409,7 @@ export class MeshRelayClient {
     setTimeout(() => {
       if (this.#userClosed) return;
       this.connect().catch(() => { /* errors already fired */ });
-    }, delay);
+    }, timerMs(delay));
   }
 
   #sendWs(msg) {

@@ -127,6 +127,7 @@
  *   node --import ./test/_setup-globals.mjs --test test/peer-terminal.test.mjs
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
 import { sendAnswer } from './internal/send-answer.mjs'
 
 // ---------------------------------------------------------------------------
@@ -478,7 +479,7 @@ export class TerminalClient {
           this.#emit('error', { requestId, error: err.message })
           reject(err)
         }
-      }, timeoutMs)
+      }, timerMs(timeoutMs))
 
       // Register pending request
       this.#pendingRequests.set(requestId, { resolve, reject, timer, pubKey })

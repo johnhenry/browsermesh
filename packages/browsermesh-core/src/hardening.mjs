@@ -1,4 +1,5 @@
 import { silentCatch } from './silent-catch.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 /**
 // STATUS: EXPERIMENTAL — production hardening for BrowserMesh transports
  * hardening.mjs -- Production Hardening Layer.
@@ -91,7 +92,7 @@ export class RetryWithBackoff {
     this.#jitterFactor = opts.jitterFactor ?? 0.2;
     this.#resetTimeoutMs = opts.resetTimeoutMs ?? 60000;
     this.#nowFn = opts.nowFn ?? Date.now;
-    this.#sleepFn = opts.sleepFn ?? ((ms) => new Promise(r => setTimeout(r, ms)));
+    this.#sleepFn = opts.sleepFn ?? ((ms) => new Promise(r => setTimeout(r, timerMs(ms))));
   }
 
   /** Current circuit breaker state. */
@@ -330,7 +331,7 @@ export class TransportHealthCheck {
    */
   start() {
     this.stop();
-    this.#intervalTimer = setInterval(() => this.#sendPing(), this.#intervalMs);
+    this.#intervalTimer = setInterval(() => this.#sendPing(), timerMs(this.#intervalMs));
   }
 
   /**
@@ -426,7 +427,7 @@ export class TransportHealthCheck {
     }
 
     this.#emit('ping', { transport: this.#transport });
-    this.#timeoutTimer = setTimeout(() => this.#onPongTimeout(), this.#timeoutMs);
+    this.#timeoutTimer = setTimeout(() => this.#onPongTimeout(), timerMs(this.#timeoutMs));
   }
 
   /** Handle a pong timeout. */
@@ -685,7 +686,7 @@ export class ConnectionPool {
    */
   startEviction() {
     this.stopEviction();
-    this.#evictionTimer = setInterval(() => this.evictIdle(), this.#evictionIntervalMs);
+    this.#evictionTimer = setInterval(() => this.evictIdle(), timerMs(this.#evictionIntervalMs));
   }
 
   /**

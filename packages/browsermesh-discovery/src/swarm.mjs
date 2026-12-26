@@ -14,6 +14,7 @@
 // ---------------------------------------------------------------------------
 
 import { MESH_TYPE } from '@johnhenry/browsermesh-primitives'
+import { timerMs } from './internal/timer-ms.mjs'
 
 export const SWARM_JOIN = MESH_TYPE.SWARM_JOIN
 export const SWARM_LEAVE = MESH_TYPE.SWARM_LEAVE
@@ -1068,7 +1069,7 @@ export class SwimMembership {
    */
   start() {
     if (this.#timer) return;
-    this.#timer = setInterval(() => this.#pingRound(), this.#pingIntervalMs);
+    this.#timer = setInterval(() => this.#pingRound(), timerMs(this.#pingIntervalMs));
   }
 
   /**
@@ -1214,7 +1215,7 @@ export class SwimMembership {
       updates,
     });
 
-    const timer = setTimeout(() => this.#onPingTimeout(targetId, seq), this.#pingTimeoutMs);
+    const timer = setTimeout(() => this.#onPingTimeout(targetId, seq), timerMs(this.#pingTimeoutMs));
     this.#pendingPings.set(seq, { targetId, timer });
   }
 
@@ -1287,7 +1288,7 @@ export class SwimMembership {
         seq: msg.seq,
         updates: [],
       });
-    }, this.#pingTimeoutMs);
+    }, timerMs(this.#pingTimeoutMs));
 
     this.#pendingPings.set(seq, {
       targetId: msg.target,
@@ -1353,7 +1354,7 @@ export class SwimMembership {
     const timer = setTimeout(() => {
       this.#pendingPings.delete(indirectSeq);
       this.#onIndirectTimeout(targetId);
-    }, this.#pingTimeoutMs);
+    }, timerMs(this.#pingTimeoutMs));
 
     this.#pendingPings.set(indirectSeq, { targetId, timer });
   }
@@ -1374,7 +1375,7 @@ export class SwimMembership {
     if (this.onSuspect) this.onSuspect(targetId);
 
     // Start suspect timer
-    const timer = setTimeout(() => this.#onSuspectTimeout(targetId), this.#suspectTimeoutMs);
+    const timer = setTimeout(() => this.#onSuspectTimeout(targetId), timerMs(this.#suspectTimeoutMs));
     // Store with a unique seq so it can be cleared on stop()
     const seq = ++this.#seqCounter;
     this.#pendingPings.set(seq, { targetId, timer });

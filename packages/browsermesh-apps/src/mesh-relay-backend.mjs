@@ -55,6 +55,7 @@ import { decodeWireData } from './internal/wire-envelope.mjs'
 import { randomUUID } from './internal/secure-id.mjs'
 import { CreditReceiver, CreditSender, resolveFlowOptions } from './internal/relay-flow.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route relay payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'mesh-relay'
@@ -194,7 +195,7 @@ function resolveMeshRelayBackendClass() {
         if (this.#pending.delete(connId)) {
           reject(new Error(`MeshRelayBackend.connect: timed out waiting for '${host}' via ${this.#relayPeerPubKey}`))
         }
-      }, this.#connectTimeoutMs)
+      }, timerMs(this.#connectTimeoutMs))
     })
 
     try {
@@ -362,10 +363,10 @@ function resolveMeshRelayBackendClass() {
       conn.idleTimer = null
       if (conn.closed) return
       const left = conn.lastActive + ms - Date.now()
-      if (left > 0) { conn.idleTimer = setTimeout(check, left); conn.idleTimer.unref?.(); return }
+      if (left > 0) { conn.idleTimer = setTimeout(check, timerMs(left)); conn.idleTimer.unref?.(); return }
       this.#closeConnection(connId, conn, { notifyHost: true, reason: 'idle timeout' })
     }
-    conn.idleTimer = setTimeout(check, ms)
+    conn.idleTimer = setTimeout(check, timerMs(ms))
     conn.idleTimer.unref?.()
   }
 

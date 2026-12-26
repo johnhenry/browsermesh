@@ -25,6 +25,7 @@ import {
 } from './wire.mjs'
 import { createWispSocket } from './wisp-socket.mjs'
 import { EgressBackend } from './backend.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 export const CONSUMER_LIMIT_DEFAULTS = Object.freeze({
   /** Time to open the channel to the provider, ms. */
@@ -52,7 +53,7 @@ function deferred() {
 
 function within(promise, ms, make) {
   let timer
-  const guard = new Promise((_, reject) => { timer = unref(setTimeout(() => reject(make()), ms)) })
+  const guard = new Promise((_, reject) => { timer = unref(setTimeout(() => reject(make()), timerMs(ms))) })
   return Promise.race([promise, guard]).finally(() => clearTimeout(timer))
 }
 

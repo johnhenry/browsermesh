@@ -1,4 +1,5 @@
 import { silentCatch } from './silent-catch.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 /**
  * wisp-client.mjs -- WISP (WebSocket Internet Subprotocol) Transport.
  *
@@ -748,7 +749,7 @@ export class WispClient {
     this._fireEvent('reconnect', { attempt: this.#reconnectAttempts })
 
     const delay = this.#reconnectDelayMs * Math.pow(2, this.#reconnectAttempts - 1)
-    await new Promise(r => setTimeout(r, delay))
+    await new Promise(r => setTimeout(r, timerMs(delay)))
 
     if (this.#userClosed) return
 

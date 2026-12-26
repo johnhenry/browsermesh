@@ -44,6 +44,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isAbsolute } from 'node:path'
 import { POD_LANE } from './host-protocol.mjs'
 import { RUNTIME_BOUNDARY } from './pod-runtime.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 export { ISOLATED_VM_UNAVAILABLE, createIsolatedVmRuntime, isolatedVmAvailability } from './isolate-runtime.mjs'
 
@@ -150,7 +151,7 @@ function makeRequester(channel) {
             const err = new Error(`no reply within ${timeoutMs} ms`)
             err.code = 'ETIMEDOUT'
             reject(err)
-          }, timeoutMs)
+          }, timerMs(timeoutMs))
           pending.set(id, { resolve, reject, timer })
           channel.send({ type: 'request', id, payload })
         })
@@ -212,7 +213,7 @@ export function createWorkerThreadsRuntime({ startTimeoutMs = DEFAULT_START_TIME
         let terminating = false
         /** @type {string|null} */
         let failure = null
-        const timer = setTimeout(() => finish(new Error('timed out while starting')), startTimeoutMs)
+        const timer = setTimeout(() => finish(new Error('timed out while starting')), timerMs(startTimeoutMs))
 
         /** @param {Error|null} err */
         function finish(err) {
@@ -300,7 +301,7 @@ export function createPermissionProcessRuntime({ startTimeoutMs = DEFAULT_START_
 
         let settled = false
         let terminating = false
-        const timer = setTimeout(() => finish(new Error('timed out while starting')), startTimeoutMs)
+        const timer = setTimeout(() => finish(new Error('timed out while starting')), timerMs(startTimeoutMs))
 
         /** @param {Error|null} err */
         function finish(err) {

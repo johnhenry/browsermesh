@@ -269,6 +269,7 @@ import { createGrantLogService } from './grant-log.mjs'
 import { createKeyDistributionService } from './key-distribution.mjs'
 import { createManifestSyncService } from './manifest-sync.mjs'
 import { createChunkReplicationService } from './chunk-replication.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default bound (ms) `get()` waits for a key's manifest entry to appear locally before giving up -- see module doc comment, point 2. */
 const DEFAULT_MANIFEST_WAIT_MS = 3000
@@ -1104,7 +1105,7 @@ export class CloudStorage {
     // Since #577 a recipient checks the grants that have arrived first, so
     // this is for recipients with an earlier release.
     for (const delayMs of [0, 20, 150]) {
-      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, timerMs(delayMs)))
       if (!isGranted()) return
       try {
         await this.#manifestSyncApi.syncWith(pubKey, { missingOnly: delayMs > 0 })

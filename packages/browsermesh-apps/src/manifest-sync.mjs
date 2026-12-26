@@ -154,6 +154,7 @@ import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync
 import { LWWMap } from '@johnhenry/browsermesh-primitives'
 import { LIST_PAGE_BYTES, MAX_LINK_MESSAGE_BYTES } from './internal/link-limits.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route manifest-sync payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'manifest-sync'
@@ -514,7 +515,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       /** Wait for the answer to a page. `undefined` if none came in time. */
       async function answered(sent, ms) {
         let timer
-        const late = new Promise((resolve) => { timer = setTimeout(resolve, ms) })
+        const late = new Promise((resolve) => { timer = setTimeout(resolve, timerMs(ms)) })
         try { return await Promise.race([sent.done, late]) } finally { clearTimeout(timer) }
       }
 
@@ -640,7 +641,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
 
       function later(pubKey, target, ms) {
         if (closed || !(target.watched || target.wanted.size > 0) || targets.get(pubKey) !== target || target.timer) return
-        target.timer = setTimeout(() => { target.timer = null; broadcast(pubKey, target) }, ms)
+        target.timer = setTimeout(() => { target.timer = null; broadcast(pubKey, target) }, timerMs(ms))
         target.timer.unref?.()
       }
 

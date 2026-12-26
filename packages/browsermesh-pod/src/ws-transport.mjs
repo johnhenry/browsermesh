@@ -41,6 +41,8 @@
  * that names a pod therefore does not make it a recipient of broadcasts.
  */
 
+import { timerMs } from './internal/timer-ms.mjs'
+
 const DEFAULT_RECONNECT = { baseMs: 250, maxMs: 10000, maxAttempts: Infinity }
 
 /** The registration protocol this transport speaks when a signalling server offers it. */
@@ -486,7 +488,7 @@ export class WebSocketTransport {
             return
           }
           sendOpenRegister()
-        }, this.#challengeWaitMs)
+        }, timerMs(this.#challengeWaitMs))
       }
       // This connection was displaced by a newer one of the same pod: do not reconnect
       // (that would displace the other one in turn); tell the application, once.
@@ -611,7 +613,7 @@ export class WebSocketTransport {
       this.#connectAndRegister(kind).catch((err) => {
         this.#onLog(`[ws-transport] reconnect attempt failed (${kind}): ${err.message}`)
       })
-    }, delay)
+    }, timerMs(delay))
   }
 
   #clearTimer(state) {

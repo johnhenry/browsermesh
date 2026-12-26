@@ -28,6 +28,7 @@ try { wisp = await import('@johnhenry/wsh/wisp') } catch { wisp = undefined }
 
 import { isWispCore } from './wisp-core.mjs'
 import { createExchange } from './node-exchange.mjs'
+import { timerMs } from './internal/timer-ms.mjs'
 
 /** The shared Wisp core for `createMeshEgress({ wispCore })`, as `nodeDialer()` returns it; `undefined` when the installed wsh is older than 0.69.0. */
 export const wispCore = isWispCore(wisp) ? wisp : undefined
@@ -72,17 +73,17 @@ export function nodeDialer({ allowPrivate = [], deny = [], denyOwnAddresses = tr
   })
   return {
     async dial({ host, port, wide = false, signal, timeoutMs }) {
-      const result = await dialChecked(host, port, { ...policy(wide), timeoutMs, signal })
+      const result = await dialChecked(host, port, { ...policy(wide), timeoutMs: timerMs(timeoutMs), signal })
       // A destination that finished sending still accepts what the consumer has yet to send: half-close, not close.
       result.socket.allowHalfOpen = true
       return result
     },
     /** The UDP form's seam: a datagram socket `connect()`ed to the address that was checked (the kernel drops every datagram from any other source). */
     async dialUdp({ host, port, wide = false, signal, timeoutMs }) {
-      return dialUdpChecked(host, port, { ...policy(wide), timeoutMs, signal })
+      return dialUdpChecked(host, port, { ...policy(wide), timeoutMs: timerMs(timeoutMs), signal })
     },
     async resolve({ name, wide = false, signal, timeoutMs }) {
-      return resolveChecked(name, { ...policy(wide), family: 4, timeoutMs, signal })
+      return resolveChecked(name, { ...policy(wide), family: 4, timeoutMs: timerMs(timeoutMs), signal })
     },
     exchange: createExchange({ ca }),
     wispCore,
