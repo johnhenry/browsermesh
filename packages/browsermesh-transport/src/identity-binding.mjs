@@ -55,6 +55,8 @@ function fromBase64url(str) {
  * The DTLS fingerprints named in an SDP, normalised (`"<algorithm> <hex bytes
  * separated by ':'>"`, lower case) and sorted, without duplicates. A bundled
  * description names one; several are all kept so that none can be swapped.
+ * A description with a fingerprint line that cannot be read names none: what
+ * another reader makes of that line is not known here.
  *
  * @param {string} sdp
  * @returns {string[]}
@@ -62,9 +64,10 @@ function fromBase64url(str) {
 export function extractDtlsFingerprints(sdp) {
   if (typeof sdp !== 'string') return []
   const found = new Set()
-  for (const line of sdp.split(/\r?\n/)) {
+  for (const line of sdp.split(/\r\n|\r|\n/)) {
     const m = /^a=fingerprint:([A-Za-z0-9-]+)[ \t]+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2})*)[ \t]*$/.exec(line)
     if (m) found.add(`${m[1].toLowerCase()} ${m[2].toLowerCase()}`)
+    else if (/^\s*a\s*=\s*fingerprint/i.test(line)) return []
   }
   return [...found].sort()
 }

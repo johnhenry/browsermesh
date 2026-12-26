@@ -465,6 +465,12 @@ node.registry.grantCapabilities(peerPodId, ['mesh:link:connect']);
 await node.connectToPeer(otherPodId, { wsh: otherPodId });
 ```
 
+**Has the peer proven who it is?** A session says it as `identityProven`: `getSession()`, `listSessions()`, `sessionsFor()`, and the
+third argument of `onIncomingData((from, data, { identityProven }) => …)`. It is `true` for a wsh link and for a WebRTC connection of
+`createMeshNode()` whose peer has signed for it. It is `false` when only signalling names the peer (`webrtcAllowUnboundPeers`, or a bare
+transport passed to `adoptIncomingSession()`), and for a transport that does not say. If you have checked such a peer yourself, pass
+`{ identityProven: true }` to `adoptIncomingSession()`. It only informs: the node refuses nothing because of it.
+
 The node's own identity is the wsh identity. An inbound link becomes a
 `PeerNode` session under the pod id derived from the key wsh authenticated, so
 `fromPubKey` in `onIncomingData()` is that key and every service

@@ -163,6 +163,7 @@ describe('mesh nodes over a wsh link', () => {
     assert.equal(session.pubKey, bob.podId)
     await waitFor(() => bob.hasActiveSession(alice.podId), 4000, "bob's inbound session")
     assert.equal(bob.sessionsFor(alice.podId)[0].transport, 'wsh')
+    assert.equal(bob.sessionsFor(alice.podId)[0].identityProven, true)
   })
 
   it('connecting again to a peer already linked does not deliver its messages twice', async () => {

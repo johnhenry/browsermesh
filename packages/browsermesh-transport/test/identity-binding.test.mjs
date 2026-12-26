@@ -93,6 +93,7 @@ class FakePC {
     FakePC.applied++
     if (desc.type === 'offer') {
       const offerer = offerers.get(Number(/a=x-fake-offerer:(\d+)/.exec(desc.sdp)?.[1]))
+      if (this.offerer === offerer || this.peerPc === offerer) return // a renegotiation between the two: the channels stay
       this.offerer = offerer
       this.peerPc = offerer
       offerer.peerPc = this
@@ -103,7 +104,7 @@ class FakePC {
         this.channels.push(mine)
         this.ondatachannel?.({ channel: mine })
       }
-    } else {
+    } else if (this.channels.some((c) => c.readyState === 'connecting')) {
       queueMicrotask(() => {
         for (const c of this.channels) {
           c.readyState = 'open'
@@ -178,6 +179,11 @@ describe('identity binding: pure functions', () => {
     assert.deepEqual(extractDtlsFingerprints('v=0\na=fingerprint:sha-256 zz\n'), [])
     assert.deepEqual(extractDtlsFingerprints('no fingerprint here'), [])
     assert.deepEqual(extractDtlsFingerprints(undefined), [])
+    // One line that cannot be read, and the description names nothing: another reader may make something of it.
+    assert.deepEqual(extractDtlsFingerprints('a=fingerprint:sha-256 ab:cd\r\na=fingerprint:sha-256  ab-cd x\r\n'), [])
+    assert.deepEqual(extractDtlsFingerprints('a=fingerprint:sha-256 ab:cd\r\n a = Fingerprint:sha-256 ef:01\r\n'), [])
+    // Every line end counts as one.
+    assert.deepEqual(extractDtlsFingerprints('a=fingerprint:sha-256 ab:cd\ra=fingerprint:sha-256 ef:01\nv=0'), ['sha-256 ab:cd', 'sha-256 ef:01'])
   })
 
   it('fixed vector: transcript bytes', () => {
@@ -631,7 +637,8 @@ describe('signed session descriptions: WebRTCPeerConnection', () => {
       const answer = await b.handleOffer(offer)
       assert.deepEqual(Object.keys(answer).sort(), ['sdp', 'type'])
       const closedB = new Promise((resolve) => b.onStateChange((s) => s === 'closed' && resolve()))
-      await a.handleAnswer(answer)
+      // The mock opens the channels at once, so `a` may have refused and closed before this returns.
+      await a.handleAnswer(answer).catch((e) => assert.equal(e.message, 'Connection is closed'))
       await closedB
       assert.equal(b.bindingFailure, 'no-fingerprint')
       a.close(); b.close()
@@ -823,5 +830,277 @@ describe('signed descriptions and the certificate in use, together', () => {
       assert.equal(a.descriptionFailure, null)
       assert.ok(a.bindingFailure === 'certificate-mismatch' || b.bindingFailure === 'certificate-mismatch')
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// What is proven, is proven of one connection
+// ---------------------------------------------------------------------------
+
+describe('identity binding: a connection that changes', () => {
+  const turns = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)) }
+  const until = async (what) => {
+    for (const end = Date.now() + 10_000; !what(); await turns(1)) if (Date.now() > end) throw new Error(`never: ${what}`)
+  }
+  /** Long enough for a signature to be checked, for what must not happen. */
+  const aWhile = () => new Promise((r) => setTimeout(r, 60))
+  /** Two bound peers. `older` sends descriptions without a signature, as a transport before signed descriptions does. */
+  async function boundPair({ older = false, opts = {} } = {}) {
+    const p = await pair({ aOpts: opts, bOpts: opts, ...(older ? { tamperOffer: dropSignature, tamperAnswer: dropSignature } : {}) })
+    await Promise.all([p.when(p.a, 'connected'), p.when(p.b, 'connected')])
+    return p
+  }
+  /** Another endpoint, with a certificate of its own, that opens a control channel. */
+  async function another() {
+    const pc = new FakePC()
+    const channel = pc.createDataChannel('mesh')
+    const got = []
+    channel.onmessage = (e) => got.push(e.data)
+    return { pc, channel, got, offer: await pc.createOffer() }
+  }
+  const carries = async ({ a, b, events }) => {
+    const had = [events.msgA.length, events.msgB.length]
+    a.send({ to: 'b' }); b.send({ to: 'a' })
+    await turns()
+    assert.deepEqual([events.msgA.slice(had[0]), events.msgB.slice(had[1])], [[{ to: 'a' }], [{ to: 'b' }]])
+  }
+
+  for (const older of [false, true]) {
+    const who = older ? 'an older peer (unsigned descriptions)' : 'a peer that signs'
+    it(`${who}: a renegotiation offer with another certificate is refused, and the connection stays as it was`, async () => {
+      const p = await boundPair({ older })
+      for (const conn of [p.a, p.b]) {
+        const x = await another()
+        const applied = FakePC.applied
+        await assert.rejects(() => conn.handleOffer({ ...x.offer, renegotiation: true }), older ? /other-certificate/ : /unsigned/)
+        assert.equal(FakePC.applied, applied, 'it was not applied')
+        assert.equal(conn.descriptionFailure, older ? 'other-certificate' : 'unsigned')
+        assert.deepEqual([conn.bound, conn.state], [true, 'connected'])
+      }
+      await carries(p)
+      p.a.close(); p.b.close()
+    })
+
+    it(`${who}: a renegotiation from either side is answered and the connection stays bound`, async () => {
+      const p = await boundPair({ older })
+      const via = older ? dropSignature : (d) => d
+      for (const [from, to] of [[p.a, p.b], [p.b, p.a], [p.b, p.a], [p.a, p.b]]) {
+        const offer = await from.reconnect({ force: true })
+        const answer = await to.handleOffer({ ...via(offer), renegotiation: true })
+        assert.equal(answer.renegotiation, true)
+        await from.handleAnswer(via(answer))
+        assert.deepEqual([p.a.bound, p.b.bound], [true, true])
+        await carries(p)
+      }
+      p.a.close(); p.b.close()
+    })
+
+    it(`${who}: the answer to a renegotiation is held to the same rule`, async () => {
+      const p = await boundPair({ older })
+      const via = older ? dropSignature : (d) => d
+      for (const [from, to] of [[p.a, p.b], [p.b, p.a]]) {
+        const offer = await from.reconnect({ force: true })
+        const other = await (await another()).pc.createAnswer()
+        const applied = FakePC.applied
+        await assert.rejects(() => from.handleAnswer(other), older ? /other-certificate/ : /unsigned/)
+        assert.equal(FakePC.applied, applied)
+        await from.handleAnswer(via(await to.handleOffer({ ...via(offer), renegotiation: true })))
+        await carries(p)
+      }
+      p.a.close(); p.b.close()
+    })
+  }
+
+  it('a signed offer the peer made for an earlier connection is no renegotiation of this one', async () => {
+    const ida = await PodIdentity.generate()
+    const idb = await PodIdentity.generate()
+    const earlier = await new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida }).createOffer()
+    const p = await pair({ aId: ida, bId: idb })
+    await Promise.all([p.when(p.a, 'connected'), p.when(p.b, 'connected')])
+    await assert.rejects(() => p.b.handleOffer({ ...earlier, renegotiation: true }), /other-certificate/)
+    assert.equal(p.b.descriptionVerified, true, 'the signature is fine; the certificate is not that of this connection')
+    await carries(p)
+    p.a.close(); p.b.close()
+  })
+
+  it('a renegotiation offer before the peer has described itself is refused', async () => {
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const a = new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+    await a.createOffer()
+    await assert.rejects(async () => a.handleOffer({ ...(await another()).offer, renegotiation: true }), /no existing connection/)
+    a.close()
+  })
+
+  it('once a signed description of the peer has verified, a fresh offer without a signature is refused too', async () => {
+    const p = await boundPair()
+    await assert.rejects(async () => p.b.handleOffer((await another()).offer), /unsigned/)
+    await carries(p)
+    p.a.close(); p.b.close()
+  })
+
+  it('a peer that starts over (a page loaded again) sends a fresh offer with a new certificate, and is proven again', async () => {
+    for (const older of [false, true]) {
+      const p = await boundPair({ older })
+      const again = new WebRTCPeerConnection({ localPodId: p.ida.podId, remotePodId: p.idb.podId, iceServers: [], identity: p.ida })
+      const via = older ? dropSignature : (d) => d
+      const answer = await p.b.handleOffer(via(await again.createOffer()))
+      assert.equal(answer.renegotiation, undefined)
+      assert.equal(p.b.bound, false, 'nothing is proven of the new connection yet')
+      assert.throws(() => p.b.send({ early: true }), /not verified/)
+      await again.handleAnswer(via(answer))
+      await until(() => again.isOpen && p.b.isOpen)
+      assert.deepEqual([again.bound, p.b.bound], [true, true])
+      again.send({ hello: 'again' })
+      await turns()
+      assert.deepEqual(p.events.msgB, [{ hello: 'again' }])
+      again.close(); p.a.close(); p.b.close()
+    }
+  })
+
+  // An offer that takes over while the check of the connection before it still runs. `stage` is what the check waits for.
+  for (const stage of ['the signature of the proof', 'the certificate in use']) {
+    it(`a check that waits for ${stage} says nothing about the connection that took over meanwhile`, async () => {
+      const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+      const { verify } = crypto.subtle
+      let release
+      const gate = new Promise((resolve) => { release = resolve })
+      const a = new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+      const b = new WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+      const got = []
+      b.onMessage((m) => got.push(m))
+      try {
+        const certificate = stage === 'the certificate in use'
+        if (certificate) FakePC.exposure = 'stats'
+        const offer = await a.createOffer()
+        if (certificate) FakePC.gateNext = gate
+        const answer = await b.handleOffer(dropSignature(offer))
+        FakePC.gateNext = null
+        let waiting = 0
+        // Both sides check a proof at once; both wait here, and only b matters.
+        if (!certificate) crypto.subtle.verify = async function (...args) { waiting++; await gate; return verify.apply(this, args) }
+        await a.handleAnswer(dropSignature(answer))
+        if (certificate) await until(() => a.bound).then(aWhile)
+        else await until(() => waiting === 2)
+        assert.equal(b.bound, false)
+
+        const x = await another()
+        const taken = await b.handleOffer(x.offer)
+        FakePC.exposure = 'none'
+        await x.pc.setRemoteDescription(taken)
+        await turns()
+        x.channel.send(JSON.stringify({ from: 'another' }))
+        release()
+        await aWhile()
+        assert.equal(b.bound, false)
+        assert.notEqual(b.state, 'connected')
+        assert.equal(b.bindingFailure, null, 'and it does not fail for the one before it either')
+        x.channel.send(JSON.stringify({ from: 'another' }))
+        await turns()
+        assert.deepEqual(got, [])
+      } finally {
+        crypto.subtle.verify = verify
+        FakePC.exposure = 'none'
+        FakePC.gateNext = null
+        release()
+        a.close(); b.close()
+      }
+    })
+  }
+
+  it('what comes in on a connection this side has replaced with an offer of its own is not delivered', async () => {
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const a = new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+    const b = new WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+    const got = []
+    b.onMessage((m) => got.push(m))
+    const x = await another()
+    await x.pc.setRemoteDescription(await b.handleOffer(x.offer))
+    await turns()
+    await b.handleAnswer(await a.handleOffer(await b.createOffer()))
+    await until(() => a.bound && b.bound)
+    x.channel.send(JSON.stringify({ from: 'another' }))
+    a.send({ from: 'a' })
+    await turns()
+    assert.deepEqual(got, [{ from: 'a' }])
+    a.close(); b.close()
+  })
+
+  it('an offer that is replaced by a newer one while it is being answered rejects, and says so', async () => {
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const mk = () => new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+    const [first, second] = [mk(), mk()]
+    const b = new WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+    const [one, two] = [await first.createOffer(), await second.createOffer()]
+    const { createAnswer } = FakePC.prototype
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    let calls = 0
+    FakePC.prototype.createAnswer = async function () { if (++calls === 1) await gate; return createAnswer.call(this) }
+    try {
+      const slow = b.handleOffer(one)
+      slow.catch(() => {})
+      while (!calls) await turns(1)
+      const answer = await b.handleOffer(two)
+      release()
+      await assert.rejects(slow, (e) => e.superseded === true)
+      await second.handleAnswer(answer)
+      await until(() => second.isOpen && b.isOpen)
+    } finally {
+      FakePC.prototype.createAnswer = createAnswer
+      release()
+      first.close(); second.close(); b.close()
+    }
+  })
+
+  for (const waits of ['setRemoteDescription', 'createAnswer', 'setLocalDescription', 'addIceCandidate']) {
+    it(`the same in a browser, where ${waits}() never settles once its connection is closed`, async () => {
+      const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+      const mk = () => new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+      const [first, second] = [mk(), mk()]
+      const b = new WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+      const [one, two] = [await first.createOffer(), await second.createOffer()]
+      const real = FakePC.prototype[waits]
+      let calls = 0
+      FakePC.prototype[waits] = function (...args) { return ++calls === 1 ? new Promise(() => {}) : real?.apply(this, args) }
+      try {
+        const slow = b.handleOffer(one)
+        slow.catch(() => {})
+        if (waits === 'addIceCandidate') b.addIceCandidate({ candidate: 'candidate:1', sdpMid: '0' }) // held until the offer is applied
+        await until(() => calls)
+        const answer = await b.handleOffer(two)
+        await assert.rejects(slow, (e) => e.superseded === true)
+        await second.handleAnswer(answer)
+        await until(() => second.isOpen && b.isOpen)
+
+        // and when it is closed instead
+        calls = 0
+        const third = new WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+        const closed = third.handleOffer(one)
+        closed.catch(() => {})
+        if (waits === 'addIceCandidate') third.addIceCandidate({ candidate: 'candidate:1', sdpMid: '0' })
+        await until(() => calls)
+        third.close()
+        await assert.rejects(closed, /Connection is closed/)
+      } finally {
+        if (real) FakePC.prototype[waits] = real
+        else delete FakePC.prototype[waits]
+        first.close(); second.close(); b.close()
+      }
+    })
+  }
+
+  it('requirePeerBinding: false: what replaces a proven connection has to be proven too', async () => {
+    const p = await boundPair({ older: true, opts: { requirePeerBinding: false, bindingTimeoutMs: 100 } })
+    await until(() => p.a.bound && p.b.bound) // 'connected' does not wait for the proof with this option
+    const x = await another()
+    await x.pc.setRemoteDescription(await p.b.handleOffer(x.offer))
+    await turns()
+    x.channel.send(JSON.stringify({ from: 'another' }))
+    await turns()
+    assert.deepEqual([p.b.bound, p.b.isOpen, p.events.msgB], [false, false, []])
+    assert.throws(() => p.b.send({ to: 'another' }), /not verified/)
+    await until(() => p.b.state === 'closed')
+    assert.equal(p.b.bindingFailure, 'timeout')
+    p.a.close()
   })
 })
