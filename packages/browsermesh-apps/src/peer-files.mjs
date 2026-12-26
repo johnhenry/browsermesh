@@ -87,6 +87,7 @@
 
 import { remoteErrorText } from './internal/remote-error.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
+import { sendAnswer } from './internal/send-answer.mjs'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -632,7 +633,11 @@ export function createFileShareService({
         ctx.emit('file-share:request-served', { from: fromPubKey, action: response.action, success: response.success })
 
         try {
-          await ctx.sendTo(fromPubKey, responseEnvelopeType, response)
+          await sendAnswer(
+            (message) => ctx.sendTo(fromPubKey, responseEnvelopeType, message),
+            response,
+            (error) => ({ requestId: response.requestId, action: response.action, success: false, error }),
+          )
         } catch (err) {
           log('file-share:response-send-failed', { to: fromPubKey, requestId: response.requestId, error: err?.message || String(err) })
         }

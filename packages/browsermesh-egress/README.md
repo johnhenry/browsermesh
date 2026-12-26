@@ -664,7 +664,11 @@ const WispSocket = wispWebSocketClass(link)       // for a Wisp client that only
   closed `0x47`, and a session with no stream for as long ends `idle`), and `maxWispSessionsPerConsumer` sessions per consumer.
 - **Backpressure** is Wisp's CONTINUE per stream (a stream may send `wispBufferFrames` frames before the next CONTINUE, and one
   that sends more than it was granted is closed `0x49`; what is granted and not yet written is at most twice that) plus the egress stream's own credit: a page that stops reading pauses the
-  destinations, and a destination that stops reading stops the CONTINUEs.
+  destinations, and a destination that stops reading stops the CONTINUEs. A session whose `maxWispQueuedBytes` are full of data
+  for stuck destinations goes on for the others, and still opens and closes streams, so closing the stuck ones frees it. It holds
+  up to half of `maxWispQueuedBytes` more meanwhile. When that is full as well, it reads nothing until a destination takes data or
+  a stream ends (with 16 KB frames and the defaults: 25 destinations that take nothing). A limit below twice
+  `maxWispFrameBytes` has no second part.
 - **The kill switch**: `provider.wisp.kill()` ends every session (`killed`) and refuses new ones `not-offered`; the other forms
   keep serving. `stop()`, a revoked opt-in (`revoked`) and the indicator's stop end sessions too; a revoked TCP grant closes only
   the streams it admitted. `provider.wisp.counters()` and `stats().wisp` count sessions, streams, bytes, refusals and ends.
@@ -831,7 +835,7 @@ all has been heard from it, no answer to a ping, no ping of its own and no messa
 | `maxWispSessionsPerConsumer` | 2 | open Wisp sessions of one consumer | `budget-exceeded` (`wisp-sessions-per-consumer`) |
 | `wispBufferFrames` | 64 | frames a Wisp stream may send before a CONTINUE (the most one CONTINUE grants; at most twice that is on the way or waiting). More is faster for uploads over a link with a long delay, but then fewer destinations that stop taking data fill `maxWispQueuedBytes` | a stream that sends more than it was granted is closed `0x49` |
 | `maxWispFrameBytes` | 65536 | one Wisp frame on the egress stream | the session ends `bad-frame` |
-| `maxWispQueuedBytes` | 16 MiB | bytes from the consumer that one Wisp session holds for destinations that are not taking them | the session stops reading the consumer until half has gone |
+| `maxWispQueuedBytes` | 16 MiB | bytes from the consumer that one Wisp session holds for destinations that are not taking them, and up to half as much again while that is full | only destinations with nothing waiting get data, until half has gone; when the second half is full too, the session stops reading the consumer |
 <!-- defaults-table:end -->
 
 Also `meterIntervalMs` (60000), `maxBadRequests` (8: malformed requests and refused streams of one channel before the

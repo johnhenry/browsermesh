@@ -33,7 +33,7 @@ export function framedStreamTransport({ down, up, client, maxMessageBytes = 6553
         if (done) { if (reader.pending() > 0) closeOnce({ reason: 'bad-frame' }); else closeOnce({ reason: 'consumer-left' }); return }
         let frames
         try { frames = reader.push(value) } catch { closeOnce({ reason: 'bad-frame' }); return }
-        for (const f of frames) { if (closed) return; fire('message', f) }
+        for (const f of frames) { if (paused) await paused.promise; if (closed) return; fire('message', f) }
       }
     } catch (e) {
       closeOnce({ reason: ['stream-abuse', 'stream-violation', 'stream-too-large'].includes(e?.reason) ? 'stream-abuse' : 'consumer-left' })

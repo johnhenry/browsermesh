@@ -1484,7 +1484,10 @@ since ordinary HTTP URL hostname handling can lowercase them.
 This is bounded, buffered RPC rather than a streaming HTTP tunnel. The default
 body cap is 1 MiB; `maxBodyBytes` can narrow the fetch adapter's upload cap and
 the RPC service's request/response cap. Transport message-size limits still
-apply. Large file transfer needs chunking or a streaming transport.
+apply: 262,144 bytes for a whole message over WebRTC, so about 190,000 bytes in
+a binary body. A request over the limit rejects. When the answer is over it, the
+caller gets status 500 with the body `{ error: 'the answer could not be sent: ...' }`;
+the handler has run. Large file transfer needs chunking or a streaming transport.
 
 `createMeshRpcService()` accepts `maxInflight` (64), `maxIncoming` (64),
 `maxIncomingPerPeer` (8), `maxBodyBytes` (1 MiB), and `requestTimeoutMs`

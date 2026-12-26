@@ -153,6 +153,7 @@ import { FederatedCompute } from './peer-compute.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
+import { sendAnswer } from './internal/send-answer.mjs'
 
 /** Shared envelope `type` for both compute request/response directions (tagged by `kind`), mirroring `mesh-verification.mjs`'s `'mesh-verification'` shape. */
 const DEFAULT_COMPUTE_ENVELOPE_TYPE = 'mesh-compute'
@@ -307,7 +308,11 @@ export function createComputeService({
         }
 
         try {
-          await ctx.sendTo(fromPubKey, envelopeType, response)
+          await sendAnswer(
+            (message) => ctx.sendTo(fromPubKey, envelopeType, message),
+            response,
+            (error) => ({ kind: 'compute-response', requestId, error }),
+          )
           ctx.emit('compute:chunk-served', { from: fromPubKey, requestId, ok: !response.error })
         } catch (err) {
           log('mesh-compute:response-send-failed', { to: fromPubKey, requestId, error: err?.message || String(err) })

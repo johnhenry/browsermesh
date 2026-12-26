@@ -20,7 +20,7 @@ export const MAX_HELD_MESSAGES = 64
  * @param {(from: string) => void} [onDrop] - A message was dropped, see below.
  * @returns {(from: string, handle: () => void) => void} Calls `handle` at once if nothing is pending and no earlier message of
  *   `from` waits. When more than `MAX_HELD_MESSAGES` would wait, the oldest is dropped, so nothing overtakes: senders of lists
- *   and data send again what is not confirmed, and a newer `MeshKv` message has everything that an older one had.
+ *   and data send again what is not confirmed, and `MeshKv` sends its whole store again after every change.
  */
 export function afterGrants(grantsPending, onDrop) {
   /** @type {Map<string, Array<{pending: Promise<void>|null, handle: () => void}>>} */

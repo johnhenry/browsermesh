@@ -10,6 +10,7 @@
 import { encodeBody, decodeBody } from './internal/rpc-body.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
+import { sendAnswer } from './internal/send-answer.mjs'
 
 const DEFAULT_ENVELOPE_TYPE = 'mesh-rpc'
 const DEFAULT_REQUEST_TIMEOUT_MS = 10000
@@ -95,7 +96,11 @@ export function createMeshRpcService({
           let encoded
           try { encoded = encodeBody(result.body, maxBodyBytes) }
           catch { encoded = { body: { error: 'invalid or oversized RPC response' } }; status = 500 }
-          await send(from, { kind: 'rpc-response', requestId: msg.requestId, status, headers: result.headers || {}, ...encoded })
+          await sendAnswer(
+            message => send(from, { kind: 'rpc-response', requestId: msg.requestId, ...message }),
+            { status, headers: result.headers || {}, ...encoded },
+            error => ({ status: 500, headers: {}, body: { error } }),
+          )
           ctx.emit('mesh-rpc:request-served', { from, method: msg.method, path: msg.path, status })
         } finally {
           clearTimeout(timer)
