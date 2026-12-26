@@ -239,6 +239,16 @@ const EXTRA_CHANNEL_NAME = /^[A-Za-z0-9._-]{1,64}$/
 // ---------------------------------------------------------------------------
 
 /**
+ * Whether a candidate names an ICE generation (`ufrag`) that this description does not have. One that names
+ * none (older browsers) may be of any. The description can have more than one: each m-line has its own.
+ */
+function isOfOtherGeneration(candidate, sdp) {
+  const line = candidate?.candidate
+  const ufrag = candidate?.usernameFragment ?? (typeof line === 'string' ? / ufrag (\S+)/.exec(line)?.[1] : undefined)
+  return typeof ufrag === 'string' && ufrag !== '' && !sdp.split(/\r?\n/).includes(`a=ice-ufrag:${ufrag}`)
+}
+
+/**
  * Manages a single WebRTC peer connection with a DataChannel.
  *
  * Lifecycle:
@@ -728,8 +738,13 @@ export class WebRTCPeerConnection {
     // node-datachannel's polyfill returns a truthy `{ sdp: '' }`, so that
     // test silently never fires there -- measured, after writing it that way
     // first. Checking the sdp works on both.
-    const remote = this.#pc.remoteDescription
-    if (!remote || !remote.sdp) {
+    //
+    // A renegotiation has the same race: an ICE restart starts a new
+    // generation, and its candidates can overtake its description. Firefox
+    // refuses them until it has the description, and sometimes fails the
+    // connection then (tests/browser/webrtc-binding.spec.mjs).
+    const sdp = this.#pc.remoteDescription?.sdp
+    if (!sdp || isOfOtherGeneration(candidate, sdp)) {
       if (this.#pendingRemoteCandidates.length >= MAX_PENDING_REMOTE_CANDIDATES) {
         // Bounded: a peer that floods candidates before answering must not be
         // able to grow this without limit.
@@ -737,7 +752,10 @@ export class WebRTCPeerConnection {
           `Dropped an early ICE candidate from ${this.#remotePodId}: ` +
           `already holding ${MAX_PENDING_REMOTE_CANDIDATES}`,
         )
-        return Promise.resolve(false)
+        // On a connection that has a description, the oldest may be of an
+        // offer that never came: they must not keep out those of the next.
+        if (!sdp) return Promise.resolve(false)
+        this.#pendingRemoteCandidates.shift()
       }
       this.#pendingRemoteCandidates.push(candidate)
       return Promise.resolve(true)
@@ -1222,25 +1240,29 @@ export class WebRTCPeerConnection {
   }
 
   /**
-   * Apply the candidates held while there was no remote description.
+   * Apply the candidates held while their remote description was not there,
+   * and go on holding those of another one. All at once and in order: one that
+   * arrives now must not come between them.
    *
    * Failures are logged and dropped exactly as on the live path -- ICE tries
    * many candidates and keeps the ones that work.
    */
   async #flushPendingCandidates() {
     if (this.#pendingRemoteCandidates.length === 0) return
-    const held = this.#pendingRemoteCandidates
-    this.#pendingRemoteCandidates = []
     const pc = this.#pc
+    const sdp = pc?.remoteDescription?.sdp ?? ''
+    const isOther = (candidate) => isOfOtherGeneration(candidate, sdp)
+    const held = this.#pendingRemoteCandidates.filter((candidate) => !isOther(candidate))
+    this.#pendingRemoteCandidates = this.#pendingRemoteCandidates.filter(isOther)
+    if (held.length === 0) return
     this.#log(`Applying ${held.length} ICE candidate(s) held for ${this.#remotePodId}`)
-    for (const candidate of held) {
-      if (!pc || this.#pc !== pc) return
+    await Promise.all(held.map(async (candidate) => {
       try {
         await this.#step(pc, () => pc.addIceCandidate(candidate))
       } catch (err) {
         this.#log(`Ignored held ICE candidate from ${this.#remotePodId}: ${err?.message || err}`)
       }
-    }
+    }))
   }
 
   #setState(next) {
