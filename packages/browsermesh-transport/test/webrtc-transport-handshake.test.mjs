@@ -366,15 +366,14 @@ describe('WebRTCTransport: a handshake step that fails (#552)', () => {
     } finally { mock.timers.reset() }
   })
 
-  it('the side that answers: the error says whether the answer was sent (#664)', async () => {
-    for (const answerSent of [true, false]) {
+  it('the side that answers: the error has the code before its answer is sent, and after that (#664)', async () => {
+    for (const afterAnswer of [true, false]) {
       const { bob, pcs } = pair()
       const accepting = bob.handleOffer(offer)
       accepting.catch(() => {})
-      if (answerSent) await settle()
+      if (afterAnswer) await settle()
       pcs.bob.become('closed')
-      const { code, answerSent: sent } = await outcome(accepting)
-      assert.deepEqual([code, sent], ['WEBRTC_CLOSED_EARLY', answerSent])
+      assert.equal((await outcome(accepting)).code, 'WEBRTC_CLOSED_EARLY')
     }
   })
 

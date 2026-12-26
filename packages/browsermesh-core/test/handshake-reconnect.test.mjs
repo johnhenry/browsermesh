@@ -42,7 +42,7 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
       this.link = {}
       return new Promise((resolve, reject) => {
         this.abort = reject
-        run(() => { this.state = 'connected'; resolve() })
+        run(() => { if (this.state !== 'closed') { this.state = 'connected'; resolve() } })
       })
     }
     connect() {
@@ -62,6 +62,10 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
             return
           }
           clearTimeout(timer)
+          if (answer.closed?.()) { // nobody is there: ICE gives up after a while
+            this.timer = setTimeout(() => { this.abort(new Error('failed')); this.over(false) }, 20_000)
+            return
+          }
           answer.accept?.()
           opened()
         }
@@ -72,7 +76,7 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
     }
     handleOffer(offer) {
       return this.#handshake((opened) => {
-        deliver(this.me, this.other, 'answer', { answer: { type: 'answer', to: offer.sdp, accept: opened } })
+        deliver(this.me, this.other, 'answer', { answer: { type: 'answer', to: offer.sdp, accept: opened, closed: () => this.state === 'closed' } })
       })
     }
     async close() { this.over(true) }
@@ -804,7 +808,7 @@ describe('HandshakeCoordinator: the first answer belongs to another offer (#574)
 describe('HandshakeCoordinator: a new connection closes by itself (#570)', () => {
   const early = (t) => { t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY' })); t.over(false) }
   /** The first `times` connections do not open, and close on `sides` when the answer is there. */
-  async function dialled(dialler, sides, { times = 1, code, lostOffer } = {}, dialOpts = {}) {
+  async function dialled(dialler, sides, { times = 1, code, lostOffer, saysSo = true } = {}, dialOpts = {}) {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     let n = 0
     const w = world({ drop: (kind, nth) => {
@@ -819,6 +823,7 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
       })
       return true
     } })
+    if (!saysSo) w.hi.signalingClient.sendOfferFailed = undefined
     let result = null
     w[dialler].coord.connectToPeer(dialler === 'lo' ? HI : LO, dialOpts).then((session) => { result = { session } }, (error) => { result = { error } })
     await flush()
@@ -853,8 +858,8 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
     })
   }
 
-  it('hi dials, and only hi notices: lo gives the attempt 3 s, offers again, and the dial connects', async () => {
-    const { w, run, result } = await dialled('hi', ['hi'])
+  it('hi dials, and only hi notices, but does not say so (an earlier release): lo gives the attempt 3 s, offers again, and the dial connects', async () => {
+    const { w, run, result } = await dialled('hi', ['hi'], { saysSo: false })
     await run(2950)
     assert.deepEqual([w.lo.made.length, result()], [1, null])
     await run(1000)
@@ -862,19 +867,19 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
     assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
   })
 
-  /** The first `times` connections of hi close before the answer is sent; with `both`, those of lo too. */
-  async function closedBeforeAnswer(diallers, { times = 1, both = false, answerSent = false } = {}) {
+  /** The first `times` connections of hi close before the answer is sent, or just after it; with `both`, those of lo too. */
+  async function closedEarly(diallers, { times = 1, both = false, afterAnswer = false } = {}) {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     let n = 0
     const w = world({ drop: (kind) => {
       if (kind !== 'answer' || ++n > times) return false
       queueMicrotask(() => {
         const t = w.hi.live()[0]
-        t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY', answerSent }))
+        t.abort(Object.assign(new Error('closed'), { code: 'WEBRTC_CLOSED_EARLY' }))
         t.over(false)
         if (both) w.lo.live()[0].over(false)
       })
-      return true
+      return !afterAnswer
     } })
     const results = diallers.map((dialler) => {
       const r = {}
@@ -888,7 +893,7 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
 
   for (const diallers of [['lo'], ['hi'], ['lo', 'hi'], ['hi', 'lo'], ['hi', 'hi']]) {
     it(`${diallers.join(' and ')} dial, and hi closes before its answer is sent: lo offers again, and it connects (#662, #664)`, async () => {
-      const { w, run, results } = await closedBeforeAnswer(diallers)
+      const { w, run, results } = await closedEarly(diallers)
       await run(1000)
       for (const { session } of results) assert.equal(session?.transport.state, 'connected')
       await run(10_000)
@@ -898,7 +903,7 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
 
     it(`${diallers.join(' and ')} dial, and it happens every time: the dial fails soon, and nothing stays open`, async () => {
       for (const both of [false, true]) {
-        const { w, run, results } = await closedBeforeAnswer(diallers, { times: Infinity, both })
+        const { w, run, results } = await closedEarly(diallers, { times: Infinity, both })
         await run(5000)
         for (const { error } of results) assert.ok(error)
         const offers = w.lo.made.length
@@ -911,7 +916,7 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
   }
 
   it('hi dials again after two failures: it gets an offer once lo has given up, and lo does not offer without a pause', async () => {
-    const { w, run, results } = await closedBeforeAnswer(['lo'], { times: 2 })
+    const { w, run, results } = await closedEarly(['lo'], { times: 2 })
     await run(500)
     let session = null
     w.hi.coord.connectToPeer(LO, { timeout: 15_000 }).then((s) => { session = s }, () => {})
@@ -923,22 +928,41 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
     assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [3, 1, 1])
 
     mock.timers.reset()
-    const flood = await closedBeforeAnswer([], { times: Infinity })
+    const flood = await closedEarly([], { times: Infinity })
     for (let i = 0; i < 600; i++) { flood.w.hi.signalingClient.requestOffer(LO); await flood.run(50) }
     assert.ok(flood.w.lo.made.length <= 24, `${flood.w.lo.made.length} offers in 30 s`)
   })
 
-  it('hi says nothing when its answer was sent, or its transport does not say: lo may have closed on purpose', async () => {
-    for (const answerSent of [true, null]) {
-      const { run, said } = await closedBeforeAnswer(['lo'], { answerSent })
-      await run(5000)
-      assert.equal(said(), 0)
-      mock.timers.reset()
-    }
+  for (const diallers of [['lo'], ['hi'], ['lo', 'hi']]) {
+    it(`${diallers.join(' and ')} dial, and hi closes just after its answer was sent: lo offers again at once, and it connects`, async () => {
+      const { w, run, results } = await closedEarly(diallers, { afterAnswer: true })
+      await run(1000)
+      for (const { session } of results) assert.equal(session?.transport.state, 'connected')
+      await run(30_000)
+      assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 1, 1])
+    })
+  }
+
+  it('it happens every time just after the answer: the dial fails soon, and nothing stays open', async () => {
+    const { w, run, results } = await closedEarly(['lo'], { times: Infinity, afterAnswer: true })
+    await run(4000)
+    assert.ok(results[0].error)
+    await run(60_000)
+    assert.deepEqual([w.lo.made.length, w.lo.live().length, w.hi.live().length], [2, 0, 0])
+  })
+
+  it('lo closes on purpose, and the connection of hi ends with it: lo does not offer again', async () => {
+    const { w, run, results } = await closedEarly(['lo'], { times: 0 })
+    await run(100)
+    const ufrag = w.lo.made[0].offeredIceUfrag
+    await results[0].session.transport.close()
+    w.hi.signalingClient.sendOfferFailed(LO, ufrag)
+    await run(10_000)
+    assert.equal(w.lo.made.length, 1)
   })
 
   it('word of an earlier offer, of none, or after the answer changes nothing', async () => {
-    const { w, results } = await closedBeforeAnswer(['lo'])
+    const { w, results } = await closedEarly(['lo'])
     const say = (ufrag) => w.hi.signalingClient.sendOfferFailed(LO, ufrag)
     for (let i = 0; i < 3; i++) { say('u1'); say(undefined); say('u9') }
     await flush()
