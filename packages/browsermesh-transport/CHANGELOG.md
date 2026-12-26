@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.3
+
+### Patch Changes
+
+- eb1f9e3: `CrossOriginHandshake.initiate()` takes the origin as a URL too, for example `https://a.test/`. Before, the slash at the end made it time out, although the other side had answered. Something that names no one origin (`'*'`, `'null'`, `'a.test'`) now gives an error at once instead of a timeout. `registerPeer()` does both since 0.15.0.
+- 4556b24: A time in milliseconds that is longer than a timer can wait (2147483647 ms, about 24.8 days) no longer takes effect at once.
+
+  Timeouts, grace times, idle limits, retry delays and intervals such as `stop({ graceMs })`, `requestTimeoutMs`, `connectTimeoutMs` and `idleMs` were given to `setTimeout()` as they are, and a timer that is too long fires after 1 ms. They now wait as long as a timer can. Options that take `Infinity` work with it where they fired at once before; options that refuse it still do.
+
 ## 0.15.2
 
 ### Patch Changes

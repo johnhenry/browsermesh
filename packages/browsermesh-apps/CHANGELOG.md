@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.33.0
+
+### Minor Changes
+
+- d3db040: `CloudStorage`: new option `replicaCatchUp` (off by default). With `true`, a designated replica is sent later the data of objects that it missed, because it was away, the link broke, or it was designated after they were stored. Before, it got the list of objects and never their data, unless the objects were stored again.
+
+  - It is sent when the replica connects, when it is designated, and again after a failure (after 1 s, then 2 s and so on, at most 5 minutes apart).
+  - The replica is asked first which chunks it has, with the message that `get()` uses already. Only the others are sent, in the same lane and with the same limit as those of `put()`.
+  - A replica may not take the list right after it connects, for example because its grants are still on the way. The run is then repeated as soon as the replica takes the list.
+  - `cloud-storage:replicated` tells when the replica has an object.
+  - `createChunkReplicationService()` has the option `catchUp` and its API `catchUp(pubKey)`; `createManifestSyncService()` emits `manifest-sync:peer-restarted` and `manifest-sync:peer-confirms`.
+
+### Patch Changes
+
+- e40676e: `CloudStorage`: what a granted peer changes reaches the peer that granted it.
+
+  A `put()` or `delete()` was sent only to the peers that the store itself had granted access. A peer that was granted `write` has usually granted nobody anything, so the owner's list never showed its new objects and kept the ones it had deleted. Now it sends its own changes to the bucket's admins that hold `read`, as soon as it has received its grant, also those made while an admin was away. The messages are the ones used so far, and an admin with an earlier release takes them.
+
+  An entry of the list that a peer refuses is now tried again while the store is open, at most 30 s apart, as the peer may not know of the grant yet. Until it accepts one, it is asked with one small entry.
+
+  Clocks that differ: a `put()` or `delete()` now takes a later time than the entry that it replaces, also when that one came from a peer whose clock is ahead. Before, it returned `stored: true` and had no effect. An entry that is more than ten years ahead of the receiver's clock is not taken over until it is within that limit: it waits in memory, `manifest-sync:write-rejected` tells of it with the reason `timestamp-too-far-ahead`, and it is not sent again and again.
+
+- 4556b24: A time in milliseconds that is longer than a timer can wait (2147483647 ms, about 24.8 days) no longer takes effect at once.
+
+  Timeouts, grace times, idle limits, retry delays and intervals such as `stop({ graceMs })`, `requestTimeoutMs`, `connectTimeoutMs` and `idleMs` were given to `setTimeout()` as they are, and a timer that is too long fires after 1 ms. They now wait as long as a timer can. Options that take `Infinity` work with it where they fired at once before; options that refuse it still do.
+
+- 2b0eb61: A page that hosts a realm (`createMeshNode({ realm })`) ends the channel of a renewal itself. It used `setImmediate()`, which only Node has: the grant was renewed, but the channel stayed open until the member closed it.
+
 ## 0.32.2
 
 ### Patch Changes
