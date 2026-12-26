@@ -1744,6 +1744,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           return
         }
         queue.bytes += bytes
+        if (page !== null) admins.pageCame(fromPubKey)
         const merge = queue.tail = queue.tail.then(() => receive(fromPubKey, data, page)).catch((err) => {
           log('grant-log-service:merge-error', { from: fromPubKey, resource, error: err?.message || String(err) })
           if (knownPeers().has(fromPubKey)) answer(fromPubKey, page, false)
@@ -1772,7 +1773,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         }
         if (grantLog.newsSeq > before) tellAll()
         if (!wasAdmin) for (const pubKey of adminNodes()) admins.tell(pubKey)
-        if (page === null || page.i === page.n - 1) admins.merged()
+        admins.merged(from, page === null || page.i === page.n - 1)
       }
 
       /** @param {boolean|null} taken - See `GrantLog.mergeFrom()`. */

@@ -38,6 +38,7 @@ function createLinks({ drop } = {}) {
   const nodes = new Map()
   const down = new Set()
   const busyUntil = new Map()
+  const inbox = new Map()
   const pair = (a, b) => [a, b].sort().join()
   const links = {
     bytes: 0,
@@ -70,8 +71,12 @@ function createLinks({ drop } = {}) {
           const queue = links.download.has(to) ? to : link
           const at = Math.max(busyUntil.get(queue) ?? 0, performance.now()) + size / (links.download.get(to) ?? BYTES_PER_MS)
           busyUntil.set(queue, at)
+          // In the order in which it was sent.
+          if (!inbox.has(queue)) inbox.set(queue, [])
+          inbox.get(queue).push([podId, copy])
           setTimeout(() => {
-            if (!down.has(pair(podId, to))) for (const cb of nodes.get(to).listeners) cb(podId, copy)
+            const [from, message] = inbox.get(queue).shift()
+            if (!down.has(pair(from, to))) for (const cb of nodes.get(to).listeners) cb(from, message)
           }, Math.max(0, at + DELAY_MS - performance.now()))
         },
       }
@@ -99,8 +104,11 @@ function createLinks({ drop } = {}) {
   return links
 }
 
-/** `count` admins; the first one made the log, with `records` grants more. All are connected, and have the log. */
-async function createAdmins(t, count, { records = 0, ...opts } = {}) {
+/**
+ * `count` admins; the first one made the log, with `records` grants more. All are connected, and have the log.
+ * `atOnce`: they are made admins at the same moment, with this download rate.
+ */
+async function createAdmins(t, count, { records = 0, atOnce, ...opts } = {}) {
   const links = createLinks(opts)
   const admins = []
   for (let i = 0; i < count; i += 1) {
@@ -124,8 +132,10 @@ async function createAdmins(t, count, { records = 0, ...opts } = {}) {
   for (const [i, a] of admins.entries()) for (const b of admins.slice(i + 1)) links.connect(a.podId, b.podId)
   await first.api.bootstrapAdmin()
   if (records > 0) await first.api.grant('someone', Array.from({ length: records }, (_, i) => `extra-${i}`))
-  for (const { podId } of others) await first.api.grant(podId, 'admin')
-  for (const { podId } of others) await first.api.syncWith(podId).catch(() => {}) // the admins tell each other too
+  if (atOnce) for (const { podId } of others) links.download.set(podId, atOnce)
+  if (atOnce) await Promise.all(others.map(async ({ podId }) => { await first.api.grant(podId, 'admin'); await first.api.syncWith(podId).catch(() => {}) }))
+  else for (const { podId } of others) await first.api.grant(podId, 'admin')
+  if (!atOnce) for (const { podId } of others) await first.api.syncWith(podId).catch(() => {}) // the admins tell each other too
   await waitFor(() => admins.every(({ api }) => api.effective().admins.length === count), 'all are admins', 60_000)
   await sleep(500)
   return { links, admins, logBytes: JSON.stringify(first.api.toJSON()).length }
@@ -163,6 +173,27 @@ describe('many admins', { concurrency: true }, () => {
     for (const [i, a] of admins.entries()) for (const b of admins.slice(i + 1)) links.connect(a.podId, b.podId)
     await sleep(1500)
     assert.ok(links.bytes < 2 * logBytes, `${links.bytes} bytes when all connected again, the log has ${logBytes}`)
+  })
+
+  it('made admins at the same moment, each gets the log about once', { timeout: 120_000 }, async (t) => {
+    const { links, admins, logBytes } = await createAdmins(t, 10, { records: 1500, atOnce: 1000 })
+    await sleep(9000) // one that is taken for an earlier release is sent the whole log within 2 s, and up to 3 s more
+    assert.ok(links.bytes < 1.7 * (admins.length - 1) * logBytes, `${(links.bytes / logBytes).toFixed(1)} logs for ${admins.length - 1} admins`)
+    assert.ok(admins.every(knows('someone', 'extra-1499')))
+    assert.deepEqual(admins.flatMap(({ notTold }) => notTold), [])
+  })
+
+  it('one that does not know yet that the other is an admin hears of it from that one', { timeout: 60_000 }, async (t) => {
+    const { links, admins: [alice, bob, carol] } = await createAdmins(t, 3)
+    await alice.api.revoke(carol.podId, 'admin')
+    await waitFor(() => [bob, carol].every(({ api }) => !api.effective().admins.includes(carol.podId)), 'carol is no admin')
+    links.disconnect(alice.podId, bob.podId)
+    links.disconnect(bob.podId, carol.podId)
+    await alice.api.grant(carol.podId, 'admin')
+    await alice.api.syncWith(carol.podId)
+    await carol.api.grant('dave', 'read')
+    links.connect(bob.podId, carol.podId)
+    await waitFor(() => knows('dave', 'read')(bob) && bob.api.effective().admins.includes(carol.podId), 'bob has the grants of carol', 30_000)
   })
 
   it('an admin that opened its store again gets the log once', { timeout: 60_000 }, async (t) => {
@@ -405,8 +436,13 @@ describe('one peer does not hold up the others', { concurrency: true }, () => {
     const ms = await reopen(links, bob, [alice], async () => {})
     assert.ok(ms < 1500, `${ms.toFixed(0)} ms`)
     await sleep(1000)
-    const answers = links.sent.filter(({ to, data }) => to === node.podId && isNew(data))
-    assert.ok(answers.length <= 1 && answers.every(({ data }) => data.have?.ack), JSON.stringify(answers))
+    const answers = () => links.sent.filter(({ to, data }) => to === node.podId && isNew(data))
+    // While bob gets the log, the node may turn out to be an admin: it hears that it is heard, at most once a second.
+    assert.ok(answers().length <= 1 + (ms + 1000) / 1000 && answers().every(({ data }) => data.have?.ack), JSON.stringify(answers()))
+    await sleep(3000)
+    const count = answers().length
+    await sleep(3000)
+    assert.equal(answers().length, count, 'and nothing once the log is there')
   })
 
   for (const [name, answers] of [['never answers', false], ['sends empty pages', true]]) {

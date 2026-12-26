@@ -30,6 +30,10 @@
  * is sent the grants in pages, unasked: after a random wait, as the others do
  * the same, and only those that are new since it has confirmed the last ones.
  *
+ * One that is fetching may not know yet that the sender is an admin, as it was
+ * made one a moment ago. It answers `{have: {ack: true, busy: true}}`, and is
+ * told again later.
+ *
  * Nobody is tried for ever: after `MAX_TRIES` it is quiet until something
  * changes (a grant, a connection, or a message from that admin).
  */
@@ -153,7 +157,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
    * the last round of tries began. `base`: what an earlier release has confirmed, as a `seq` of the log, with its open `store`;
    * `check`: it may be another one now. `wanted`: the transfers to be made, `stopped`: the one among them that is not wanted any more. `tellBy`: when it is told at the latest. `sent`: the bytes that count against its budget, at `sentAt`.
    * @type {Map<string, {knows: boolean|null, acked: boolean, base: number, store: string|undefined, check: boolean, connected: boolean,
-   *   running: boolean, again: boolean, wake: (() => void)|null, serving: boolean, wanted: Map<string, object>, stopped: string|null, tellBy: number, sent: number, sentAt: number}>}
+   *   running: boolean, again: boolean, busy: boolean, wake: (() => void)|null, serving: boolean, wanted: Map<string, object>, stopped: string|null, tellBy: number, sent: number, sentAt: number}>}
    */
   const others = new Map()
 
@@ -162,7 +166,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     if (!one) {
       one = {
         knows: null, acked: false, base: 0, store: undefined, check: false, connected: false,
-        running: false, again: false, wake: null, serving: false, wanted: new Map(), stopped: null, tellBy: Infinity, sent: 0, sentAt: 0,
+        running: false, again: false, busy: false, wake: null, serving: false, wanted: new Map(), stopped: null, tellBy: Infinity, sent: 0, sentAt: 0,
       }
       others.set(id, one)
     }
@@ -229,13 +233,16 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       one.again = false
       one.connected = false
       let tries = 0
+      const start = performance.now()
       for (; tries < MAX_TRIES && isAdmin(id); tries += 1) {
+        one.busy = false
         try {
           if (await tellOnce(id, one, tries)) break
         } catch (err) {
           if (err?.code !== 'GRANT_LOG_NOT_CONFIRMED') break // not connected: it is told when it connects
         }
         if (one.connected) break
+        if (one.busy && performance.now() - start < MAX_FETCH_MS) tries = Math.min(tries, 1)
         await pause(one, backoff(tries))
       }
       if (tries === MAX_TRIES && !closed) onGivenUp(id)
@@ -245,18 +252,25 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
 
   /** @returns {Promise<boolean>} Whether it has got it. */
   async function tellOnce(id, one, tries) {
-    if (one.knows !== false) {
+    const isTold = async (ms) => {
       one.acked = false
+      one.busy = false
       await send(id, { have: { digest: grantLog.digest(), store } })
-      if (!one.acked) await pause(one, ACK_MS * 2 ** Math.min(tries, 3))
-      if (one.acked) return true
+      if (!one.acked) await pause(one, ms)
+      return one.acked
+    }
+    if (one.knows !== false) {
+      if (await isTold(ACK_MS * 2 ** Math.min(tries, 3))) return !one.busy
       // One that knew them may run an earlier release now.
       if ((one.knows && tries < 2) || one.connected || !isAdmin(id)) return false
       one.knows = false
     }
     if (one.base === 0) {
       await pause(one, random() * Math.min(adminNodes().size * SPREAD_MS, MAX_SPREAD_MS))
-      if (one.knows || one.connected || !isAdmin(id)) return one.knows === true
+      if (one.knows || one.connected || !isAdmin(id)) return one.knows === true && !one.busy
+      // The whole log is a lot. By now it may know that this one is an admin, or be fetching.
+      if (await isTold(ACK_MS)) return !one.busy
+      if (one.connected || !isAdmin(id)) return false
     }
     const { base, check } = one
     const { seq } = grantLog
@@ -298,15 +312,38 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   /** Since when nothing has come for a log that was just opened, `null` before anybody told it a digest. */
   let quietSince = null
 
+  /** The admin whose log comes in without a fetch, as after a grant to this one: since when, when its last page came, and whether the page that is being checked has something new. @type {{from: string, since: number, last: number, hasNew: boolean}|null} */
+  let arriving = null
+  /** Admins whose last page without a fetch had nothing new: no fetch waits for more of them. @type {Set<string>} */
+  const barren = new Set()
+
   /** Nothing is in effect in the log yet: who is an admin is not known. What comes is checked by the log. */
   const isNew = () => grantLog.admins().length === 0
   const isKnown = (id) => (isNew() ? sources() : adminNodes()).has(id)
 
-  function handleHave(from, { digest, store: theirStore, ack }) {
+  /** When something new came the last time, fetched or not. */
+  let lastNew = -Infinity
+  /** Those that are no admin as far as is known here, and when they were answered. @type {Map<string, number>} */
+  const putOff = new Map()
+
+  /** `from` is no admin as far as is known here. If this one is getting a log, that may change: then `from` tells again later, and need not send its log. */
+  function answerBusy(from) {
+    const now = performance.now()
+    if (!isFetching() && now - lastNew >= SLOW_MS) return
+    for (const [id, at] of putOff) if (now - at >= ACK_MS / 2) putOff.delete(id)
+    if (putOff.has(from) || putOff.size >= MAX_UNKNOWN) return
+    putOff.set(from, now)
+    send(from, { have: { ack: true, busy: true } }).catch(() => {})
+  }
+
+  function handleHave(from, { digest, store: theirStore, ack, busy }) {
     if (closed) return
     const known = isKnown(from)
-    if (!known && !isNew()) return
-    if (ack === true) return heard(other(from))
+    if (!known && !isNew()) return ack === true ? undefined : answerBusy(from)
+    if (ack === true) {
+      other(from).busy = busy === true
+      return heard(other(from))
+    }
     if (typeof digest !== 'string' || digest.length > 64 || typeof theirStore !== 'string' || theirStore.length > 64) return
     let node = nodes.get(from)
     if (!node) {
@@ -318,6 +355,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     const now = performance.now()
     if (known || now - node.answered >= ACK_MS / 2) {
       node.answered = now
+      if (!known) putOff.set(from, now)
       send(from, { have: { ack: true } }).catch(() => {})
     }
     quietSince ??= now
@@ -355,6 +393,13 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     const start = (known) => {
       const running = [...nodes.values()].filter(({ node, fetch }) => fetch && isKnown(node) === known).map(({ fetch }) => fetch).sort((a, b) => a.start - b.start)
       if (running.length >= (known ? MAX_FETCHES : MAX_UNKNOWN_FETCHES)) return false
+      if (arriving && running.length === 0) {
+        const left = Math.min(arriving.last + SLOW_MS, arriving.since + MAX_TURN_MS) - now
+        if (left > 0) {
+          wait = Math.min(wait, left)
+          return false
+        }
+      }
       const [first, second] = running.filter(({ isSlow }) => !isSlow)
       if (first) {
         // One is enough as soon as the log shows its admins: the other would send the same.
@@ -518,6 +563,9 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     handleGave,
     /** `from` sent this many bytes of valid records that were not here. */
     gotNew(from, bytes) {
+      lastNew = performance.now()
+      barren.delete(from)
+      if (arriving?.from === from) arriving.hasNew = true
       const fetch = nodes.get(from)?.fetch
       if (!fetch) return
       const now = performance.now()
@@ -527,9 +575,23 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       if (now - fetch.start < MAX_TURN_MS && fetch.bytes >= MIN_TURN_BYTES) fetch.isSlow = false
       watch(fetch)
     },
-    /** A log, or the last page of one, was merged. */
-    merged() {
-      if (nodes.size > 0) fetchNext()
+    /** A page came from `from`. What it is about to send in any case is not fetched too. */
+    pageCame(from) {
+      if (closed || !isKnown(from) || barren.has(from) || nodes.get(from)?.fetch) return
+      const now = performance.now()
+      if (arriving?.from === from) arriving.last = now
+      else arriving = { from, since: now, last: now, hasNew: false }
+    },
+    /** A page was merged, or a log without pages: then it `isLast` too. */
+    merged(from, isLast) {
+      if (arriving?.from === from) {
+        if (!arriving.hasNew) barren.add(from)
+        const isOver = isLast || !arriving.hasNew
+        arriving.hasNew = false
+        if (isOver) arriving = null
+        isLast = isOver
+      }
+      if (isLast && nodes.size > 0) fetchNext()
     },
     close() {
       closed = true
