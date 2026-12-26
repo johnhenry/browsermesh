@@ -43,6 +43,10 @@ b.close()
 
 To pick the best available transport between two peers, use `MeshTransportNegotiator` or `TransportFactory` (order: WebRTC, then wsh over WebTransport, then wsh over WebSocket). The concrete classes (`WebSocketTransport`, `WebRTCTransport`, `WebTransportTransport`) take their configuration in the constructor and report events through `on(event, callback)`; see the sections below.
 
+`close()` of a WebRTC transport takes effect at once on this side. The connection below stays until the peer has let it go, at most 3 s, so
+that the peer hears of it also when a packet is lost. When both sides close at the same moment, it stays for the 3 s. In Node, a `process.exit()` right after `close()` cuts that short: the peer is
+told one time only, and when that packet is lost it notices when ICE gives up, after 20 to 40 s. Better let the process end by itself.
+
 ## Bundling for the browser
 
 The main entry (`@johnhenry/browsermesh-transport`, `src/index.mjs`) is bundlable for a browser with
