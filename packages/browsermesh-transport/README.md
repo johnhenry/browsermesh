@@ -105,6 +105,13 @@ also in the `close` handler.
 each other at the same time (glare), choosing one of the offers is not the transport's job: `HandshakeCoordinator` in
 `@johnhenry/browsermesh-core` does it, and gives each negotiation its own transport.
 
+### The last message before a close
+
+If the last messages before `close()` matter, wait for the other side's answer to them before you close. A peer that runs in Node with
+`node-datachannel` loses messages that are still waiting when the close of the channel arrives, which happens when its event loop is busy
+(measured with 0.33.7: a message sent 100 ms before the close, to a receiver that was busy for 300 ms, never arrived). A pause before
+`close()` is not enough, as the receiver can be busy for longer.
+
 ## Holding a stream peer to the rules (opt-in)
 
 `StreamMultiplexer` hands every inbound frame to its stream as it arrives and,
