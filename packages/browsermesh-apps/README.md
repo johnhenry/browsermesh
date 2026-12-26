@@ -56,7 +56,7 @@ Needs Node 26 or later. `@johnhenry/browsermesh-pod`, `-primitives` and `-sync` 
 | Optional peer | Needed for |
 | --- | --- |
 | `@johnhenry/browsermesh-core` | the peer registry's parts (`MeshPeerManager`, `TrustGraph`, `MeshACL`), the node, key distribution, hardening and keepalive; the quick start below uses it |
-| `@johnhenry/browsermesh-transport` (`>=0.13.1 <1.0.0`) | `createMeshNode()` over WebRTC or a sealed wsh link (0.13.1 is the first release that passes `authorize(peer, { restricted: true })`, which link admission over wsh needs) |
+| `@johnhenry/browsermesh-transport` (`>=0.16.0 <1.0.0`) | `createMeshNode()` over WebRTC or a sealed wsh link (0.16.0 is the first release that says for each connection whether the peer has proven its identity) |
 | `@johnhenry/browsermesh-discovery` | discovery in `createMeshNode()`, the DHT and swarm modules, `createServerlessFetchRouter()` |
 | `@johnhenry/browsermesh-netway` | the relay, marketplace, mesh KV, CloudStorage and quota modules |
 | `@johnhenry/browsermesh-kernel` | the kernel-gated mesh capability |

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.16.0
+
+### Minor Changes
+
+- 32120b8: A `PeerNode` session says whether the peer has proven its identity, and a transport that cannot carry a session leaves none.
+
+  - `getSession()`, `listSessions()`, `sessionsFor()` and the third argument of `onIncomingData()` callbacks have `identityProven`. It is `true` for a wsh link and for a WebRTC connection whose peer has signed for it, else `false`. It only informs. It needs this release of the transport package too; with an older one it is `false`.
+  - `WebRTCTransportAdapter` and `WshLink` have `provenPodId`, and `adoptIncomingSession()` takes `identityProven` from a caller that has checked the peer itself.
+  - `adoptIncomingSession()` and `connectToPeer()` give an error for a transport that is closed already. Before, its session stayed active for good.
+  - When a transport throws while the node starts to listen to it, no session stays, and the peer is not left as connected.
+
+### Patch Changes
+
+- a77a5b1: `WebRTCPeerConnection` with an `identity`: what a peer has proven counts for the one connection it was proven on.
+
+  - A renegotiation offer, and the answer to one, must name the same DTLS fingerprints as the peer's description the connection was set up with. One with others is refused (`handleOffer()` and `handleAnswer()` throw, `descriptionFailure` is `other-certificate`), and the connection goes on as it was. ICE restarts and new tracks keep the certificate, so nothing changes for them. A peer that starts over sends a fresh offer, as before, and proves its key again.
+  - Once a signed description of the peer has verified, an unsigned one is refused on that connection, also without `requireSignedDescription`. Your signalling must forward the whole description object, as the README says.
+  - When an offer replaces a connection, a check of the connection before it that is still running no longer has an effect on the new one. A `handleOffer()`, `createOffer()` or `reconnect()` whose connection was replaced meanwhile rejects, with `superseded: true` on the error; in browsers it could wait for ever.
+  - With `requirePeerBinding: false`, a peer that has proven its key once has to do so again on every connection that replaces that one. So on the same `WebRTCPeerConnection` object it cannot go back to a transport before 0.6.0.
+  - A session description with a fingerprint line that cannot be read counts as one without a fingerprint.
+
+  Without an `identity`, only the third point changes something.
+
+- eb1f9e3: `CrossOriginHandshake.initiate()` takes the origin as a URL too, for example `https://a.test/`. Before, the slash at the end made it time out, although the other side had answered. Something that names no one origin (`'*'`, `'null'`, `'a.test'`) now gives an error at once instead of a timeout. `registerPeer()` does both since 0.15.0.
+- 4556b24: A time in milliseconds that is longer than a timer can wait (2147483647 ms, about 24.8 days) no longer takes effect at once.
+
+  Timeouts, grace times, idle limits, retry delays and intervals such as `stop({ graceMs })`, `requestTimeoutMs`, `connectTimeoutMs` and `idleMs` were given to `setTimeout()` as they are, and a timer that is too long fires after 1 ms. They now wait as long as a timer can. Options that take `Infinity` work with it where they fired at once before; options that refuse it still do.
+
 ## 0.15.2
 
 ### Patch Changes
