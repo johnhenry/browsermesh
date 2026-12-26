@@ -1,5 +1,5 @@
 // Run with: node --import ./test/_setup-globals.mjs --test test/webrtc.test.mjs
-import { describe, it, beforeEach } from 'node:test'
+import { describe, it, before, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 
 // ---------------------------------------------------------------------------
@@ -809,6 +809,22 @@ describe('WebRTCPeerConnection early ICE candidates', () => {
     )
   })
 
+  it('does not hold one that is too large', async () => {
+    const large = { candidate: 'large', sdpMid: '0', usernameFragment: 'x'.repeat(5000) }
+    const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
+    await conn.createOffer()
+    const pc = _lastMockPC
+
+    assert.equal(await conn.addIceCandidate(large), false)
+    assert.equal(await conn.addIceCandidate({ candidate: 'early-1', extra: large }), false)
+    assert.equal(await conn.addIceCandidate({ candidate: 'early-2' }), true)
+    await conn.handleAnswer({ type: 'answer', sdp: 'v=0\r\na=ice-ufrag:one\r\n' })
+    assert.deepEqual(pc._candidates.map((c) => c.candidate), ['early-2'])
+
+    // The same for one of the next generation, which waits too.
+    assert.equal(await conn.addIceCandidate(large), false)
+  })
+
   it('passes a candidate straight through once the description is set', async () => {
     const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
     await conn.createOffer()
@@ -900,7 +916,7 @@ describe('WebRTCPeerConnection early ICE candidates', () => {
       const polite = await connected()
       await polite.conn.reconnect({ force: true })
       await polite.conn.addIceCandidate(candidate('two', 'of the offer'))
-      await polite.conn.handleOffer({ type: 'offer', sdp: sdp('two'), renegotiation: true })
+      await polite.conn.handleOffer({ type: 'offer', sdp: 'a=mid:0\r\n' + sdp('two'), renegotiation: true, glare: 1 }) // compares lower
       assert.deepEqual(applied(polite.pc), ['of the offer'])
 
       // This side does not: the peer's offer is not applied, and the peer answers with another generation.
@@ -908,6 +924,7 @@ describe('WebRTCPeerConnection early ICE candidates', () => {
       await other.conn.reconnect({ force: true })
       await other.conn.addIceCandidate(candidate('two', 'of the offer'))
       await other.conn.addIceCandidate(candidate('three', 'of the answer'))
+      await assert.rejects(other.conn.handleOffer({ type: 'offer', sdp: sdp('two'), renegotiation: true, glare: 1 }), { ignored: true })
       await other.conn.handleAnswer({ type: 'answer', sdp: sdp('three') })
       assert.deepEqual(applied(other.pc), ['of the answer'])
     })
@@ -1509,6 +1526,164 @@ describe('WebRTCPeerConnection reconnect on a healthy connection', () => {
     _lastMockPC.signalingState = 'have-local-offer'
     assert.equal(await conn.reconnect(), null)
     assert.equal(await conn.reconnect({ force: true }), null, 'force does not stack offers either')
+  })
+})
+
+describe('WebRTCPeerConnection when both sides offer to renegotiate at once', () => {
+  let count = 0
+  /** Follows the states of a browser: one step after the other, a remote offer rolls the own one back, and an answer needs an offer. */
+  class PC extends MockRTCPeerConnection {
+    name = '?'
+    log = []
+    /** What a step waits for, by its name. */
+    gates = {}
+    #last = Promise.resolve()
+    #inTurn(step, run) {
+      const done = this.#last.then(() => this.gates[step]).then(run)
+      this.#last = done.catch(() => {})
+      return done
+    }
+    #describe(type) { return { type, sdp: `v=0\r\no=${this.name}\r\na=ice-ufrag:${type}${count += 1}\r\n` } }
+    createOffer() { return this.#inTurn('createOffer', () => this.#describe('offer')) }
+    createAnswer() { return this.#inTurn('createAnswer', () => this.#describe('answer')) }
+    setLocalDescription(desc) {
+      return this.#inTurn('setLocalDescription', () => {
+        if (desc.type === 'offer' && this.signalingState === 'have-remote-offer') throw new Error('wrong state')
+        this.signalingState = desc.type === 'offer' ? 'have-local-offer' : 'stable'
+        this.log.push(`local ${desc.type}`)
+        return super.setLocalDescription(desc)
+      })
+    }
+    setRemoteDescription(desc) {
+      return this.#inTurn('setRemoteDescription', () => {
+        if (desc.type === 'answer' && this.signalingState !== 'have-local-offer') throw new Error(`wrong state: ${this.signalingState}`)
+        this.signalingState = desc.type === 'offer' ? 'have-remote-offer' : 'stable'
+        this.log.push(`remote ${desc.type}`)
+        return super.setRemoteDescription(desc)
+      })
+    }
+  }
+  const mock = globalThis.RTCPeerConnection
+  before(() => { globalThis.RTCPeerConnection = PC })
+  after(() => { globalThis.RTCPeerConnection = mock })
+
+  /** `low` has the offer that compares lower: it is used. Both call themselves and each other the same. */
+  async function pair() {
+    const make = async (name, start) => {
+      const conn = new WebRTCPeerConnection({ localPodId: 'me', remotePodId: 'you' })
+      const description = await start(conn)
+      _lastMockPC.name = name
+      _lastMockPC.log = []
+      return { conn, pc: _lastMockPC, description }
+    }
+    const low = await make('1', (conn) => conn.createOffer())
+    const high = await make('2', (conn) => conn.handleOffer(low.description))
+    await low.conn.handleAnswer(high.description)
+    low.pc.log = []
+    high.pc.log = []
+    return { low, high }
+  }
+  const restart = ({ conn }) => conn.reconnect({ force: true })
+  /** An offer or an answer as an earlier release sends it. */
+  const older = ({ glare, ...rest }) => rest
+  const isIgnored = { ignored: true }
+
+  it('one offer is used, and the other one gives way', async () => {
+    const { low, high } = await pair()
+    for (let round = 0; round < 3; round += 1) {
+      low.pc.log = []
+      high.pc.log = []
+      const [a, b] = await Promise.all([restart(low), restart(high)])
+      const [ofHigh, ofLow] = await Promise.allSettled([high.conn.handleOffer(a), low.conn.handleOffer(b)])
+      assert.equal(ofLow.reason?.ignored, true)
+      await low.conn.handleAnswer(ofHigh.value)
+      assert.deepEqual(low.pc.log, ['local offer', 'remote answer'])
+      assert.deepEqual(high.pc.log, ['local offer', 'remote offer', 'local answer'])
+    }
+  })
+
+  it('an earlier release gives way, whichever offer it has', async () => {
+    const { low, high } = await pair()
+    await restart(high)
+    await assert.rejects(low.conn.reconnect({ force: true }).then((offer) => high.conn.handleOffer(older(offer))), isIgnored)
+  })
+
+  it('an offer that was not given out yet gives way', async () => {
+    for (const step of ['createOffer', 'setLocalDescription']) {
+      const { low, high } = await pair()
+      const offer = await restart(high)
+      let go
+      low.pc.gates[step] = new Promise((resolve) => { go = resolve })
+      const own = restart(low)
+      await new Promise((r) => { setTimeout(r) })
+      const answered = low.conn.handleOffer(offer)
+      await new Promise((r) => { setTimeout(r) })
+      go()
+      assert.equal((await answered).type, 'answer')
+      assert.equal(await own, null)
+      await high.conn.handleAnswer(await answered)
+      assert.ok(await restart(low), 'and the next one is made')
+    }
+  })
+
+  it('an answer that came before the offer is applied first', async () => {
+    const { low, high } = await pair()
+    const answer = await high.conn.handleOffer(await restart(low))
+    const [, next] = await Promise.all([low.conn.handleAnswer(answer), low.conn.handleOffer(await restart(high))])
+    assert.equal(next.type, 'answer')
+    assert.deepEqual(low.pc.log, ['local offer', 'remote answer', 'remote offer', 'local answer'])
+  })
+
+  it('the candidates of the offer that was ignored are dropped, before and after it', async () => {
+    const { low, high } = await pair()
+    const [offer, other] = [await restart(low), await restart(high)]
+    const of = ({ sdp }, candidate) => ({ candidate, sdpMid: '0', usernameFragment: /ufrag:(\S+)/.exec(sdp)[1] })
+    assert.equal(await low.conn.addIceCandidate(of(other, 'ignored 1')), true)
+    await assert.rejects(low.conn.handleOffer(other), isIgnored)
+    assert.equal(await low.conn.addIceCandidate(of(other, 'ignored 2')), false)
+    const answer = await high.conn.handleOffer(offer)
+    assert.equal(await low.conn.addIceCandidate(of(answer, 'used')), true)
+    await low.conn.handleAnswer(answer)
+    assert.deepEqual(low.pc._candidates.map(({ candidate }) => candidate), ['used'])
+  })
+
+  it('an offer that does not arrive is given out again, by the manager too', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let now = 0
+    t.mock.method(performance, 'now', () => now)
+    const { low, high } = await pair()
+    const offer = await restart(low)
+    const again = []
+    low.conn.onResendOffer((o) => again.push(o))
+    const other = await restart(high)
+    await assert.rejects(low.conn.handleOffer(other), isIgnored)
+    t.mock.timers.tick(1000)
+    assert.deepEqual(again, [offer])
+    assert.equal(await restart(low), null)
+    now = 6000
+    assert.equal(await restart(low), offer)
+    // It is as good as lost by now, so the other one is used.
+    assert.equal((await low.conn.handleOffer(other)).type, 'answer')
+    assert.equal(low.pc.signalingState, 'stable')
+
+    const manager = new WebRTCMeshManager({ localPodId: 'me' })
+    const conn = await manager.connectToPeer('you')
+    await conn.createOffer()
+    _lastMockPC.name = '1'
+    await conn.handleAnswer({ type: 'answer', sdp: 'v=0\r\no=2\r\n' })
+    const offers = []
+    manager.onReconnectOffer((o, peer) => offers.push([o, peer]))
+    const first = await manager.reconnectPeer('you', { force: true })
+    await assert.rejects(conn.handleOffer(other), isIgnored)
+    t.mock.timers.tick(1000)
+    assert.deepEqual(offers, [[first, 'you'], [first, 'you']])
+    // Not when it was answered, or the connection closed.
+    await conn.handleAnswer({ type: 'answer', sdp: 'v=0\r\no=2\r\n' })
+    await manager.reconnectPeer('you', { force: true })
+    await assert.rejects(conn.handleOffer(other), isIgnored)
+    conn.close()
+    t.mock.timers.tick(1000)
+    assert.equal(offers.length, 3)
   })
 })
 
