@@ -20,9 +20,11 @@ function watchForTheEnd(on) {
  *
  * `pc.close()` drops the connection at once. What it still sends to the peer goes out one time only, so when that packet is lost, the
  * peer notices after 20 to 40 s, when ICE gives up. The close of a data channel is sent again until it has arrived, but only while
- * the connection is there. So this one stays until the peer has closed too, or for `CLOSE_LINGER_MS`.
+ * the connection is there. So this one stays until the peer has let the connection go, which it does when it hears of the close, or for
+ * `CLOSE_LINGER_MS`. When both sides close at the same moment, each waits for the other and both stay for the whole time: in Node the
+ * `close` event of a data channel comes at once, not when the peer has answered, so it cannot end the wait.
  *
- * The caller must not take anything from the connection any more. The timer keeps a Node process alive for that time. When the process
+ * The caller must have detached its listeners: the peer can still send, and open channels, until it hears of the close. The timer keeps a Node process alive for that time. When the process
  * or the page ends before, the connection is closed then.
  * @param {RTCPeerConnection} pc
  */

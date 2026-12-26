@@ -627,7 +627,7 @@ export class WebRTCTransport {
   /** Whether the remote description is set. */
   #remoteDescribed = false;
 
-  /** Those that close() has closed: nothing is taken from them any more. */
+  /** Those that close() has closed: nothing that happens on them counts any more. */
   #closedChannels = new WeakSet();
 
   /** When the remote description came, for #closedEarly(). @type {number|null} */
@@ -872,15 +872,16 @@ export class WebRTCTransport {
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
 
     // Listen for local ICE candidates
-    this.#pc.addEventListener('icecandidate', (ev) => {
-      if (ev.candidate) {
+    const pc = this.#pc;
+    pc.addEventListener('icecandidate', (ev) => {
+      if (ev.candidate && this.#isCurrent(pc)) {
         this.#signaler.sendIceCandidate(this.#remotePodId, ev.candidate);
         this._fireEvent('ice-candidate', ev.candidate);
       }
     });
 
     // Listen for connection state changes
-    this.#pc.addEventListener('connectionstatechange', () => this.#onConnectionState());
+    pc.addEventListener('connectionstatechange', () => { if (this.#pc === pc) this.#onConnectionState(); });
 
     // Set up signaler listeners for remote ICE candidates
     this.#track(this.#signaler.onIceCandidate((data, fromPodId) => {
@@ -899,7 +900,6 @@ export class WebRTCTransport {
     this.#bulkChannel = this.#pc.createDataChannel(BULK_CHANNEL_LABEL, BULK_CHANNEL_OPTIONS);
     this._attachDataChannelListeners(this.#bulkChannel, 'bulk');
 
-    const pc = this.#pc;
     const channel = this.#dataChannel;
     const offer = await pc.createOffer();
     if (!this.#isCurrent(pc)) return;
@@ -976,16 +976,16 @@ export class WebRTCTransport {
     // answer still completed (that's a separate exchange), but ICE
     // connectivity checks then had no candidates to try on either side,
     // so the connection stalled forever in its initial ICE state.
-    this.#pc.addEventListener('icecandidate', (ev) => {
-      if (ev.candidate) {
+    const pc = this.#pc;
+    pc.addEventListener('icecandidate', (ev) => {
+      if (ev.candidate && this.#isCurrent(pc)) {
         this.#signaler.sendIceCandidate(this.#remotePodId, ev.candidate);
         this._fireEvent('ice-candidate', ev.candidate);
       }
     });
 
-    this.#pc.addEventListener('connectionstatechange', () => this.#onConnectionState());
+    pc.addEventListener('connectionstatechange', () => { if (this.#pc === pc) this.#onConnectionState(); });
 
-    const pc = this.#pc;
     const startedAt = Date.now();
     this.#stats.iceConnectedMs = undefined;
     pc.addEventListener('iceconnectionstatechange', () => {
@@ -1014,8 +1014,12 @@ export class WebRTCTransport {
       // 'connected': the bulk channel is auxiliary, and gating on it too
       // would mean a peer that never sends 'mesh-bulk' (an older build) can
       // never connect.
-      this.#pc.addEventListener('datachannel', (ev) => {
+      pc.addEventListener('datachannel', (ev) => {
         const chan = ev.channel;
+        if (!this.#isCurrent(pc)) { // the connection stays for a moment after close(), and the peer may not know yet
+          try { chan.close(); } catch (e) { silentCatch('websocket', 'late-channel', e) }
+          return;
+        }
         if (chan.label === BULK_CHANNEL_LABEL) {
           this.#bulkChannel = chan;
           this._attachDataChannelListeners(chan, 'bulk');
@@ -1096,7 +1100,7 @@ export class WebRTCTransport {
 
   /**
    * Close the peer connection. The state is `closed` and `close` is fired at once. The connection below stays until the peer has
-   * closed too, or for 3 s, so that a lost packet does not leave the peer waiting for ICE to give up.
+   * let it go, or for 3 s, so that a lost packet does not leave the peer waiting for ICE to give up.
    * @returns {Promise<void>}
    */
   async close() {
@@ -1173,11 +1177,12 @@ export class WebRTCTransport {
    */
   _attachDataChannelListeners(dc, kind = 'control') {
     dc.addEventListener('open', () => {
+      if (this.#closedChannels.has(dc)) return; // the connection stays for a moment, see close()
       if (kind === 'control' && this.#dataChannel === dc) this.#opened();
     });
 
     dc.addEventListener('message', (ev) => {
-      if (this.#closedChannels.has(dc)) return; // the connection stays for a moment, see close()
+      if (this.#closedChannels.has(dc)) return;
       const data = ev.data;
       this.#stats.messagesReceived++;
       this.#stats.bytesIn += byteLength(data);
@@ -1185,6 +1190,7 @@ export class WebRTCTransport {
     });
 
     dc.addEventListener('close', () => {
+      if (this.#closedChannels.has(dc)) return;
       if (kind === 'bulk') {
         if (this.#bulkChannel === dc) this.#bulkChannel = null;
         return;

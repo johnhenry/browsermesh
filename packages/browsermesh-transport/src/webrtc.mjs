@@ -1022,8 +1022,10 @@ export class WebRTCPeerConnection {
     clearTimeout(this.#bindingTimer)
     this.#bindingTimer = null
     try {
-      // The connection may stay for a moment, see closePeerConnection(). Nothing is taken from it any more.
-      for (const dc of [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()]) if (dc) dc.onmessage = null
+      // The connection may stay for a moment, see closePeerConnection(). Nothing that happens on it counts any more.
+      for (const dc of [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()]) {
+        if (dc) { dc.onopen = null; dc.onmessage = null; dc.onclose = null; dc.onerror = null }
+      }
       if (this.#dataChannel) {
         try { this.#dataChannel.close() } catch (e) { silentCatch('webrtc', 'this', e) }
         this.#dataChannel = null
@@ -1038,7 +1040,7 @@ export class WebRTCPeerConnection {
       }
       if (this.#pc) {
         const pc = this.#pc
-        pc.onicecandidate = null; pc.ondatachannel = null
+        pc.onicecandidate = null; pc.ondatachannel = null; pc.onconnectionstatechange = null
         if (local) closePeerConnection(pc)
         else try { pc.close() } catch (e) { silentCatch('webrtc', 'this', e) }
         this.#pc = null
