@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-realm",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Realms for browsermesh: signed realm descriptors, root rotation, roles, issuer-signed credentials and the issuer ledger, as pure functions over canonical JSON and Ed25519",
   "type": "module",
   "main": "./src/index.mjs",
@@ -45,7 +45,7 @@
     "@johnhenry/browsermesh-primitives": ">=0.8.0 <1.0.0"
   },
   "devDependencies": {
-    "@johnhenry/browsermesh-primitives": ">=0.8.1",
+    "@johnhenry/browsermesh-primitives": ">=0.8.3",
     "typescript": "^7.0.2"
   },
   "engines": {

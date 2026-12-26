@@ -257,13 +257,11 @@ describeIfReal('mesh-relay: MeshRelayHost + MeshRelayBackend over real WebRTC, r
       await nodeC.discover()
 
       // This test establishes TWO real WebRTC connections from the same
-      // local node (Alice<->Bob, Alice<->Carol), sequentially -- more
-      // libdatachannel/DTLS handshake work than the single-connection
-      // real-peer suites elsewhere in this package. Generous timeouts here
-      // (vs. those suites' 10_000ms) give CI's documented under-load DTLS
-      // stalls (see .github/workflows/ci.yml's comment on this suite) real
-      // room, rather than papering over a slow-but-correct second handshake.
-      const WEBRTC_TIMEOUT_MS = 30_000
+      // local node (Alice<->Bob, Alice<->Carol), sequentially. The timeout is
+      // that of the other real-peer suites. It was 30 s while handshakes
+      // stalled under load; in 160 measured runs none took longer than about
+      // 2.5 s (#495, see "Repo-specific gotchas" in AGENTS.md).
+      const WEBRTC_TIMEOUT_MS = 10_000
 
       await nodeA.connectToPeer(
         nodeB.podId, { webrtc: nodeB.podId },

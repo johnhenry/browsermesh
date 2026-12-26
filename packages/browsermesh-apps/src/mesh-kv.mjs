@@ -135,9 +135,13 @@
  *     tombstoned, same "local or authorized remote" `from` convention as
  *     above.
  *   - `mesh-kv:write-rejected` `{storeId, from, key, reason}` -- one remote
- *     entry was dropped BEFORE merge (`reason` is `'attribution-mismatch'`
- *     or `'unauthorized'`), the exact security-relevant transition this
+ *     entry was dropped BEFORE merge (`reason` is `'attribution-mismatch'`,
+ *     `'unauthorized'`, or `'timestamp-too-far-ahead'` for one that waits,
+ *     see `internal/early-entries.mjs`), the exact security-relevant transition this
  *     file's ACL gate exists to enforce.
+ *   - `mesh-kv:entry-not-kept` `{storeId, from, key}` -- `from`'s entry lost
+ *     against one of another writer, and too much of `from` is kept already.
+ *     If that other writer is revoked, it does not come back by itself here.
  *   - `mesh-kv:watching` `{storeId, pubKey}` -- `api.watch()` started
  *     broadcasting this store's changes to `pubKey`.
  *   - `mesh-kv:unwatching` `{storeId, pubKey}` -- `api.unwatch()` stopped.
@@ -153,10 +157,13 @@
  */
 
 import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync'
+import { LWWMap } from '@johnhenry/browsermesh-primitives'
 import { attachService, createEventBus } from './mesh-service.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
 import { LIST_PAGE_BYTES } from './internal/link-limits.mjs'
 import { createGrantLogService } from './grant-log.mjs'
+import { createEntryOrder } from './internal/entry-clock.mjs'
+import { createBeatenEntries, createEarlyEntries } from './internal/early-entries.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route mesh-kv sync payloads on the shared `onIncomingData()` bus. */
@@ -227,6 +234,8 @@ function resourceFor(storeId) {
  * @param {string} [opts.envelopeType='mesh-kv']
  * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer
  *   sends waits for the grants that arrived before it. Without it, a write that comes while a grant is being checked is refused.
+ * @param {import('./internal/entry-clock.mjs').Revocations} [opts.revocations] - `revocationsOf('write')` of the same API. Without it, an
+ *   entry of a peer whose access was revoked is judged by its time only, like any other.
  * @param {(api: {storeId: string, docId: string, resource: string,
  *   get: (key: string) => *, set: (key: string, value: *) => void,
  *   delete: (key: string) => void, keys: (prefix?: string) => string[],
@@ -240,7 +249,7 @@ function resourceFor(storeId) {
  * @param {Function} [opts.onLog]
  * @returns {import('./mesh-service.mjs').MeshService}
  */
-export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_TYPE, grantsPending, onReady, onLog } = {}) {
+export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_TYPE, grantsPending, revocations, onReady, onLog } = {}) {
   if (!storeId || typeof storeId !== 'string') {
     throw new Error('createMeshKvService: storeId is required and must be a non-empty string')
   }
@@ -263,32 +272,56 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
       /** @type {Set<string>} pubKeys this service broadcasts local/merged changes to. */
       const watchTargets = new Set()
 
-      /** @type {number} monotonic clock backing local write timestamps -- see #nextTimestamp() below. */
-      let clock = 0
-
       let closed = false
 
+      const order = createEntryOrder({ self: peerNode.podId, revocations })
+      const { isNewer, nextTimestamp } = order
+
       /**
-       * A monotonic millisecond-ish clock for local `set()`/`delete()`
-       * timestamps, duplicated from `cloud-storage-backend.mjs`'s own
-       * `#nextTimestamp()` (same problem, same fix): plain `Date.now()` can
-       * return the same value for two writes issued in the same
-       * millisecond, and `LWWRegister.set()` only accepts a same-timestamp
-       * write when the new writer's nodeId sorts strictly higher than the
-       * current one -- so two same-millisecond LOCAL writes (e.g. `set()`
-       * immediately followed by `delete()`, very possible under `node
-       * --test`'s synchronous test bodies) would otherwise be silently
-       * dropped, since both carry this same peer's own `nodeId`. Not a
-       * substitute for the plan's documented caller-timestamp limitation
-       * (still a real limitation across peers/instances) -- only ensures
-       * THIS instance's own sequential writes are always strictly ordered.
-       * @returns {number}
+       * Make a local write with a timestamp that is later than that of the
+       * entry it replaces: two writes can come in the same millisecond, and
+       * the entry held may be from a peer whose clock is ahead. Without that
+       * the write would be dropped, since the newest one wins.
+       * @param {string} key
+       * @param {(crdt: LWWMap, timestamp: number) => void} apply
        */
-      function nextTimestamp() {
-        const now = Date.now()
-        clock = now > clock ? now : clock + 1
-        return clock
+      function write(key, apply) {
+        const held = engine.get(docId).crdt.state().get(key)?.state()
+        const timestamp = nextTimestamp(held)
+        if (held && held.timestamp >= timestamp) forget([key])
+        engine.update(docId, (crdt) => apply(crdt, timestamp))
       }
+
+      /** Take entries out of the store, tombstones too: only for ones that are replaced at once. */
+      function forget(keys) {
+        const { entries } = engine.get(docId).crdt.toJSON()
+        for (const key of keys) delete entries[key]
+        engine.get(docId).crdt = LWWMap.fromJSON({ entries })
+      }
+
+      // If there is no room for one, it comes again with the next change that its writer makes: that brings the whole store.
+      const beaten = createBeatenEntries(order, (from, key) => {
+        log('mesh-kv:entry-not-kept', { storeId, from, key })
+        ctx.emit('mesh-kv:entry-not-kept', { storeId, from, key })
+      })
+      const unsubscribeRevocations = revocations?.onChange(() => {
+        early.keepOnly((from) => ctx.registry.checkAccess(from, resource, 'write').allowed)
+        const again = beaten.review(engine.get(docId).crdt.state())
+        if (again.length > 0) takeOver(Object.fromEntries(again))
+      })
+
+      const early = createEarlyEntries({
+        // Checked again as if they came now, since the access may have been revoked.
+        onDue: (from, entries) => {
+          handleIncoming(from, { id: docId, type: 'lww-map', crdt: { entries }, version: {} }).catch((err) => {
+            log('mesh-kv:merge-failed', { storeId, from, error: err?.message || String(err) })
+          })
+        },
+        onEarly: (from, key, { timestamp }, kept) => {
+          log('mesh-kv:entry-too-far-ahead', { storeId, key, from, timestamp, kept })
+          ctx.emit('mesh-kv:write-rejected', { storeId, from, key, reason: 'timestamp-too-far-ahead' })
+        },
+      })
 
       /**
        * @param {string} key
@@ -393,18 +426,36 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
             continue
           }
 
+          if (early.hold(fromPubKey, key, regState)) continue
+
           sanitizedEntries[key] = regState
         }
 
         const mergedKeys = Object.keys(sanitizedEntries)
         if (mergedKeys.length === 0) return
 
-        const sanitizedPayload = { ...payload, crdt: { entries: sanitizedEntries } }
-        engine.merge(docId, sanitizedPayload)
-
+        const all = engine.get(docId).crdt.state()
         for (const key of mergedKeys) {
-          emitEntryChange(key, Boolean(sanitizedEntries[key].tombstone), fromPubKey)
+          const held = all.get(key)?.state()
+          const reg = sanitizedEntries[key]
+          if (isNewer(reg, held)) {
+            beaten.replace(key, reg, held)
+            continue
+          }
+          delete sanitizedEntries[key]
+          // What was written here is not judged by a revocation, so nothing that it beats can count later.
+          if (held.nodeId !== fromPubKey && held.nodeId !== peerNode.podId) beaten.keep(key, reg)
         }
+        takeOver(sanitizedEntries, payload)
+      }
+
+      /** Put `entries` in the store, each one instead of the one held. */
+      function takeOver(entries, payload = { id: docId, type: 'lww-map', version: {} }) {
+        const all = engine.get(docId).crdt.state()
+        const lost = Object.keys(entries).filter((key) => all.get(key)?.state().timestamp >= entries[key].timestamp)
+        if (lost.length > 0) forget(lost)
+        engine.merge(docId, { ...payload, crdt: { entries } })
+        for (const [key, { tombstone, nodeId }] of Object.entries(entries)) emitEntryChange(key, Boolean(tombstone), nodeId)
       }
 
       const api = {
@@ -419,13 +470,13 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
 
         /** @param {string} key @param {*} value */
         set(key, value) {
-          engine.update(docId, (crdt) => crdt.set(key, value, nextTimestamp(), peerNode.podId))
+          write(key, (crdt, at) => crdt.set(key, value, at, peerNode.podId))
           emitEntryChange(key, false, peerNode.podId)
         },
 
         /** @param {string} key */
         delete(key) {
-          engine.update(docId, (crdt) => crdt.delete(key, nextTimestamp(), peerNode.podId))
+          write(key, (crdt, at) => crdt.delete(key, at, peerNode.podId))
           emitEntryChange(key, true, peerNode.podId)
         },
 
@@ -454,6 +505,8 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
         api,
         teardown() {
           closed = true
+          early.close()
+          unsubscribeRevocations?.()
           unsubscribeBroadcast()
           unsubscribeIncoming()
         },
@@ -561,6 +614,7 @@ export class MeshKv {
     const kvHandle = attachService(node, network, createMeshKvService({
       storeId: store,
       grantsPending: grantLogApi.pending,
+      revocations: grantLogApi.revocationsOf('write'),
       onLog: this.#onLog,
     }))
     this.#kvApi = kvHandle.api

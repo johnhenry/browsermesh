@@ -198,6 +198,34 @@ describeIfReal('WebRTC renegotiation against real peers', () => {
     }
   })
 
+  it('with identities, a renegotiation keeps the certificate: one with another certificate is refused, and the connection goes on', async () => {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    const [ia, ib] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const make = (me, you) => new webrtc.WebRTCPeerConnection({ localPodId: me.podId, remotePodId: you.podId, iceServers: [], identity: me })
+    // Descriptions without a signature, as an older release sends them.
+    const older = ({ auth, ...rest }) => rest
+    const [alice, bob] = [make(ia, ib), make(ib, ia)]
+    alice.onIceCandidate((c) => { try { bob.addIceCandidate(c)?.catch?.(() => {}) } catch { /* early candidate */ } })
+    bob.onIceCandidate((c) => { try { alice.addIceCandidate(c)?.catch?.(() => {}) } catch { /* early candidate */ } })
+    const other = new ndc.RTCPeerConnection({ iceServers: [] })
+    try {
+      const received = []
+      alice.onMessage((m) => received.push(m)); bob.onMessage((m) => received.push(m))
+      await alice.handleAnswer(older(await bob.handleOffer(older(await alice.createOffer()))))
+      await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'both sides open')
+      other.createDataChannel('mesh')
+      const { sdp } = await other.createOffer()
+      for (const conn of [alice, bob]) await assert.rejects(() => conn.handleOffer({ type: 'offer', sdp, renegotiation: true }), /other-certificate/)
+      // Only from the side that made the first offer: node-datachannel does not make one on the other side.
+      await alice.handleAnswer(older(await bob.handleOffer(older(await alice.reconnect({ force: true })))))
+      assert.deepEqual([alice.bound, bob.bound, alice.isOpen, bob.isOpen], [true, true, true, true])
+      alice.send({ n: 1 }); bob.send({ n: 2 })
+      await waitFor(() => received.length === 2, 10_000, 'traffic after the renegotiation')
+    } finally {
+      alice.close(); bob.close(); other.close()
+    }
+  })
+
   it('reconnect() on a healthy connection changes nothing at all', async () => {
     const peers = pair()
     try {

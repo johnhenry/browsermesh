@@ -46,7 +46,7 @@ jobs:
         run: node --test packages/browsermesh-pod/test/isolate-runtime.test.mjs
 
       # Real WebRTC peers, run on their own after the parallel suite has
-      # finished. These stall under machine load rather than failing: 0/40
+      # finished. They used to stall under machine load rather than fail: 0/40
       # idle, 6/40 immediately after a heavy run, every stall the full 15s
       # timeout. `turbo run test --concurrency=4` is exactly that loaded
       # condition, so they are kept out of it and serialised against each
@@ -55,9 +55,9 @@ jobs:
       # A separate problem, the handshake flake, was an upstream DTLS race in
       # libdatachannel (#26, #543), fixed upstream in node-datachannel 0.33.4
       # and 0.33.6; the lockfile resolves a later one (see AGENTS.md).
-      # The serialisation is about load, not about that bug, and stays until
-      # the stall is measured again (#495; the measurement is
-      # the manually started "Real-peer load measurement" workflow).
+      # The serialisation is about load, not about that bug. Measured again
+      # with 0.33.7, 0 of 320 runs failed or stalled (#495, tables in
+      # AGENTS.md); it stays until the shorter timeouts have run here for a while.
       - name: Run real-peer WebRTC tests (serialized)
         # The step takes about four minutes. Past this it is stuck: it is stopped
         # (and fails) rather than held until the runner gives up on the whole job.

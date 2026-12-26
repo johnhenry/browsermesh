@@ -305,6 +305,7 @@ export class WebRTCPeerConnection {
   #requireSignedDescription = false
   #descriptionVerified = null   // null: no identity or nothing received yet; false: received unsigned; true: verified
   #descriptionFailure = null
+  #peerSigns = false            // a signed description of the peer has verified on this connection
   #sentOfferSdp = null          // the offer this side last sent: an answer to it must name it
   #checkCertificate = true
   #requireCertificateCheck = false
@@ -333,7 +334,8 @@ export class WebRTCPeerConnection {
    *   description that fails is refused: `handleOffer`/`handleAnswer` throw and `descriptionFailure`
    *   says why). A description that arrives without one (an older peer) is applied and reported with
    *   `descriptionVerified === false`, since the proof on the connection still binds it; with `true` it
-   *   is refused (`unsigned`). Off by default: it would refuse every peer that predates the field.
+   *   is refused (`unsigned`). Off by default: it would refuse every peer that predates the field. Once a
+   *   signed description of the peer has verified on this connection, an unsigned one is refused either way.
    * @param {boolean} [opts.checkCertificate=true] - With `identity`: once the control channel is
    *   open, compare the certificate the connection actually uses (where the browser exposes it:
    *   `RTCDtlsTransport.getRemoteCertificates()` or the `certificate` entry of `getStats()`) with
@@ -488,11 +490,13 @@ export class WebRTCPeerConnection {
    */
   async createOffer() {
     this.#ensureNotClosed()
-    this.#pc = new RTCPeerConnection(this.#rtcConfig())
+    const pc = this.#pc = new RTCPeerConnection(this.#rtcConfig())
+    // What was proven, was proven on the connection before this one.
+    this.#resetBinding('offerer', null, null)
     this.#setupIceHandling()
     this.#setupConnectionStateHandling()
 
-    this.#dataChannel = this.#pc.createDataChannel(CONTROL_CHANNEL_LABEL, {
+    this.#dataChannel = pc.createDataChannel(CONTROL_CHANNEL_LABEL, {
       ordered: true,
     })
     this.#setupDataChannel(this.#dataChannel, 'control')
@@ -504,14 +508,15 @@ export class WebRTCPeerConnection {
     // (the answerer only ever listens via `ondatachannel`, see handleOffer());
     // that asymmetry is unchanged, just now applied to two channels instead
     // of one.
-    this.#bulkChannel = this.#pc.createDataChannel(BULK_CHANNEL_LABEL, BULK_CHANNEL_OPTIONS)
+    this.#bulkChannel = pc.createDataChannel(BULK_CHANNEL_LABEL, BULK_CHANNEL_OPTIONS)
     this.#setupDataChannel(this.#bulkChannel, 'bulk')
 
-    const offer = await this.#pc.createOffer()
-    await this.#pc.setLocalDescription(offer)
-    this.#resetBinding('offerer', offer.sdp, null)
+    const offer = await this.#step(pc, () => pc.createOffer())
+    await this.#step(pc, () => pc.setLocalDescription(offer))
+    this.#offerSdp = offer.sdp
     this.#sentOfferSdp = offer.sdp
     const auth = await this.#signOutgoing('offer', offer.sdp)
+    this.#ensureCurrent(pc)
     this.#setState('connecting')
     this.#log(`Created offer for ${this.#remotePodId}`)
     return { type: 'offer', sdp: offer.sdp, ...auth }
@@ -544,10 +549,19 @@ export class WebRTCPeerConnection {
    * comparing SDP session ids, which recovers the same answer without any
    * cooperation from the sender.
    *
+   * With an `identity`, a renegotiation must name the same DTLS fingerprints as
+   * the peer's description that this connection was set up with: a peer keeps
+   * its certificate for as long as it keeps its RTCPeerConnection, and the
+   * proof of its key covers that certificate. One that names others is refused
+   * (`descriptionFailure` is `other-certificate`) and the connection stays as
+   * it is. A peer that has a new certificate sends a fresh offer.
+   *
    * @param {{type: string, sdp: string, renegotiation?: boolean}} offer
    * @returns {Promise<{type: 'answer', sdp: string, renegotiation?: boolean}>}
-   * @throws {Error} If the offer is a renegotiation but there is no live
-   *   connection to renegotiate -- the sender must start a fresh one.
+   * @throws {Error} If the offer is refused, or is a renegotiation but there is
+   *   no live connection to renegotiate -- the sender must start a fresh one --
+   *   or if another offer replaced the connection meanwhile (`superseded` is
+   *   then `true` on the error).
    */
   async handleOffer(offer) {
     this.#ensureNotClosed()
@@ -568,20 +582,22 @@ export class WebRTCPeerConnection {
     }
 
     if (this.#isRenegotiation(offer)) {
-      if (!this.#pc) {
+      const pc = this.#pc
+      if (!pc || (this.#identity && !this.#peerSdp())) {
         throw new Error(
           'Cannot answer a renegotiation offer: no existing connection — the peer must send a fresh offer',
         )
       }
+      this.#ensureSameCertificate('offer', offer.sdp)
       // Deliberately no #setState() and no new handlers: a renegotiation
       // keeps the DataChannel, the callbacks and the transport state it
       // already has. Data keeps flowing over the old path until the new one
       // is nominated -- that is what makes an ICE restart a repair rather
       // than a reconnection.
-      await this.#pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp })
+      await this.#step(pc, () => pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp }))
       await this.#flushPendingCandidates()
-      const answer = await this.#pc.createAnswer()
-      await this.#pc.setLocalDescription(answer)
+      const answer = await this.#step(pc, () => pc.createAnswer())
+      await this.#step(pc, () => pc.setLocalDescription(answer))
       this.#log(`Created renegotiation answer for ${this.#remotePodId}`)
       return { type: 'answer', sdp: answer.sdp, renegotiation: true, ...(await this.#signOutgoing('answer', answer.sdp, offer.sdp)) }
     }
@@ -591,7 +607,9 @@ export class WebRTCPeerConnection {
     // unreachable and, with a native stack, keeps threads and sockets alive.
     this.#releasePeerConnection()
 
-    this.#pc = new RTCPeerConnection(this.#rtcConfig())
+    const pc = this.#pc = new RTCPeerConnection(this.#rtcConfig())
+    // Before anything is awaited: what was proven, was proven on the connection before this one.
+    this.#resetBinding('answerer', null, null)
     this.#setupIceHandling()
     this.#setupConnectionStateHandling()
 
@@ -604,8 +622,9 @@ export class WebRTCPeerConnection {
     // the bulk label is treated as control, which is also the correct
     // behaviour for a hypothetical future peer that adds yet another
     // channel this build doesn't know about.
-    this.#pc.ondatachannel = (event) => {
+    pc.ondatachannel = (event) => {
       const chan = event.channel
+      if (this.#pc !== pc) return // of a connection before this one
       if (chan.label === BULK_CHANNEL_LABEL) {
         this.#bulkChannel = chan
         this.#setupDataChannel(chan, 'bulk')
@@ -619,12 +638,15 @@ export class WebRTCPeerConnection {
       }
     }
 
-    await this.#pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp })
+    await this.#step(pc, () => pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp }))
     await this.#flushPendingCandidates()
-    const answer = await this.#pc.createAnswer()
-    await this.#pc.setLocalDescription(answer)
-    this.#resetBinding('answerer', offer.sdp, answer.sdp)
+    const answer = await this.#step(pc, () => pc.createAnswer())
+    await this.#step(pc, () => pc.setLocalDescription(answer))
+    this.#offerSdp = offer.sdp
+    this.#answerSdp = answer.sdp
+    this.#maybeStartBinding()
     const auth = await this.#signOutgoing('answer', answer.sdp, offer.sdp)
+    this.#ensureCurrent(pc)
     this.#setState('connecting')
     this.#log(`Created answer for ${this.#remotePodId}`)
     return { type: 'answer', sdp: answer.sdp, ...auth }
@@ -633,14 +655,21 @@ export class WebRTCPeerConnection {
   /**
    * Apply the remote SDP answer (caller side, after receiving answer).
    *
+   * With an `identity`, the answer to a renegotiation is held to the same rule
+   * as a renegotiation offer, see `handleOffer()`.
+   *
    * @param {{type: string, sdp: string}} answer
    */
   async handleAnswer(answer) {
-    if (!this.#pc) throw new Error('No peer connection — call createOffer() first')
+    const pc = this.#pc
+    if (!pc) throw new Error('No peer connection — call createOffer() first')
     if (!answer || !answer.sdp) throw new Error('Invalid answer: missing sdp')
     await this.#checkIncoming('answer', answer, this.#sentOfferSdp)
-    await this.#pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp })
-    this.#answerSdp = answer.sdp
+    this.#ensureCurrent(pc)
+    if (this.#peerSdp()) this.#ensureSameCertificate('answer', answer.sdp)
+    await this.#step(pc, () => pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp }))
+    // The answerer of this connection gets one too, to a renegotiation it asked for: the binding is over the first two.
+    if (this.#role !== 'answerer') this.#answerSdp = answer.sdp
     this.#maybeStartBinding()
     await this.#flushPendingCandidates()
     this.#log(`Applied answer from ${this.#remotePodId}`)
@@ -929,9 +958,10 @@ export class WebRTCPeerConnection {
    */
   async reconnect({ force = false } = {}) {
     this.#ensureNotClosed()
-    if (!this.#pc) throw new Error('Cannot reconnect: no underlying connection — call createOffer() first')
+    const pc = this.#pc
+    if (!pc) throw new Error('Cannot reconnect: no underlying connection — call createOffer() first')
 
-    const signalingState = this.#pc.signalingState
+    const signalingState = pc.signalingState
     if (signalingState !== undefined && signalingState !== 'stable') {
       this.#log(`ICE restart for ${this.#remotePodId} skipped: negotiation already in flight (${signalingState})`)
       return null
@@ -941,8 +971,8 @@ export class WebRTCPeerConnection {
       return null
     }
 
-    const offer = await this.#pc.createOffer({ iceRestart: true })
-    await this.#pc.setLocalDescription(offer)
+    const offer = await this.#step(pc, () => pc.createOffer({ iceRestart: true }))
+    await this.#step(pc, () => pc.setLocalDescription(offer))
     this.#sentOfferSdp = offer.sdp
     const auth = await this.#signOutgoing('offer', offer.sdp)
     this.#log(`ICE restart offer created for ${this.#remotePodId}`)
@@ -1045,6 +1075,7 @@ export class WebRTCPeerConnection {
         if (local) closePeerConnection(pc)
         else try { pc.close() } catch (e) { silentCatch('webrtc', 'this', e) }
         this.#pc = null
+        for (const stop of this.#steps) stop()
       }
     } finally {
       this.#closing = false
@@ -1074,6 +1105,51 @@ export class WebRTCPeerConnection {
     if (this.#state === 'closed') {
       throw new Error('Connection is closed')
     }
+  }
+
+  /** After an await: is `pc` still the connection in use? A newer offer, or `close()`, may have replaced it. */
+  #ensureCurrent(pc) {
+    if (this.#pc === pc) return
+    this.#ensureNotClosed()
+    throw Object.assign(new Error('Superseded: another offer replaced this connection'), { superseded: true })
+  }
+
+  /** @type {Set<() => void>} What waits in `#step()`. */
+  #steps = new Set()
+
+  /**
+   * Wait for one step on `pc`, and throw as `#ensureCurrent()` does if it is
+   * not the connection in use any more. A browser never settles what still
+   * runs on a connection that was closed, so this does not wait for that.
+   * @template T
+   * @param {RTCPeerConnection} pc
+   * @param {() => Promise<T>} doStep
+   * @returns {Promise<T>}
+   */
+  async #step(pc, doStep) {
+    this.#ensureCurrent(pc)
+    let stop
+    try {
+      return await new Promise((resolve, reject) => {
+        this.#steps.add(stop = resolve)
+        Promise.resolve(doStep()).then(resolve, reject)
+      })
+    } finally {
+      this.#steps.delete(stop)
+      this.#ensureCurrent(pc)
+    }
+  }
+
+  /** The description of the peer that this connection was set up with, or null while there is none (or no identity). */
+  #peerSdp() { return this.#role === 'offerer' ? this.#answerSdp : this.#offerSdp }
+
+  /** With an identity, a renegotiation keeps the peer's certificate (see `handleOffer`); throws when it does not. */
+  #ensureSameCertificate(kind, sdp) {
+    if (!this.#identity) return
+    if (extractDtlsFingerprints(sdp).join() === extractDtlsFingerprints(this.#peerSdp()).join()) return
+    this.#descriptionFailure = 'other-certificate'
+    this.#log(`Refused ${kind} from ${this.#remotePodId}: other-certificate`)
+    throw new Error(`${kind} from ${this.#remotePodId} refused: other-certificate`)
   }
 
   /**
@@ -1130,6 +1206,7 @@ export class WebRTCPeerConnection {
     this.#dataChannel = null
     this.#bulkChannel = null
     this.#pc = null
+    for (const stop of this.#steps) stop()
     if (dc) {
       dc.onopen = null; dc.onmessage = null; dc.onclose = null; dc.onerror = null
       try { dc.close() } catch (e) { silentCatch('webrtc', 'release-dc', e) }
@@ -1154,11 +1231,12 @@ export class WebRTCPeerConnection {
     if (this.#pendingRemoteCandidates.length === 0) return
     const held = this.#pendingRemoteCandidates
     this.#pendingRemoteCandidates = []
+    const pc = this.#pc
     this.#log(`Applying ${held.length} ICE candidate(s) held for ${this.#remotePodId}`)
     for (const candidate of held) {
-      if (!this.#pc) return
+      if (!pc || this.#pc !== pc) return
       try {
-        await this.#pc.addIceCandidate(candidate)
+        await this.#step(pc, () => pc.addIceCandidate(candidate))
       } catch (err) {
         this.#log(`Ignored held ICE candidate from ${this.#remotePodId}: ${err?.message || err}`)
       }
@@ -1328,6 +1406,7 @@ export class WebRTCPeerConnection {
    * one to *send* on -- so it still receives from both.
    */
   #setupDataChannel(dc, kind, name = kind) {
+    const pc = this.#pc
     dc.onopen = () => {
       if (kind === 'control') {
         // With identity binding required the connection is not usable until
@@ -1341,6 +1420,8 @@ export class WebRTCPeerConnection {
       this.#log(`DataChannel (${kind}) open with ${this.#remotePodId}`)
     }
     dc.onmessage = (event) => {
+      // With an identity, a frame counts for the connection it came on: one that was replaced is not the one that is proven.
+      if (this.#identity && this.#pc !== pc) return
       const rawLen = event.data?.length || 0
       this.#stats.bytesReceived += rawLen
       this.#stats.messagesIn += 1
@@ -1424,10 +1505,12 @@ export class WebRTCPeerConnection {
     if (verdict.ok) {
       this.#descriptionVerified = true
       this.#descriptionFailure = null
+      this.#peerSigns = true
       return
     }
     this.#descriptionVerified = false
-    if (verdict.reason === 'unsigned' && !this.#requireSignedDescription) return // an older peer
+    // An older peer. One whose signed description has verified here signs all of them.
+    if (verdict.reason === 'unsigned' && !this.#requireSignedDescription && !this.#peerSigns) return
     this.#descriptionFailure = verdict.reason
     this.#log(`Refused ${kind} from ${this.#remotePodId}: ${verdict.reason}`)
     throw new Error(`${kind} from ${this.#remotePodId} refused: ${verdict.reason}`)
@@ -1436,6 +1519,7 @@ export class WebRTCPeerConnection {
   /** @param {'offerer'|'answerer'} role @param {string|null} offerSdp @param {string|null} answerSdp */
   #resetBinding(role, offerSdp, answerSdp) {
     if (!this.#identity) return
+    this.#bindingRound++
     clearTimeout(this.#bindingTimer)
     this.#bindingTimer = null
     this.#role = role
@@ -1456,10 +1540,11 @@ export class WebRTCPeerConnection {
    * description named. Runs once the control channel is open (DTLS is up by then).
    */
   async #verifyCertificateInUse(params) {
+    const round = this.#bindingRound
     const peerFingerprints = this.#role === 'offerer' ? params.answerFingerprints : params.offerFingerprints
     const algorithms = peerFingerprints.map((f) => f.split(' ')[0])
     const seen = await remoteCertificateFingerprints(this.#pc, algorithms)
-    if (this.#state === 'closed') return
+    if (this.#state === 'closed' || round !== this.#bindingRound) return
     if (!seen) {
       this.#certificateCheck = 'unavailable'
       this.#log(`Certificate in use with ${this.#remotePodId} is not exposed by this browser; not compared`)
@@ -1476,6 +1561,9 @@ export class WebRTCPeerConnection {
 
   #bindingStarted = false
   #pendingProof = null
+  // Raised whenever the connection is another one. Every check of the binding compares it after it has waited: what it
+  // found out is about the connection it began on.
+  #bindingRound = 0
 
   /** The transcript inputs, or null until both descriptions are known. */
   #bindingParams() {
@@ -1495,6 +1583,7 @@ export class WebRTCPeerConnection {
     const params = this.#bindingParams()
     if (!params || this.#dataChannel?.readyState !== 'open') return
     this.#bindingStarted = true
+    const round = this.#bindingRound
     if (!params.offerFingerprints.length || !params.answerFingerprints.length) {
       this.#failBinding('no-fingerprint')
       return
@@ -1512,9 +1601,9 @@ export class WebRTCPeerConnection {
     }
     createBindingProof(this.#identity, { ...params, signer: this.#role })
       .then((proof) => {
-        if (this.#state !== 'closed' && dc.readyState === 'open') dc.send(JSON.stringify(proof))
+        if (round === this.#bindingRound && this.#state !== 'closed' && dc.readyState === 'open') dc.send(JSON.stringify(proof))
       })
-      .catch((err) => this.#failBinding(`could not sign: ${err?.message || err}`))
+      .catch((err) => { if (round === this.#bindingRound) this.#failBinding(`could not sign: ${err?.message || err}`) })
     if (this.#pendingProof) {
       const held = this.#pendingProof
       this.#pendingProof = null
@@ -1529,20 +1618,24 @@ export class WebRTCPeerConnection {
       this.#pendingProof = frame // the descriptions are not both applied yet
       return
     }
+    const round = this.#bindingRound
     const verdict = await verifyBindingProof(frame, {
       ...params,
       expectedPodId: this.#remotePodId,
       peerRole: this.#role === 'offerer' ? 'answerer' : 'offerer',
     })
-    if (this.#state === 'closed' || this.#bound) return
+    if (round !== this.#bindingRound || this.#state === 'closed' || this.#bound) return
     if (!verdict.ok) {
       this.#failBinding(verdict.reason)
       return
     }
     // The proof covers the descriptions; the certificate in use must be the one they name.
     if (this.#certificateDone) await this.#certificateDone
-    if (this.#state === 'closed' || this.#bound) return
+    if (round !== this.#bindingRound || this.#state === 'closed' || this.#bound) return
     this.#bound = true
+    // Whoever replaces this connection has to prove the key too, also with `requirePeerBinding: false`: that is for peers
+    // that cannot, and this one can.
+    this.#bindingRequired = true
     clearTimeout(this.#bindingTimer)
     this.#bindingTimer = null
     this.#log(`Verified identity of ${this.#remotePodId}`)
@@ -2040,6 +2133,12 @@ export class WebRTCTransportAdapter extends MeshTransport {
       this._fire('error', err)
     })
   }
+
+  /**
+   * The pod id whose key the peer has proven on this connection (`WebRTCPeerConnection#bound`), else `null`.
+   * @returns {string|null}
+   */
+  get provenPodId() { return this.#connection.bound === true ? this.#connection.remotePodId : null }
 
   /**
    * Mark transport as connected.

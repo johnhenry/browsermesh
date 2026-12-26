@@ -120,6 +120,27 @@ describe('half-open inbound connections: the cap', () => {
     assert.equal(meshManager.getConnection('b').closes, 0)
   })
 
+  it('an offer that a newer one for the same connection replaced leaves the slot and the connection to that one', async () => {
+    const { offer, factory, meshManager } = setup({ maxHalfOpenInbound: 2 })
+    const conn = await meshManager.connectToPeer('a')
+    let replaced
+    conn.handleOffer = () => new Promise((resolve, reject) => { replaced = reject })
+    const first = offer('a')
+    while (!replaced) await tick()
+    conn.handleOffer = async () => ({ type: 'answer', sdp: 'a' })
+    await offer('a')
+    replaced(Object.assign(new Error('Superseded'), { superseded: true }))
+    await first
+    assert.equal(conn.closes, 0)
+    assert.equal(factory.halfOpenInbound.count, 1)
+    // Any other failure closes it and frees the slot.
+    const other = await meshManager.connectToPeer('b')
+    other.handleOffer = async () => { throw new Error('refused') }
+    await offer('b')
+    assert.equal(other.closes, 1)
+    assert.equal(factory.halfOpenInbound.count, 1)
+  })
+
   it('a different connection id of the same peer is a different slot', async () => {
     const { offer, factory } = setup({ maxHalfOpenInbound: 5 })
     await offer('a', 'one'); await offer('a', 'two')
