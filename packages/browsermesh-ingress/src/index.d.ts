@@ -145,7 +145,7 @@ export function serveHttpOnMesh(
   handler: Handler | { fetch: Handler } | null,
   options: ProviderOptions,
 ): {
-  /** Stop serving; resolves once the channels' close notices have left this pod. `graceMs` (default 0) lets the requests being answered finish first, for at most that long; requests that arrive meanwhile are refused (the ingress answers 503 `provider-stopping`). */
+  /** Stop serving; resolves once the channels' close notices have left this pod. `graceMs` (default 0) lets the requests being answered finish first, and waits until the ingress has the answers, for at most that long; requests that arrive meanwhile are refused (the ingress answers 503 `provider-stopping`). */
   stop(options?: { graceMs?: number }): Promise<void>
   stats(): Record<string, number | Record<string, number>> & { refusals: Record<string, number> }
 }

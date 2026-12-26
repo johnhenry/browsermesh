@@ -259,6 +259,10 @@ are decided in `browsermesh-apps`, below the ingress, so they hold for every pai
   closes the channel with the reason `done`; the ingress reads that as a goodbye and releases, where a channel that is lost is
   still held. The close is awaited, so a pod that closes it before its node does not lose it; closing it never touches the `http`
   link.
+- *The `http` channel says goodbye.* `stop({ graceMs })` asks the ingress `bye {}` on each `http` channel once the pod has sent its
+  last answers, and closes the channel after the reply. The ingress replies when no request on that channel waits for an answer and
+  no answer has unread bytes, because closing the channel drops those. An older ingress replies "unknown method". The link keeps
+  the order, so that says that the answers sent before have arrived. A pod that never asks is served as before.
 
 **What it does not do.** There is still no end-to-end confidentiality from the ingress operator: TLS ends in front of the
 listener and the operator reads and can change both directions (the README says so plainly). TLS passthrough, where the ingress

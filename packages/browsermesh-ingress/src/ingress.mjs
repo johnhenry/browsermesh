@@ -16,7 +16,7 @@ import {
 import { SlotRefused, createCollector, createInflight, createProgressMonitor, createRateLimiter, createUploadSlots, resolveLimits } from './limits.mjs'
 import { nodeLinkIdentity, resolvePeer } from './peer-identity.mjs'
 import {
-  CAPABILITIES_METHOD, FETCH_METHOD, HTTP_PROTOCOL, HTTP_VERSIONS, KIND_RESPONSE, KIND_REQUEST, SERVICES_METHOD, SERVICE_NAME_RE, STANDARD_ALLOW, STREAMING_VERSION, WIRE_METHODS,
+  BYE_METHOD, CAPABILITIES_METHOD, FETCH_METHOD, HTTP_PROTOCOL, HTTP_VERSIONS, KIND_RESPONSE, KIND_REQUEST, SERVICES_METHOD, SERVICE_NAME_RE, STANDARD_ALLOW, STREAMING_VERSION, WIRE_METHODS,
   isMethodToken, normalizeMethod, parseMethodPolicy, signedBytes, signedRequestBytes, sha256Hex, validateCapabilities, validateResponseHead, validateStreamMeta,
 } from './wire.mjs'
 
@@ -72,6 +72,9 @@ function resolveRetry(retry) {
   if (typeof nonIdempotent !== 'boolean') throw new TypeError('createMeshIngress: retry.nonIdempotent must be a boolean')
   return { attempts, on: new Set(on), nonIdempotent }
 }
+
+/** How often a stopping pod's `bye` looks whether its last answers have been read. */
+const BYE_POLL_MS = 10
 
 /**
  * @param {object} opts
@@ -337,6 +340,16 @@ export function createMeshIngress({
             if (!entry || entry.reader) throw new IngressError(400, 'bad-stream', 'No such request.')
             entry.reader = reader
             entry.readerReady.resolve(reader)
+          })
+          // Unread chunks of an answer are dropped when the channel closes, so a pod that is stopping hears when there are none.
+          let over = null
+          ch.onRequest(BYE_METHOD, async () => {
+            over ??= (async () => {
+              while (!ch.closed && (state.pending.size > 0 || streams.stats().incoming > 0)) await new Promise((r) => setTimeout(r, BYE_POLL_MS))
+              over = null
+            })()
+            await over
+            return {}
           })
         },
       })

@@ -316,8 +316,10 @@ node.registry.grantCapabilities(ingressPodId, ['protocol:http:open'])   // the r
 left this pod: that is how the ingress learns, at once, that the requests it was waiting on are over (a visitor of a request
 in flight is answered 502 `provider-closed`, not left to the request deadline). Do not close the node before it resolves: a
 close notice that has not left is lost with the link. `stop({ graceMs })` (default `0`: end everything now) first lets the
-requests being answered finish, for at most `graceMs` milliseconds; a request that arrives meanwhile is refused and the visitor
-is told 503 `provider-stopping` (with `Retry-After`); what is still being answered when the grace runs out is ended as above.
+requests being answered finish, and waits until the ingress has the answers and its visitors have read them, all for at most
+`graceMs` milliseconds. With `0` an answer that was sent just before can still be lost when the node closes. An ingress older than
+this confirms only that it has received the answers: a visitor that is still reading a large one then can get it cut off.
+A request that arrives meanwhile is refused and the visitor is told 503 `provider-stopping` (with `Retry-After`); what is still being answered when the grace runs out is ended as above.
 With `@johnhenry/browsermesh-apps` 0.28 or older on the pod the close notice is still sent but `stop()` has nothing to wait for
 (a channel's `close()` gave no promise), so it resolves at once and the notice can still be lost to a node closed straight after.
 
@@ -569,7 +571,7 @@ Say goodbye first, take the services down, close the node last, and wait for eac
 
 ```js
 await client.close()      // the names are given up and the ingress has heard it (it answers `bye`); at most `closeTimeoutMs`, 2 s
-await served.stop()       // the `http` channels close, and their close notices have left (add { graceMs } to let requests finish first)
+await served.stop()       // the `http` channels close, and their close notices have left (add { graceMs } so that requests finish and their answers arrive first)
 await node.shutdown()     // then the node
 node.meshManager.closeAll()   // and its connections, if the page is going to keep running
 ```
