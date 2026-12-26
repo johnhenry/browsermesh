@@ -1032,6 +1032,10 @@ founder for it.
   more than about 260,000 bytes together do not fit one message over WebRTC: that one object stays unknown to the other peer (logged as
   `manifest-sync:entry-not-sent`), and all others arrive. A peer that still has 0.31.0 gets the pages too, but cannot send a list of its
   own that is larger than one message.
+- **How many objects.** A bucket is meant for up to about 10,000 objects. The list is stored as one record, and each `put()`, `delete()`
+  and change from another peer writes all of it, so the time and memory for one change grow with the number of objects: in Node, with a
+  storage in memory, about 60 ms of computing and 70 MB for a moment with 10,000 objects, and 320 ms and 300 MB with 50,000. Deleted
+  objects stay in the list as a note that they are deleted. For more, use several buckets.
 
 ### Joining a bucket: pass the founder
 
