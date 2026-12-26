@@ -260,6 +260,7 @@ for (const without of [[], ['glare']]) {
 
 test('the side that answered restarts ICE while its page is busy', async ({ servers, open }) => {
   const { alice, bob } = await pair(open, servers.a, { identity: true })
+  await bob.evaluate(() => window.bm.rtcWatch())
   await alice.evaluate(() => window.bm.rtcOffer())
   await until(alice, () => window.bm.rtcOpen())
   await until(bob, () => window.bm.rtcOpen())
