@@ -565,6 +565,18 @@ describe('CrossOriginBridge: who can answer', () => {
     post('real', 'https://b.test', target)
     assert.equal((await done).peerId, 'real')
     assert.equal(listeners.size, 0)
+
+    for (const origin of ['https://b.test/', 'HTTPS://B.Test:443/app?x#y']) { // (#586)
+      const again = CrossOriginHandshake.initiate(target, origin, { timeout: 500 })
+      assert.equal(target.sent.at(-1).origin, 'https://b.test')
+      post('evil', 'https://evil.test', target)
+      post('real', 'https://b.test', target)
+      assert.equal((await again).peerId, 'real', origin)
+    }
+    const sent = target.sent.length
+    for (const origin of ['*', 'null', 'b.test', '', undefined, 'file:///x']) await assert.rejects(CrossOriginHandshake.initiate(target, origin, { timeout: 500 }), /one exact origin/, String(origin))
+    assert.equal(target.sent.length, sent, 'nothing is sent to an origin that is refused')
+    assert.equal(listeners.size, 0)
   })
 })
 

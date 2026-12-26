@@ -549,13 +549,14 @@ export class CrossOriginHandshake {
    * Initiate a handshake with a target window/iframe.
    *
    * @param {Window} targetWindow - The target context.
-   * @param {string} origin       - Expected origin of the target.
+   * @param {string} origin       - Expected origin of the target; of a URL, its origin counts. Not `'*'` or `'null'`.
    * @param {object} [opts]
    * @param {string} [opts.peerId]  - Suggested peer ID.
    * @param {number} [opts.timeout] - Timeout in ms (default 5000).
-   * @returns {Promise<{ peerId: string, port: MessagePort|null }>}
+   * @returns {Promise<{ peerId: string, port: MessagePort|null }>} Rejects at once for something that names no one origin.
    */
   static async initiate(targetWindow, origin, opts = {}) {
+    const exact = exactOrigin(origin)
     const peerId = opts.peerId || `peer_${Date.now().toString(36)}`
     const timeout = opts.timeout ?? 5000
 
@@ -568,7 +569,7 @@ export class CrossOriginHandshake {
       }, timerMs(timeout))
 
       const handler = (event) => {
-        if (event.origin !== origin || !isAnswerFrom(event, targetWindow, origin)) return
+        if (event.origin !== exact || !isAnswerFrom(event, targetWindow, exact)) return
         if (!event.data || event.data.type !== XO_HANDSHAKE_ACK) return
         clearTimeout(timer)
         if (typeof globalThis.removeEventListener === 'function') {
@@ -584,7 +585,7 @@ export class CrossOriginHandshake {
         globalThis.addEventListener('message', handler)
       }
 
-      targetWindow.postMessage({ type: XO_HANDSHAKE, peerId }, origin)
+      targetWindow.postMessage({ type: XO_HANDSHAKE, peerId }, exact)
     })
   }
 
