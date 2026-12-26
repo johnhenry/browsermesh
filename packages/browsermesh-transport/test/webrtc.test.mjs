@@ -1768,6 +1768,22 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     }
   })
 
+  it('the side that ignored such an offer makes the peer send it again as soon as the answer is there', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { low, high } = await pair()
+    const [fromLow, fromHigh] = [[], []]
+    low.conn.onResendOffer((o) => fromLow.push(o))
+    high.conn.onResendOffer((o) => fromHigh.push(o))
+    const offer = await overtaken(low, high, (d) => d)
+    assert.equal(fromLow.length, 1)
+    assert.equal((await high.conn.handleOffer(fromLow[0])).repeated, true)
+    t.mock.timers.tick(1000)
+    assert.deepEqual(fromHigh, [{ ...offer, sent: 2 }])
+    await high.conn.handleAnswer(await low.conn.handleOffer(fromHigh[0]))
+    t.mock.timers.tick(10_000)
+    assert.deepEqual([low.pc.signalingState, high.pc.signalingState, fromLow.length, fromHigh.length], ['stable', 'stable', 1, 1])
+  })
+
   it('an offer taken for an old one counts again when the peer goes on sending it, but not for copies of it', async (t) => {
     let now = 0
     t.mock.method(performance, 'now', () => now)
@@ -1797,6 +1813,17 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     for (const sent of [1, 1, 1, 1]) await assert.rejects(low.conn.handleOffer({ ...late, sent }), isIgnored)
     assert.equal(low.pc.signalingState, 'stable')
     await high.conn.handleAnswer(await low.conn.handleOffer(await restart(high)))
+  })
+
+  it('an old offer that counts again stays so while two offers without `glare` wait for each other', async () => {
+    const { low, high } = await pair()
+    const { glare, ...late } = await restart(low)
+    await high.conn.handleAnswer(await low.conn.handleOffer(await restart(high)))
+    await restart(high)
+    for (const [sent, message] of [[1, /an old offer/], [2, /an old offer/], [3, /both sides/], [4, /both sides/]]) {
+      await assert.rejects(high.conn.handleOffer({ ...late, sent }), message)
+    }
+    assert.equal((await high.conn.handleOffer({ ...late, sent: 5 })).type, 'answer')
   })
 
   it('an offer that comes twice gets the same answer, and an own offer made since stays', async () => {

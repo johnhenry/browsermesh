@@ -827,15 +827,13 @@ export class WebRTCPeerConnection {
   #isPast({ sdp, sent }) {
     const generation = generationOf(sdp)
     const past = this.#pastGenerations.get(generation)
-    if (!past) return false
+    if (!past || past.times >= SENT_AGAIN) return false
     const now = performance.now()
     if (Number.isSafeInteger(sent) ? sent <= past.sent : now - past.at < RESEND_OFFER_MS * 0.9) return true
     if (Number.isSafeInteger(sent)) past.sent = sent
     past.at = now
     past.times += 1
-    if (past.times < SENT_AGAIN) return true
-    this.#pastGenerations.delete(generation)
-    return false
+    return past.times < SENT_AGAIN
   }
 
   #forgetPeerOffers() {
@@ -885,6 +883,7 @@ export class WebRTCPeerConnection {
       this.#ownPastGenerations.delete(past)
     }
     this.#ownGenerations = [generation]
+    const own = this.#ownOffer
     this.#dropOwnOffer()
     this.#answeredOffer = null
     // The peer gave its own offer up for this answer, unless it made that offer later. An earlier release does not say so; then
@@ -892,6 +891,9 @@ export class WebRTCPeerConnection {
     const ignored = this.#ignoredOffer
     if (ignored && !ignored.answeredUs && (ignored.after || answer.repeated !== true)) this.#endGeneration(generationOf(ignored.sdp))
     this.#ignoredOffer = null
+    // The peer still waits with that offer, and does not know that it can send it again now. A second copy of the offer that it
+    // has answered tells it to.
+    if (ignored?.answeredUs && own?.offer) this.#giveOutAgain(own)
     // The answerer of this connection gets one too, to a renegotiation it asked for: the binding is over the first two.
     if (this.#role !== 'answerer') this.#answerSdp = answer.sdp
     this.#maybeStartBinding()
@@ -971,7 +973,7 @@ export class WebRTCPeerConnection {
     // connection then (tests/browser/webrtc-binding.spec.mjs).
     const sdp = this.#pc.remoteDescription?.sdp
     if (!sdp || isOfOtherGeneration(candidate, sdp)) {
-      if ((this.#ignoredOffer && !this.#ignoredOffer.answeredUs && isOfGeneration(candidate, this.#ignoredOffer.sdp)) || this.#pastGenerations.has(ufragOf(candidate))) return Promise.resolve(false)
+      if ((this.#ignoredOffer && !this.#ignoredOffer.answeredUs && isOfGeneration(candidate, this.#ignoredOffer.sdp)) || this.#pastGenerations.get(ufragOf(candidate))?.times < SENT_AGAIN) return Promise.resolve(false)
       if (isTooLargeToHold(candidate)) {
         this.#log(`Dropped an early ICE candidate from ${this.#remotePodId}: too large`)
         return Promise.resolve(false)
@@ -1290,16 +1292,20 @@ export class WebRTCPeerConnection {
     return own.offer
   }
 
+  #giveOutAgain(own) {
+    if (this.#resendOfferCbs.length === 0) return
+    const offer = this.#sendAgain(own)
+    for (const cb of this.#resendOfferCbs) {
+      try { cb(offer) } catch (e) { silentCatch('webrtc', 'swallow', e) }
+    }
+  }
+
   #resendOwnOffer() {
     const own = this.#ownOffer
     if (own.resend) return
     own.resend = setTimeout(() => {
       own.resend = null
-      if (this.#resendOfferCbs.length === 0) return
-      const offer = this.#sendAgain(own)
-      for (const cb of this.#resendOfferCbs) {
-        try { cb(offer) } catch (e) { silentCatch('webrtc', 'swallow', e) }
-      }
+      this.#giveOutAgain(own)
     }, this.#isLost(own) ? 0 : RESEND_OFFER_MS)
     own.resend.unref?.()
   }
