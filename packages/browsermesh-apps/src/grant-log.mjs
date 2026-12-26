@@ -509,8 +509,8 @@ export class GrantLog {
   #newsSeq = 0
   /** `seq` of the last grant. */
   #grantsSeq = 0
-  /** @type {{version: number, hashes: Array<[number, number]>, digest: string}} The hashes of what `outgoing()` gives. */
-  #hashed = { version: -1, hashes: [], digest: '' }
+  /** @type {{version: number, hashes: Array<[number, number]>, digest: string, bytes: number}} The hashes of what `outgoing()` gives. */
+  #hashed = { version: -1, hashes: [], digest: '', bytes: 0 }
 
   /** @type {Set<string>} `keyOf()` of every revocation held. */
   #revoked = new Set()
@@ -1485,11 +1485,13 @@ export class GrantLog {
 
   #hashes() {
     if (this.#hashed.version !== this.#version) {
+      let bytes = 0
       const hashes = this.outgoing().map((element) => {
+        bytes += element.length
         const held = this.#records.get(element)
         return held.hash ??= hashOf(element)
       })
-      this.#hashed = { version: this.#version, hashes, digest: `${hashes.length}-${encodeTable(tableOf(hashes, 1))}` }
+      this.#hashed = { version: this.#version, hashes, digest: `${hashes.length}-${encodeTable(tableOf(hashes, 1))}`, bytes }
     }
     return this.#hashed
   }
@@ -1497,6 +1499,16 @@ export class GrantLog {
   /** @returns {string} The same for two logs that give the same `outgoing()`. */
   digest() {
     return this.#hashes().digest
+  }
+
+  /** @returns {number} The size of `outgoing()`. */
+  get bytes() {
+    return this.#hashes().bytes
+  }
+
+  /** @param {Array<{element: string}>} elements @returns {boolean} Whether one of them is not held here. */
+  lacksAnyOf(elements) {
+    return elements.some((entry) => !this.#records.has(entry?.element))
   }
 
   /** @returns {Uint32Array} The digests of the parts of `outgoing()`: see `internal/admin-sync.mjs`. */
@@ -1646,6 +1658,8 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
             ctx.emit('grant-log:revoke-applied', { resource, pubKey, removed })
             if (removed.includes(grantLog.adminScope)) {
               ctx.emit('grant-log:admin-changed', { resource, pubKey, action: 'revoked' })
+              // A store that is opened later does not ask it for the log.
+              for (const node of [pubKey, spokenFor.get(pubKey)]) if (node !== undefined && !sendsForAdmin(node)) mySources().delete(node)
             }
           }
           if (typeof onGrantChange === 'function') onGrantChange(change)
@@ -1727,7 +1741,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
 
       async function receive(from, { orSet, speaksFor }, page) {
         if (closed) return
-        admins.touch(from)
+        if (grantLog.lacksAnyOf(orSet.elements)) admins.touch(from)
         const before = grantLog.newsSeq
         const wasAdmin = adminNodes().size > 0
         const speakers = await grantLog.speakersOf(from, speaksFor)
@@ -2027,6 +2041,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
       const admins = createAdminSync({
         grantLog,
         adminNodes,
+        sources: whomToAsk,
         send: async (to, message) => { await ctx.sendTo(to, envelopeType, { resource, ...message }) },
         sendElements: (to, elements, may) => sendPages(to, undefined, { elements, may }),
         onGivenUp: (to) => {

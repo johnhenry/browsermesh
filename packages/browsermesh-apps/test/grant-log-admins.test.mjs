@@ -75,6 +75,10 @@ function createLinks({ drop } = {}) {
       nodes.set(podId, { node, listeners })
       return node
     },
+    /** A message made by the test: it is not in `sent`, and `drop` does not see it. */
+    fake(from, to, data) {
+      setTimeout(() => { if (!down.has(pair(from, to))) for (const cb of nodes.get(to).listeners) cb(from, data) }, DELAY_MS)
+    },
     disconnect(a, b) {
       down.add(pair(a, b))
       nodes.get(a).node.registry.disconnect(b)
@@ -283,5 +287,120 @@ describe('admins with an earlier release', () => {
     await sleep(500)
     assert.ok(links.bytes < logBytes, `${links.bytes} bytes for one grant, the log has ${logBytes}`)
     assert.deepEqual(admins.flatMap(({ notTold }) => notTold), [])
+  })
+})
+
+describe('one peer does not hold up the others', { concurrency: true }, () => {
+  const have = (digest, store) => ({ type: 'grant-log', resource: RESOURCE, have: { digest, store } })
+  const page = (id, i, elements) => ({ type: 'grant-log', resource: RESOURCE, orSet: { elements: elements.map((element) => ({ element, tags: ['r'] })) }, page: { id, i, n: 4000 } })
+
+  /** A node without rights that is connected to `to`. */
+  async function connectNode(links, to) {
+    const wallet = new IdentityWallet({ identityManager: new MeshIdentityManager({}) })
+    const { podId } = await wallet.createIdentity('another')
+    const node = links.node({ podId, wallet })
+    links.connect(podId, to)
+    return node
+  }
+
+  /** It opens its store again, and the others connect a moment later, when `node` has sent what it sends. */
+  async function reopen(links, again, others, meanwhile) {
+    await again.handle.teardown()
+    for (const { podId } of others) links.disconnect(podId, again.podId)
+    again.open()
+    await meanwhile()
+    await sleep(100)
+    const start = performance.now()
+    for (const { podId } of others) links.connect(podId, again.podId)
+    await waitFor(() => knows('someone', 'extra-99')(again), 'it has the log', 30_000)
+    return performance.now() - start
+  }
+
+  it('a store that was opened again fetches from the admins it knows, whoever else offers a log', { timeout: 60_000 }, async (t) => {
+    const { links, admins: [alice, bob] } = await createAdmins(t, 2, { records: 100 })
+    const node = await connectNode(links, bob.podId)
+    let n = 0
+    const timer = setInterval(() => {
+      for (let i = 0; i < 10; i += 1) node.sendTo(bob.podId, have(`${n += 1}-x`, `store-${i}`))
+      node.sendTo(bob.podId, page('p', n % 4000, [`x-${n}`]))
+    }, 50)
+    t.after(() => clearInterval(timer))
+    links.sent.length = 0
+    const ms = await reopen(links, bob, [alice], async () => {})
+    assert.ok(ms < 1500, `${ms.toFixed(0)} ms`)
+    await sleep(1000)
+    assert.equal(links.sent.filter(({ to, data }) => to === node.podId && isNew(data)).length, 0)
+  })
+
+  for (const [name, answers] of [['never answers', false], ['sends empty pages', true]]) {
+    it(`an admin that offers many stores and ${name}`, { timeout: 90_000 }, async (t) => {
+      let silent = null
+      const { links, admins: [alice, bob, carol] } = await createAdmins(t, 3, { records: 100, drop: (from) => from === silent })
+      silent = carol.podId
+      const send = (data) => links.fake(carol.podId, bob.podId, data)
+      let n = 0
+      const timer = setInterval(() => {
+        n += 1
+        send(have(`${n}-x`, `store-${n % 1000}`))
+        if (answers) send(page('p', n % 4000, []))
+      }, 20)
+      t.after(() => clearInterval(timer))
+      for (let i = 0; i < 1000; i += 1) send(have('1-x', `store-${i}`))
+      await sleep(200)
+      for (const who of ['dave', 'erin']) {
+        const start = performance.now()
+        await alice.api.grant(who, 'read')
+        await waitFor(() => knows(who, 'read')(bob), 'bob knows of it', 20_000)
+        const ms = performance.now() - start
+        assert.ok(ms < 3000, `${ms.toFixed(0)} ms`)
+      }
+
+      // Also while its log is empty, as carol was one of its admins.
+      const ms = await reopen(links, bob, [alice], async () => { send(have('1-x', 'store-1')) })
+      assert.ok(ms < 1500, `${ms.toFixed(0)} ms`)
+    })
+  }
+
+  it('answers from which nothing new comes are asked for less and less', { timeout: 60_000 }, async (t) => {
+    let silent = null
+    const { links, admins: [, bob, carol] } = await createAdmins(t, 3, { records: 100, drop: (from) => from === silent })
+    silent = carol.podId
+    let n = 0
+    const wants = () => links.sent.filter(({ to, data }) => to === carol.podId && data.want)
+    const seen = new Set()
+    links.sent.length = 0
+    const timer = setInterval(() => {
+      links.fake(carol.podId, bob.podId, have(`${n += 1}-x`, 'store'))
+      for (const { data: { want } } of wants()) {
+        if (seen.has(want.id)) continue
+        seen.add(want.id)
+        links.fake(carol.podId, bob.podId, { type: 'grant-log', resource: RESOURCE, gave: { id: want.id, ok: true } })
+      }
+    }, 10)
+    t.after(() => clearInterval(timer))
+    await sleep(8000)
+    assert.ok(wants().length >= 3 && wants().length <= 8, `${wants().length}`)
+  })
+
+  it('an admin that asks for everything again and again gets it a few times', { timeout: 90_000 }, async (t) => {
+    const { links, admins: [alice, bob], logBytes } = await createAdmins(t, 2, { records: 1500 })
+    await alice.api.grant('carol', 'read')
+    await waitFor(() => knows('carol', 'read')(bob), 'bob knows of it')
+    const { store } = links.sent.find(({ from, data }) => from === alice.podId && data.have?.store).data.have
+    links.sent.length = 0
+    let n = 0
+    const timer = setInterval(() => {
+      const table = (n += 1).toString(16).padStart(16, '0') + '0'.repeat(240)
+      links.fake(bob.podId, alice.podId, { type: 'grant-log', resource: RESOURCE, want: { id: `w-${n}`, store, have: table } })
+    }, 20)
+    t.after(() => clearInterval(timer))
+    await sleep(10_000)
+    clearInterval(timer)
+    const bytes = links.sent.filter(({ to, data }) => to === bob.podId && data.page).reduce((sum, { size }) => sum + size, 0)
+    assert.ok(bytes > logBytes / 2 && bytes < 6 * logBytes, `${bytes} bytes, the log has ${logBytes}`)
+
+    // And it still hears of a grant, when those that wait are answered or refused.
+    await alice.api.grant('dave', 'read')
+    await waitFor(() => knows('dave', 'read')(bob), 'bob knows of it', 40_000)
   })
 })
