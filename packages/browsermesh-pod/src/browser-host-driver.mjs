@@ -138,6 +138,14 @@ export function createInPageDriver({
     throw new Error('createInPageDriver: no BroadcastChannel available — pass opts.BCConstructor for a fake')
   }
 
+  // A child that has gone to another site is sent nothing. '*' only where the page has no address to resolve
+  // `podUrl` against, or the URL has no origin of its own (`data:`, `file:`).
+  let childOrigin = '*'
+  try {
+    const { origin } = new URL(podUrl, g.location?.href)
+    if (origin !== 'null') childOrigin = origin
+  } catch { /* a relative URL and no address */ }
+
   /** @type {Map<string, object>} name -> pod record */
   const pods = new Map()
   /** @type {Set<(event: object) => void>} */
@@ -389,7 +397,7 @@ export function createInPageDriver({
         throw new PodHostDriverError(POD_HOST_ERROR.EBUSY, `pod '${name}' has no reachable postMessage target`, { name })
       }
       if (record.handle.kind === 'worker') target.postMessage(envelope)
-      else target.postMessage(envelope, '*')
+      else target.postMessage(envelope, childOrigin)
       return { delivered: true, to: msg?.to ?? null }
     },
 

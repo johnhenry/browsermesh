@@ -68,6 +68,18 @@ function refusalOf(e, phase) {
   return refusalAnswer('connect-failed', { detail: 'failed' })
 }
 
+/** Whether the grant that `still` asks about is there. One that cannot be asked about is gone. */
+const holds = (still) => { try { return still?.() ?? true } catch { return false } }
+
+/**
+ * Whether a connection's grant went without a recheck ending it: it may have gone while the request was verified or `deny` was
+ * asked, before the connection was listed for a recheck to find. Asked before and after each dial.
+ */
+const gone = (conn) => !conn.ended && !holds(conn.still)
+
+/** Thrown to leave a dial whose connection was ended meanwhile: the answer is then the end's (`endedAnswer`). */
+const dialEnded = () => Object.assign(new Error('ended'), { code: 'ENDED' })
+
 /** The answer for a connection that was ended while it was still being made: the provider stopped, the grant went, or the destination reset it. */
 const endedAnswer = (conn) => (conn.endReason === 'shutdown' ? refusalAnswer('shutting-down')
   : conn.endReason === 'revoked' ? refusalAnswer('no-grant')
@@ -256,8 +268,10 @@ export function createMeshEgress({
   }
 
   function authoriseResolve(peer, name) {
-    if (can(peer, 'egress:dns:*', 'resolve')) return wideOn ? { ok: true, via: 'wide' } : { ok: false, code: 'wide-not-acknowledged' }
-    if (can(peer, `egress:dns:${name}`, 'resolve')) return { ok: true, via: 'exact' }
+    const every = () => can(peer, 'egress:dns:*', 'resolve')
+    const exact = () => can(peer, `egress:dns:${name}`, 'resolve')
+    if (every()) return wideOn ? { ok: true, via: 'wide', still: every } : { ok: false, code: 'wide-not-acknowledged' }
+    if (exact()) return { ok: true, via: 'exact', still: exact }
     return { ok: false, code: 'no-grant' }
   }
 
@@ -725,6 +739,7 @@ export function createMeshEgress({
       chan.conns.set(conn.cid, conn)
       conns.add(conn)
       try {
+        if (gone(conn)) { endConnection(conn, 'revoked'); throw dialEnded() }
         const timeoutMs = limits.connectTimeoutMs
         const guard = deferred()
         const timer = unref(setTimeout(() => { conn.ac.abort(new Error('connect timeout')); guard.reject(Object.assign(new Error('connect timed out'), { code: 'TIMEOUT' })) }, timeoutMs))
@@ -738,6 +753,7 @@ export function createMeshEgress({
         conn.socket.on('close', () => endConnection(conn, conn.originEnded ? 'closed' : 'origin-error'))
         conn.address = text(dialed.address, 64)
         conn.addressClass = text(dialed.class, 32)
+        if (gone(conn)) endConnection(conn, 'revoked')
         if (conn.ended) { conn.socket.destroy(); return refuse(req, 'tcp', endedAnswer(conn), { detail: conn.endReason }) }
         // Wide mode is public addresses only, whatever a dial was configured to allow for named destinations.
         if (grant.via === 'wide' && dialed.class !== 'public') {
@@ -869,10 +885,17 @@ export function createMeshEgress({
           if (identifyConsumers) outgoing.push([CONSUMER_HEADER, peer])
           const wideHop = grant.via === 'wide'
           const checkedDial = async (d) => {
+            if (gone(conn)) endConnection(conn, 'revoked')
+            if (conn.ended) throw dialEnded()
             const dialed = await dial({ host: d.host, port: d.port, wide: wideHop, signal: conn.ac.signal, timeoutMs: d.timeoutMs ?? limits.connectTimeoutMs })
             if (!dialed || typeof dialed !== 'object' || !dialed.socket || typeof dialed.socket.on !== 'function') throw Object.assign(new Error('dial returned no socket'), { code: 'FAILED' })
             conn.address = text(dialed.address, 64)
             conn.addressClass = text(dialed.class, 32)
+            if (gone(conn)) endConnection(conn, 'revoked')
+            if (conn.ended) {
+              try { dialed.socket.destroy() } catch { /* closed */ }
+              throw dialEnded()
+            }
             if (wideHop && dialed.class !== 'public') {
               try { dialed.socket.destroy() } catch { /* closed */ }
               throw Object.assign(new Error('refused'), { code: 'ADDRESS_REFUSED', refused: [{ class: dialed.class }] })
@@ -982,6 +1005,7 @@ export function createMeshEgress({
       chan.conns.set(conn.cid, conn)
       conns.add(conn)
       try {
+        if (gone(conn)) { endConnection(conn, 'revoked'); throw dialEnded() }
         const timeoutMs = limits.connectTimeoutMs
         const guard = deferred()
         const timer = unref(setTimeout(() => { conn.ac.abort(new Error('connect timeout')); guard.reject(Object.assign(new Error('connect timed out'), { code: 'TIMEOUT' })) }, timeoutMs))
@@ -993,7 +1017,8 @@ export function createMeshEgress({
         conn.socket.on('close', () => endConnection(conn, 'origin-error'))
         conn.address = text(dialed.address, 64)
         conn.addressClass = text(dialed.class, 32)
-        if (conn.ended) return refuse(req, 'udp', endedAnswer(conn), { detail: conn.endReason })
+        if (gone(conn)) endConnection(conn, 'revoked')
+        if (conn.ended) { try { conn.socket.close() } catch { /* closed */ } return refuse(req, 'udp', endedAnswer(conn), { detail: conn.endReason }) }
         // Wide mode is public addresses only, whatever a dial was configured to allow for named destinations.
         if (grant.via === 'wide' && dialed.class !== 'public') {
           endConnection(conn, 'closed')
@@ -1061,6 +1086,7 @@ export function createMeshEgress({
         endConnection(conn, 'closed', { notify: false })
         return refuse(req, 'wisp', answer)
       }
+      if (gone(conn)) endConnection(conn, 'revoked')
       if (conn.ended) return refuse(req, 'wisp', endedAnswer(conn), { detail: conn.endReason })
       conn.opened = true
       conn.state = 'awaiting-up'
@@ -1108,6 +1134,7 @@ export function createMeshEgress({
         try { vetoed = (await deny({ peer, host: req.name, port: 0 })) === true } catch { vetoed = true }
         if (vetoed) return refuse(req, 'dns', refusalAnswer('destination-refused'))
       }
+      if (!holds(grant.still)) return refuse(req, 'dns', refusalAnswer('no-grant')) // it went while the request was verified or `deny` was asked
       const startedAt = now()
       counters.lookups += 1
       peerStats(peer).lookups += 1
@@ -1115,14 +1142,19 @@ export function createMeshEgress({
       const guard = deferred()
       const timer = unref(setTimeout(() => { ac.abort(new Error('lookup timeout')); guard.reject(Object.assign(new Error('lookup timed out'), { code: 'LOOKUP_FAILED' })) }, limits.connectTimeoutMs))
       let answers
+      let failed
       try {
         answers = await Promise.race([resolve({ name: req.name, wide: grant.via === 'wide', signal: ac.signal, timeoutMs: limits.connectTimeoutMs }), guard.promise])
         if (!Array.isArray(answers)) throw Object.assign(new Error('resolve returned no list'), { code: 'LOOKUP_FAILED' })
       } catch (e) {
-        const answer = refusalOf(e, 'resolve')
-        meter({ peer, form: 'dns', connections: 1, bytesUp: 0, bytesDown: 0, durationMs: Math.max(0, now() - startedAt), reason: answer.code, final: true })
-        return refuse(req, 'dns', answer)
+        failed = refusalOf(e, 'resolve')
       } finally { clearTimeout(timer) }
+      // The grant may have gone since it was asked about. Then nothing is told, not even whether the name exists.
+      if (!holds(grant.still)) failed = refusalAnswer('no-grant')
+      if (failed) {
+        meter({ peer, form: 'dns', connections: 1, bytesUp: 0, bytesDown: 0, durationMs: Math.max(0, now() - startedAt), reason: failed.code, final: true })
+        return refuse(req, 'dns', failed)
+      }
       const addresses = []
       for (const a of answers) {
         const address = typeof a === 'string' ? a : a?.address
@@ -1173,9 +1205,7 @@ export function createMeshEgress({
   function recheck(peer) {
     for (const conn of [...conns]) {
       if (peer !== undefined && conn.peer !== peer) continue
-      let ok = false
-      try { ok = conn.still?.() ?? true } catch { ok = false }
-      if (!ok) endConnection(conn, 'revoked')
+      if (!holds(conn.still)) endConnection(conn, 'revoked')
     }
     // A Wisp stream whose destination grant went is closed on its own; the session lives while its opt-in does.
     wispGuard?.endStreams((s) => (peer === undefined || s.conn.client === peer) && s.grant?.still && !s.grant.still(), 'revoked')

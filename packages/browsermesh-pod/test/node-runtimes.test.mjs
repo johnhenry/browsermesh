@@ -21,6 +21,7 @@ const FIXTURES = path.join(fileURLToPath(new URL('.', import.meta.url)), 'fixtur
 const MODULES = {
   probe: path.join(FIXTURES, 'probe.mjs'),
   broken: path.join(FIXTURES, 'broken.mjs'),
+  oddErrors: path.join(FIXTURES, 'odd-errors.mjs'),
 }
 const SPEC = { name: 'pod', lane: 'node', run: { kind: 'module', ref: 'probe' } }
 
@@ -51,6 +52,43 @@ for (const [label, makeRuntime] of Object.entries(RUNTIMES)) {
     let made
     before(() => { made = makeDriver() })
     after(async () => { await made.cleanup() })
+
+    it('a module that sends an error that is not a text ends the request, and not the host', async () => {
+      await made.driver.spawn({ ...SPEC, name: 'run-odd', run: { kind: 'module', ref: 'oddErrors' } })
+      await assert.rejects(made.driver.send('run-odd', { payload: 1 }), /not a text/)
+    })
+
+    it('a reply that is not JSON: the channel of a process refuses it, a worker hands it over', async () => {
+      await made.driver.spawn({ ...SPEC, name: 'run-reply', run: { kind: 'module', ref: 'oddErrors' } })
+      for (const payload of ['big', 'cycle', 'function']) {
+        const sent = made.driver.send('run-reply', { payload })
+        if (made.driver.runtime.kind === 'worker_threads' && payload !== 'function') assert.equal((await sent).delivered, true)
+        else if (payload !== 'function') await assert.rejects(sent, (err) => err.code === POD_HOST_ERROR.EINVAL && /failed the request/.test(err.message))
+        else await sent.catch((err) => assert.match(err.message, /failed the request/))
+      }
+    })
+
+    it('a binary reply does not end the pod', { timeout: 60_000 }, async () => {
+      await made.driver.spawn({ ...SPEC, name: 'run-binary', run: { kind: 'module', ref: 'oddErrors' } })
+      const isWorker = made.driver.runtime.kind === 'worker_threads'
+      for (const type of ['Uint8Array', 'Float32Array', 'ArrayBuffer', 'nested']) {
+        const bytes = isWorker ? 20 * 1024 * 1024 : 1024
+        const { reply } = await made.driver.send('run-binary', { payload: { type, bytes } })
+        if (isWorker) assert.equal((reply.rows?.[1].data ?? reply).byteLength, bytes)
+      }
+      assert.equal((await made.driver.status('run-binary')).state, 'registered')
+    })
+
+    it('keeps the beginning of a very long line, and the lines after it', async () => {
+      const lines = []
+      made.driver.onEvent((e) => { if (e.kind === POD_HOST_EVENT_KIND.LOG && e.data.name === 'run-long') lines.push(e.data.chunk) })
+      await made.driver.spawn({ ...SPEC, name: 'run-long', run: { kind: 'module', ref: 'oddErrors' } })
+      await made.driver.send('run-long', { payload: 'long line' })
+      for (let i = 0; i < 100 && lines.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.equal(lines.length, 2)
+      assert.ok(lines[0].length < 70_000, `${lines[0].length} characters`)
+      assert.equal(lines[1], 'next')
+    })
 
     it('loads the catalog module, answers send, and captures its log line', async () => {
       const events = []

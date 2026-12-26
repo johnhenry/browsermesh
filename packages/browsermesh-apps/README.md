@@ -852,6 +852,46 @@ decisions to every peer independently enforcing them (each peer replays the
 merged log into its own, unmodified `PeerRegistry.grantCapabilities()`/
 `revokeCapabilities()`).
 
+A revocation takes effect at once where it is made, and then every peer that
+the log names is told, not only the one that lost access. `revoke()` of
+`CloudStorage` and `MeshKv` resolves with
+`{ confirmed, unconfirmed: [{ peer, reason, hasAccess }] }`. A peer in
+`unconfirmed` may still serve what it holds to the one that lost access. It is
+told again until it confirms, and whenever it connects, as long as a store of an
+admin that knows of the revocation is open: the log is in memory. Peers with
+0.31.0 or earlier apply a revocation but cannot confirm it, so they stay in
+`unconfirmed`. With `createGrantLogService()` directly, await
+`revocationsConfirmed()` after `revoke()` for the same result.
+
+`syncWith()` of that service sends one log at a time to each peer; a revocation
+does not wait for it. It rejects with `code: 'GRANT_LOG_NOT_CONFIRMED'` if a peer
+that answered before does not confirm the log, for example because its store is
+closed, and so do `grant()` of `CloudStorage` and `MeshKv`. The grant is made
+here: call `grant()` again when the store is open. A store that was closed and
+opened again asks the founder, and the admins that it had the log from, for it.
+An admin identity need not be the pod id of a node (`signedByPodId`): the node
+shows its peers a statement signed by that identity. The statement never
+expires; only revoking `admin` from the identity ends it. Peers after 0.31.0 take
+grants from such a node only if it is newer than 0.31.0 too. `unconfirmed` lists
+such an identity as well, with `signsOn`, the node that signs with it: the
+identity can also be the pod id of a second device, which was then not told. If it
+is no pod id anywhere, you can ignore that entry.
+
+A removed admin may still be able to let somebody in. If you no longer trust an
+admin, make a new bucket.
+
+```js
+const { unconfirmed } = await store.revoke(peer, ['read', 'write', 'list'])
+if (unconfirmed.length > 0) console.warn('not told yet:', unconfirmed)
+```
+
+A revocation does not change the bucket's key. The peer that lost access keeps
+the key, the entries of the list and the objects that it has. It can also read
+another object, a later one too, if it gets both the object's entry and its
+data from anywhere: a peer in `unconfirmed`, a member that passes them on, or a
+copy of somebody's storage. For data that must stay secret from it whatever the
+others do, make a new bucket and grant the remaining peers access to that.
+
 `key-distribution.mjs`'s `createKeyDistributionService()` builds on top of
 `GrantLog`'s change notifications: whenever a peer's merged, effective grants
 on a bucket go from none to some, a peer that already holds that bucket's
@@ -1856,6 +1896,7 @@ const handle = attachService(peerNode, undefined, createPodHostService({
   resource: 'pod-host',        // ACL resource every verb is checked against
   auditChain,                  // optional; writes PLACEMENT_AUDIT records
   hostLabel: 'alice-laptop',
+  statusTimeoutMs: 5000,       // how long a spawn waits for driver.status(); Infinity: no limit
 }))
 
 handle.api.describe()
@@ -1958,6 +1999,21 @@ events (its log and lifecycle events go only to the owner and to requesters
 granted something on the pod). A refusal answers `EACCES`, emits
 `pod-host:denied` and writes a `placement_denied` record. Separate resources
 remain the way to keep tenants' scopes apart.
+
+Who gets a pod's events is asked again for every event: a requester that no
+longer holds a verb on the host, or neither owns the pod nor holds a verb on it,
+is sent none. The earlier owner of a name that is used again has no part in the
+new pod, from the moment the spawn begins. Nor does the new owner see the `env`
+values and `run.input` of the earlier pod; until the driver has the new one, its
+other verbs answer `EBUSY`. A spawn of a name that has a pod is refused with
+`EEXIST` before the driver is asked to start it, and so is the second of two
+spawns of one name at the same time. A spawn asks the driver's `status()` first: if that takes longer than
+`statusTimeoutMs` it fails with `ETIMEDOUT`, and if it fails with anything but
+`ENOENT`, the request fails with it.
+
+The last requester that spawned a name keeps it after the pod is gone. A pod
+that the host then starts itself, directly on the driver, under that name is
+that requester's too: use a name of your own for such a pod.
 
 `describe()` is **not** gated, and travels on its own `pod-host:describe`
 envelope rather than as a ninth verb: it returns only what the host would

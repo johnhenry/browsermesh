@@ -1,5 +1,104 @@
 # Changelog
 
+## 0.32.0
+
+### Minor Changes
+
+- f6a834b: `CloudStorage`, `createCloudStorageBackend()`, `createMeshRelayBackend()`, `createMeshDht()`, `createSwarmService()`, `createServerlessFetchRouter()` and `BrowserMeshWebSocket` work in a browser. Before, they threw there, because they found their optional peer with Node's `require()`.
+
+  In a page, import the peer once before you use them: `import '@johnhenry/browsermesh-apps/peers/netway'` for the first three, `import '@johnhenry/browsermesh-apps/peers/discovery'` for the next three. `createMeshNode()` does the second one itself. `BrowserMeshWebSocket` needs no optional peer any more. Nothing changes in Node.
+
+  `CloudStorage` and the encrypted store no longer try to load `node:crypto` in a page. A strict content security policy reported that.
+
+  In a page, `CloudStorage` stored an object of about 130,000 bytes or more, but `get()` failed with "Maximum call stack size exceeded". Objects of any allowed size now come back; those that are already stored can be read too. The relay backend, the encrypted store and the timestamp proofs had the same fault.
+
+  `CloudStorage.put()` refuses an object that is too large, with `code: 'CLOUD_STORAGE_TOO_LARGE'` and the limit (12 MiB, less the key, content type and metadata). Before, it failed with "Socket is closed", and later calls on that store failed too.
+
+- a0cee63: Grants of `CloudStorage`, `MeshKv` and `createGrantLogService()`:
+
+  - `CloudStorage.revoke()` and `MeshKv.revoke()` take effect here at once, tell every peer that the bucket or store knows, and resolve with `{ confirmed, unconfirmed: [{ peer, reason, hasAccess }] }`. A peer that has not confirmed is told again, and when it connects. They reject only if nothing was revoked, no longer because a peer could not be reached.
+  - An admin passes on the revocations of another admin, and stops sending to a peer that lost `read` that way. A peer that loses only another scope is still sent what it may read.
+  - The grant log is sent in pages, so its size is no longer limited by what one message can have. Peers with 0.31.0 can read them, but do not confirm.
+  - A log that a connected peer sends adds access only if that peer is an admin of the resource. Any peer can pass on a revocation.
+  - `syncWith()` of `createGrantLogService()` sends one log at a time to each peer and resolves when the peer has confirmed it. A revocation does not wait for it. It rejects with `code: 'GRANT_LOG_NOT_CONFIRMED'` if a peer that answers does not. A peer that does not answer (0.31.0 and earlier) makes the first call wait up to 2 seconds. `CloudStorage.grant()` and `MeshKv.grant()` use it, so they reject in the same way; the grant is made here then, and `grant()` can be called again.
+  - A store that is opened again asks the founder and the admins it had the log from for it.
+  - An admin identity that is not the pod id of its node (`signedByPodId`) works if that node has this release too: it sends a statement signed by the identity. `unconfirmed` lists such an identity with `signsOn`, the node that signs with it.
+  - New on the API of `createGrantLogService()`: `revocationsConfirmed()`, and the event `grant-log:revocations-confirmed`. New on `GrantLog`: `mergeFrom()`, `speaksFor()`, `speakersOf()`. `mergeRemote()` stays, for a complete log that you trust.
+
+- a7e5d42: `createPodHostService()` asks for every event of a pod whether the requester may have it: it must still hold a verb on the host, and own the pod or hold a verb on the pod itself. A requester that asks for a name with no pod, or whose `spawn` is refused because the name is taken, gets no events of the pod that somebody else has or later starts under that name. When a name is used again, its earlier owner has no part in the new pod while it starts either, and the new owner sees nothing of the earlier one's `env` values and input. A spawn of a name that has a pod is refused by the service, not by the driver. Of two spawns of one name at the same time the second is refused with `EEXIST`. A driver whose `status()` fails with anything but `ENOENT` makes the request fail. New option `statusTimeoutMs` (5000): how long a spawn waits for it.
+
+### Patch Changes
+
+- 109d035: `PeerNode.adoptIncomingSession()` now works with a `WebRTCTransport` that is passed in directly, for example one from `HandshakeCoordinator`. It listened only through `onMessage()`, `onClose()` and `onError()`, which that class does not have. So the messages did not arrive, and after a close the session stayed active. Now a transport that has `on(event, callback)` instead is heard too. The same holds for `connectToPeer()`.
+
+  **Who the peer is.** To get a peer that has proven its key, use `createMeshNode()`: the proof is made in its WebRTC negotiator, not in `PeerNode`. A transport from `HandshakeCoordinator` has only the id that the signalling server gives for the peer. Its messages, which were dropped until now, are delivered under that id. If you pass such a transport in, make sure that you trust the server to check ids, or check the peer yourself first.
+
+  A session that has ended gets no more messages or errors from its transport. Its close is still announced, once. Before, a late message was still delivered after a close, `disconnectPeer()` or `removePeer()`, and a transport that was adopted again delivered each message twice.
+
+- a8d2f1e: `CloudStorage`: a lost message no longer locks a granted peer out of a bucket.
+
+  A peer asked for the bucket key once, when its first grant arrived. If that request or the answer was lost, every later `put()`, `get()` and `grant()` ended in `CLOUD_STORAGE_KEY_UNAVAILABLE`. A call that waits for the key now asks the bucket's admins again, at most twice a second.
+
+  New: `requestKey()` on the API of `createKeyDistributionService`.
+
+- 85b0fe6: A request to another peer now ends with an error when the answer cannot be read. Data that is not base64 (in a page), or an error that is not a text, stopped the timer of the request and then threw, so the caller waited forever. This concerns `CloudStorage` (`get()`), torrents, compute, verification, agent swarm, swarm, orchestrator, escrow, files, terminal, agents, relay, `AppRPC` and pod hosts. `AppRPC.call()` still has no timeout: it waits if no answer comes at all.
+
+  - `CloudStorage.get()` asks the next peer that has a chunk if the first one does not deliver it. Before, one peer that said first that it had the chunk could make `get()` fail. A `get()` also ends when the store is closed.
+  - A relayed connection is closed when a data frame is not base64. In Node those bytes were left out without a sign.
+  - `createWorkerThreadsRuntime()` and `createPermissionProcessRuntime()`: a hosted module that reported an error or a log line that is not a text ended the host process. Only the first 65,536 characters of a log line are kept. If the answer of a pod cannot be sent (a BigInt, a cycle, too much for the link), the pod host answers with an error at once; before, it said nothing. The same for binary data that would need more memory as JSON than the host has, which ended the host process: send it as base64 text. (A module can still end the host with a signal: only run modules you trust there, as before.)
+
+- fc15957: `CloudStorage` objects of more than about 196,000 bytes now reach other peers over WebRTC. Before, `put()` answered `durability: 'local-only'` after 2 seconds, although a replica was connected, and `get()` on another peer failed after 3 seconds. The object was stored in pieces of 256 KiB, and one piece, encrypted and encoded, was larger than the 262,144 bytes that one message over a data channel can have. New objects are stored in pieces of 128 KiB. Peers with 0.31.0 can read them, and new releases read objects stored by 0.31.0.
+
+  Larger objects that an earlier release stored do not have to be stored again if both peers have this release: `get()` on another peer then receives their pieces in two parts. A peer with an earlier release can read such an object only after it has been stored again with this one.
+
+  Also:
+
+  - When a piece cannot be sent, `put()` and `get()` no longer wait for a timeout. `get()` says why it failed.
+  - At most 8 pieces are on the way to a replica at a time, of all `put()` calls together. A large object could overflow the send queue of a wsh link (4 MiB). If `put()` has answered after its 2 seconds, the rest is still sent while the store is open and the link holds.
+  - `put()` refuses a key, content type and metadata that are over the limit without any data too, with `code: 'CLOUD_STORAGE_TOO_LARGE'`.
+  - After a `get()` of an object that is too large to read, the next call on the store works. Before, it failed.
+
+- c19648a: A `CloudStorage` bucket with about a thousand objects or more now syncs over WebRTC. The list of its objects was one message, and a data channel takes at most 262,144 bytes in one: 700 small objects worked, with 1,200 `grant()` failed with "Message size exceeds limit" and other peers no longer saw new objects. The list now goes out in pages.
+
+  - A list that arrives only in part never deletes anything. If the connection breaks between two pages, the rest is sent when it is back, without another `put()`, after at most 30 seconds.
+  - After a change, a peer is sent only what it has not confirmed. Before, every `put()` and `delete()` sent the whole list. Entries that another peer wrote are no longer sent along; every receiver refused them.
+  - One object whose key and metadata alone are too large for a message does not hold up the others. New event of `createManifestSyncService()`: `manifest-sync:entry-not-sent`.
+  - `manifest-sync:entry-merged` now names only the keys that changed.
+  - Access is checked before every page.
+  - New option of its API: `syncWith(peer, { missingOnly: true })`. `syncWith()` to a peer that is neither watched nor has `read` access rejects with `code: 'MANIFEST_SYNC_NO_ACCESS'`: call `watch(peer)` first.
+
+  `put()` now answers `durability: 'replicated'` only when a replica has confirmed the object's entry in its list as well. Before, the acknowledged data was enough, also when the list never arrived, and the replica could not find the object.
+
+  - `'local-only'` comes with a `reason`, a text that says why.
+  - A replica with 0.31.0 or earlier does not confirm the list. With such a replica the answer is now always `'local-only'`, also if it got everything.
+  - A replica gets entries of the list only from the peer that designated it, as before. A `put()` on another peer sends it the data and answers `'local-only'`.
+  - New event `cloud-storage:replicated` `{ bucket, key, to }`: a replica has the object, also when `put()` answered before that.
+
+  A peer with 0.31.0 reads the pages. It does not confirm them, so it is sent the whole list after a change, at most once a second if that is more than one page. Its own list still has to fit one message.
+
+- 89cbc39: Two `CloudStorage` backends on the same `dbName` no longer lose each other's entries. Each one wrote its whole manifest over what the other had stored since. A save now merges in what is stored first, by the manifest's last-write-wins rule, so a deleted key stays deleted. An open backend sees what another one stored after its own next write or a reload, as before.
+
+  The bucket key in use is now always the stored one:
+
+  - If two backends store their first object, the second uses the key that the first created instead of writing its own over it.
+  - `importKeyRaw()` refuses a different key that another backend stored at the same moment, unless `overwrite` is given.
+  - A key that could not be saved is not used, so a `put` no longer answers `stored: true` for an object that nobody can read after a reload.
+  - If the storage was cleared while a backend is open, its next `put` stores the key again.
+
+  This applies where several backends share an IndexedDB, such as two tabs of one site, Electron windows, or Node with an IndexedDB implementation.
+
+  The read and the write are done under a Web Lock. Where there are no Web Locks, two writes at the same moment can still lose one, and two first writes can each make a key, which leaves the objects of one of them unreadable.
+
+  Reload every open tab after updating: one that still runs an older version can write its own key over a new one.
+
+- c32b613: `CloudStorage` and `MeshKv`: a write right after a grant is no longer refused because the other peer is still checking the grant. The grant arrived first, but its signatures are checked asynchronously, and in a busy page the write could be looked at before that. A `put()` right after `designateReplica()` or `grant()` then ended as `'local-only'` with "the peer does not accept objects from this one", and a `set()` right after `MeshKv.grant()` did not arrive at all. Now a peer first finishes checking the grants that arrived earlier (or refuses them), then looks at the message.
+
+  - It waits only for grants that the sender of the message, the founder or a known admin sent. Grants from anybody else hold up nobody.
+  - A revocation that arrived before a write now takes effect before it, too.
+  - The messages of one peer keep their order. At most 64 of them wait; then the oldest is dropped and logged (`manifest-sync:page-dropped`, `chunk-replication:message-dropped`, `mesh-kv:message-dropped`). Entries of the object list are sent again, and each `MeshKv` message has everything that the ones before it had. A dropped chunk makes its `put()` answer `'local-only'`.
+  - The peer that receives the write needs this release.
+  - With `createManifestSyncService()`, `createChunkReplicationService()` or `createMeshKvService()` used directly, pass the new option `grantsPending`: the new `pending` of the API of `createGrantLogService()`. Without it, nothing changes.
+
 ## 0.31.0
 
 ### Minor Changes

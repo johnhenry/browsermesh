@@ -222,6 +222,7 @@
 
 import { optionalPeer } from './internal/optional-peers.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
 
 const DEFAULT_SWIM_ENVELOPE_TYPE = 'swarm-swim'
 const DEFAULT_HEARTBEAT_ENVELOPE_TYPE = 'swarm-heartbeat'
@@ -585,7 +586,7 @@ export function createSwarmService(opts = {}) {
         pendingSubmitRequests.delete(msg.requestId)
         clearTimeout(pending.timer)
         if (msg.error) {
-          pending.reject(new Error(msg.error))
+          pending.reject(new Error(remoteErrorText(msg.error)))
         } else {
           pending.resolve(msg.task)
         }

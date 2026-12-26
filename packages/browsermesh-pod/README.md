@@ -781,7 +781,7 @@ package root stays free of `node:` imports):
 | Runtime | Boundary | What it limits | What it does NOT stop |
 | --- | --- | --- | --- |
 | `createWorkerThreadsRuntime()` | `none` | heap (`resourceLimits`), environment (only what the podspec names), termination | everything else: the module can read and write any file, open any connection, start processes, and share the host's memory. `worker_threads` is not a security boundary |
-| `createPermissionProcessRuntime()` | `process` | the above, plus the Node permission model: read access to only the entry file and the hosted module, no write, no network, no child processes or workers | a determined hostile module: Node's own documentation calls the permission model a safeguard, not a sandbox. Same user and kernel as the host |
+| `createPermissionProcessRuntime()` | `process` | the above, plus the Node permission model: read access to only the entry file and the hosted module, no write, no network, no child processes or workers | a determined hostile module: Node's own documentation calls the permission model a safeguard, not a sandbox. Same user and kernel as the host, so it can send signals: `process.kill()` ends the host process too |
 | `createIsolatedVmRuntime()` | `language` | one V8 isolate per pod (the `isolated-vm` addon, an **optional** dependency): no `require`, `process`, filesystem, network, timers or `WebAssembly`; a heap limit and a per-call time limit enforced by the isolate, a breach disposing it and reporting `oom` or `timeout`; the module only from the catalog and importing nothing; only JSON strings and one log callback cross | it runs **in the host's process**: a V8 or addon memory-safety bug is a bug in the host, which can reach everything the host can. The heap limit is a guideline (2 to 3 times is possible). No cumulative CPU budget |
 
 The first two are advertised as the `node` lane, and the placement planner in
@@ -815,6 +815,10 @@ const driver = createRuntimeLaneDriver({
 await driver.spawn({ name: 'g1', lane: 'node', run: { kind: 'module', ref: 'greeter' }, limits: { memMib: 64 } })
 await driver.send('g1', { payload: { hello: 'world' } }) // { delivered: true, reply }
 ```
+
+What `handle()` returns must be JSON if it goes to another peer, or if the pod runs in a process: a pod host
+(`createPodHostService()`) answers with an error if it is not (a BigInt, a cycle), or is too much for the link. Return
+binary data as base64 text. A `Uint8Array` arrives as an object with a key for each byte, and a large one is refused.
 
 ## InjectedPod
 

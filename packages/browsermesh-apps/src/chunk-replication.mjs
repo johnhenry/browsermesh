@@ -85,7 +85,7 @@
  *     `{ type, bucketId, kind: 'chunk-have-response', queryId, cid, has: true }`
  *       -- a peer that does NOT have the chunk stays silent (see "Known
  *          limitation" below) rather than sending a negative response;
- *          the requester's `queryHave()` simply times out if nobody answers.
+ *          the requester's `askWhoHas()` simply times out if nobody answers.
  *
  *   Lazy pull / read-repair, step 2 (fetch from a peer that answered "have"):
  *     `{ type, bucketId, kind: 'chunk-fetch-request', requestId, cid, parts: true }`
@@ -134,7 +134,7 @@
  * unauthorized peer probing for a chunk's existence should not be able to
  * distinguish "denied" from "not found" (that distinction itself would leak
  * information about the bucket's replica topology to someone with no access
- * at all). The requester's `queryHave()` is timeout-bounded regardless (see
+ * at all). The requester's `askWhoHas()` is timeout-bounded regardless (see
  * "Never hangs" below), so this costs latency, not correctness.
  *
  * ---------------------------------------------------------------------------
@@ -175,7 +175,7 @@
  * `fetchChunk()` itself, WHEN to call this (on reconnect, on being granted
  * `replica`, on a timer) is a caller/integration decision, not decided here.
  *
- * Both never hang: `queryHave()` and `fetchFrom()` are both timeout-bounded
+ * Both never hang: `askWhoHas()` and `fetchFrom()` are both timeout-bounded
  * (`haveQueryTimeoutMs` / `fetchTimeoutMs`, counted from the last data of a
  * peer with access to the bucket, a limited number of times), one chunk takes
  * at most `fetchTotalMs` in all, and `fetchChunk()` throws a
@@ -211,6 +211,8 @@
 
 import { randomRequestId } from './internal/secure-id.mjs'
 import { MAX_LINK_MESSAGE_BYTES, SEAL_BYTES, STORED_CHUNK_BYTES } from './internal/link-limits.mjs'
+import { remoteErrorText } from './internal/remote-error.mjs'
+import { afterGrants } from './internal/after-grants.mjs'
 
 /** Default `envelope.type` used to route chunk-replication payloads on the shared `onIncomingData()` bus. */
 const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
@@ -227,7 +229,7 @@ const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
  */
 const DEFAULT_REPLICATION_TIMEOUT_MS = 2000
 
-/** How long `queryHave()` waits for the FIRST "have" response (it resolves immediately once one arrives) before giving up on a chunk with no known holder. While a peer that was asked sends data, see `limit()`. */
+/** How long `askWhoHas()` waits for the FIRST "have" response (it resolves immediately once one arrives) before giving up on a chunk with no known holder. While a peer that was asked sends data, see `limit()`. */
 const DEFAULT_HAVE_QUERY_TIMEOUT_MS = 1500
 
 /** How long `fetchFrom()` waits for one specific peer's `chunk-fetch-response` before treating that peer as unreachable and (in `fetchChunk()`) trying the next candidate. It counts from the last data of that peer, see `limit()`. */
@@ -277,6 +279,9 @@ const MAX_PARTS = 16
 /** Chunks on the way to one replica, sent and not yet acknowledged, of all puts together. */
 const PUSH_WINDOW = 8
 
+/** Messages that are refused if the sender has no access. */
+const NEEDS_ACCESS = new Set(['chunk-push', 'chunk-have-query', 'chunk-fetch-request'])
+
 /** A replica that acknowledges nothing for this long is given up. `put()` does not wait for it. */
 const STALL_MS = 30_000
 
@@ -313,6 +318,8 @@ function resourceFor(bucketId) {
  *   `createManifestSyncService()`'s API). A replica counts only then: without
  *   the entry it holds chunks that it cannot find. Without this option, the
  *   chunks alone count.
+ * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer sends or asks
+ *   for waits for the grants that arrived before it.
  * @param {number} [opts.replicationTimeoutMs=2000] - See `DEFAULT_REPLICATION_TIMEOUT_MS`'s doc comment.
  * @param {number} [opts.haveQueryTimeoutMs=1500] - See `DEFAULT_HAVE_QUERY_TIMEOUT_MS`'s doc comment.
  * @param {number} [opts.fetchTimeoutMs=3000] - See `DEFAULT_FETCH_TIMEOUT_MS`'s doc comment.
@@ -329,6 +336,7 @@ export function createChunkReplicationService({
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   fetchTotalMs = DEFAULT_FETCH_TOTAL_MS,
   entryStored,
+  grantsPending,
   onLog,
 } = {}) {
   if (!bucketId || typeof bucketId !== 'string') {
@@ -367,7 +375,7 @@ export function createChunkReplicationService({
       const pendingHaveQueries = new Map()
 
       /**
-       * @type {Map<string, {peer: string, resolve: (bytes: Uint8Array) => void, reject: (err: Error) => void, limit: {stop: () => void}}>}
+       * @type {Map<string, {peer: string, cid: string, resolve: (bytes: Uint8Array) => void, reject: (err: Error) => void, limit: {stop: () => void}}>}
        * requestId -> in-flight chunk-fetch tracking, see `fetchFrom()`.
        */
       const pendingFetches = new Map()
@@ -428,6 +436,7 @@ export function createChunkReplicationService({
       // -----------------------------------------------------------------
       // Inbound dispatch
       // -----------------------------------------------------------------
+      const whenGrantsAreKnown = afterGrants(grantsPending, (from) => log('chunk-replication:message-dropped', { bucketId, from, reason: 'too many wait for a grant that is being checked' }))
       const handlers = {
         'chunk-push': handleChunkPush,
         'replicate-ack': handleReplicateAck,
@@ -441,9 +450,14 @@ export function createChunkReplicationService({
         if (!msg || msg.bucketId !== bucketId || typeof msg.kind !== 'string') return
         const handler = handlers[msg.kind]
         if (!handler) return
-        Promise.resolve(handler(fromPubKey, msg)).catch((err) => {
-          log('chunk-replication:handler-error', { bucketId, kind: msg.kind, from: fromPubKey, error: err?.message || String(err) })
-        })
+        const handle = () => {
+          if (detached) return
+          Promise.resolve(handler(fromPubKey, msg)).catch((err) => {
+            log('chunk-replication:handler-error', { bucketId, kind: msg.kind, from: fromPubKey, error: err?.message || String(err) })
+          })
+        }
+        if (NEEDS_ACCESS.has(msg.kind)) whenGrantsAreKnown(fromPubKey, handle)
+        else handle()
       })
 
       // -----------------------------------------------------------------
@@ -574,20 +588,18 @@ export function createChunkReplicationService({
         pending.limit.stop()
 
         if (msg.error) {
-          const err = new Error(`chunk-replication: fetch of ${msg.cid} from ${fromPubKey} failed: ${msg.error}`)
+          const err = new Error(`chunk-replication: fetch of ${pending.cid} from ${fromPubKey} failed: ${remoteErrorText(msg.error)}`)
           if (msg.error === 'not found') notFound.add(err)
           pending.reject(err)
           return
         }
-        if (Array.isArray(data)) {
-          pending.resolve(concat(data.map(fromBase64)))
-          return
-        }
-        if (typeof data !== 'string') {
-          pending.reject(new Error(`chunk-replication: malformed fetch response from ${fromPubKey}`))
-          return
-        }
-        pending.resolve(fromBase64(data))
+        let bytes = null
+        try {
+          if (Array.isArray(data)) bytes = concat(data.map(fromBase64))
+          else if (typeof data === 'string') bytes = fromBase64(data)
+        } catch { /* not base64: a browser throws */ }
+        if (bytes) pending.resolve(bytes)
+        else pending.reject(new Error(`chunk-replication: malformed fetch response from ${fromPubKey}`))
       }
 
       // -----------------------------------------------------------------
@@ -772,7 +784,7 @@ export function createChunkReplicationService({
             pendingFetches.delete(requestId)
             reject(new Error(`chunk-replication: fetch of ${cid} from ${pubKey} timed out after ${fetchTimeoutMs}ms`))
           })
-          pendingFetches.set(requestId, { peer: pubKey, resolve, reject, limit: time })
+          pendingFetches.set(requestId, { peer: pubKey, cid, resolve, reject, limit: time })
           over.then(() => {
             time.stop()
             pendingFetches.delete(requestId)
