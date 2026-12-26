@@ -12,7 +12,7 @@ import { SlotRefused, createProgressMonitor, createUploadSlots } from './limits.
 import { NO_BODY_STATUS, isPodId } from './headers.mjs'
 import { LINK_KEY_REFUSALS, LinkKeyRefusal, nodeLinkIdentity, resolvePeer, unverifiedPeer } from './peer-identity.mjs'
 import {
-  CAPABILITIES_METHOD, FETCH_METHOD, HTTP_PROTOCOL, HTTP_VERSIONS, KIND_REQUEST, KIND_RESPONSE, SERVICES_METHOD, SERVICE_NAME_RE, STREAMING_VERSION, parseMethodPolicy, sha256Hex,
+  BYE_METHOD, CAPABILITIES_METHOD, FETCH_METHOD, HTTP_PROTOCOL, HTTP_VERSIONS, KIND_REQUEST, KIND_RESPONSE, SERVICES_METHOD, SERVICE_NAME_RE, STREAMING_VERSION, parseMethodPolicy, sha256Hex,
   signedBytes, signedRequestBytes, validateRequestHead, validateStreamMeta,
 } from './wire.mjs'
 
@@ -382,7 +382,7 @@ export function serveHttpOnMesh(service, handler, { allowFrom, limits: limitOpti
      * Stop serving: no new link is accepted, and the channels close. Returns a promise that resolves once the channels' close
      * notices have left this pod (at most `CLOSE_FLUSH_MS`), so `await served.stop()` before closing the node is what makes
      * the ingress hear that its requests are over. `graceMs` (default 0: end everything at once, as before) lets the requests
-     * being answered finish first, for at most that long; a request that arrives meanwhile is refused (the ingress answers
+     * being answered finish first and reach the ingress, for at most that long; a request that arrives meanwhile is refused (the ingress answers
      * the visitor 503 `provider-stopping`). A second call is the same stop.
      */
     stop({ graceMs = 0 } = {}) {
@@ -391,7 +391,14 @@ export function serveHttpOnMesh(service, handler, { allowFrom, limits: limitOpti
       stopping = true
       unserve()
       stopped = (async () => {
+        const until = Date.now() + graceMs
         if (graceMs > 0 && counters.inflight > 0) await drained(graceMs)
+        // A request counts as over just before its answer is given to the link: let that happen, so that the question comes after it.
+        if (graceMs > 0) await new Promise((resolve) => setTimeout(resolve))
+        const timeoutMs = until - Date.now()
+        // The answers have been sent, and the ingress may not have them yet. It answers when it does; an older one refuses the
+        // question, after what was sent before it.
+        if (timeoutMs > 0) await Promise.allSettled([...channels].map(async (channel) => channel.request(BYE_METHOD, {}, { timeoutMs })))
         const notices = [...channels].map((channel) => { try { return channel.close('stopped') } catch { return undefined } })
         channels.clear()
         // (a channel of an older apps closes without a promise: there is nothing to wait for)

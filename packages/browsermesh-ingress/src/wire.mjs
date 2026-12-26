@@ -95,6 +95,12 @@ export function validateRequestHead(head, { maxHeaderCount, maxHeaderBytes, maxT
 export const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 /** The channel request a provider that serves named services answers: `services {} -> { services: string[], default: boolean }`. */
 export const SERVICES_METHOD = 'services'
+/**
+ * Asked by a pod that is stopping, of the ingress: `bye {} -> {}` once no visitor waits for an answer from this pod any more. The
+ * channel can then close without cutting one off. An older ingress answers "unknown method", which says that it has received
+ * all that was sent before.
+ */
+export const BYE_METHOD = 'bye'
 
 /** @param {object} head the result of `fetch`, from a pod this side does not control */
 export function validateResponseHead(head, { maxHeaderCount, maxHeaderBytes }) {

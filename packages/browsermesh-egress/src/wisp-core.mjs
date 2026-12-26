@@ -6,6 +6,7 @@
  */
 import { checkHost } from './destination.mjs'
 import { WISP_CLOSE } from './wisp-frames.mjs'
+import { createWispIntake } from './wisp-intake.mjs'
 import { combineStreamRules, parseStreamRules, portAdmitted } from './wisp-policy.mjs'
 
 /** What this layer calls. `encodeWispInfo` is the mark of 0.69.0: an older core ignores the options egress passes to its guard (`dialHost`), and would dial by itself. */
@@ -300,7 +301,8 @@ export function createCoreWispGuard(core, { policies, dial, dialUdp, classifyAdd
   }
 }
 
-const CONTINUE = 0x03 // the frame's type
+const CONTINUE = 0x03 // the frames' types
+const CLOSE = 0x04
 
 /** How the core's session names the end of a stream, in the names this package's audit has always used. */
 const STREAM_ENDS = { 'client-closed': 'consumer-left', closed: 'consumer-left', 'remote-closed': 'closed', 'network-error': 'origin-error', 'max-queued-bytes': 'stream-abuse' }
@@ -369,9 +371,15 @@ export function serveCoreWispSession(core, { transport, connection, version = 2,
   const frames = Math.min(Math.max(bufferFrames, 2), 65535)
   const limit = 2 * bufferFrames
   let now = null // { stream, written } while the core is told that a frame was written: it sends its CONTINUE from inside that call
+  const queuedBytes = Math.max(maxQueuedBytes, 1024)
+  const intake = createWispIntake({ transport, maxQueuedBytes: queuedBytes, maxEarlyDatagrams: frames })
   const windowed = Object.create(transport, {
+    onMessage: { value: intake.onMessage },
+    pauseReceive: { value: intake.pauseReceive },
+    resumeReceive: { value: intake.resumeReceive },
     send: {
       value(frame) {
+        if (frame[0] === CLOSE) intake.closed(new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(1, true))
         if (!now || frame[0] !== CONTINUE) { transport.send(frame); return }
         const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength)
         const figure = Math.min(view.getUint32(5, true), now.written + limit - now.stream.granted)
@@ -388,13 +396,15 @@ export function serveCoreWispSession(core, { transport, connection, version = 2,
     onEnd: (cb) => connection.core.onEnd((e) => { because(e.reason); cb(e) }),
     close: (reason) => connection.end(cause ?? reason),
     async openStream(req) {
+      const arriving = intake.connect(req.type === 'udp')
       const lease = await connection.openStream(req)
+      intake.opened(arriving)
       const onFail = () => lease.end('origin-error', WISP_CLOSE.NetworkError)
       const release = (reason) => lease.release(STREAM_ENDS[reason] ?? cause ?? reason)
       if (req.type === 'udp') return { ...lease, release, socket: wholeDatagrams(lease.socket, transport.maxMessageBytes - 5, { onFail }) }
       const stream = { granted: frames }
       const socket = pacedSocket(lease.socket, limit, {
-        granting: (written, done) => { now = { stream, written }; try { done() } finally { now = null } },
+        granting: (written, done) => { now = { stream, written }; try { done() } finally { now = null } intake.written(arriving) },
         onFail, onWrite: (n) => lease.account('up', n), onOver: () => lease.end('grant-exceeded', WISP_CLOSE.ConnThrottled),
       })
       // The core counts a frame when it arrives. It waits here until it is written, and only then has it moved.
@@ -403,7 +413,7 @@ export function serveCoreWispSession(core, { transport, connection, version = 2,
   }
   const server = core.createWispServer({
     guard: { udpAvailable: udp, connect: () => ({ ok: true, connection: face }) }, // admitted already: the opt-in, then the guard
-    bufferFrames: frames, maxQueuedBytes: Math.max(maxQueuedBytes, 1024), handshakeTimeoutMs,
+    bufferFrames: frames, maxQueuedBytes: queuedBytes, handshakeTimeoutMs,
     requireUdpExtension: true,
     onEvent: (e) => { if (e.type === 'protocol-error') because('bad-frame') },
   })

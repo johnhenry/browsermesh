@@ -172,7 +172,7 @@ export interface EgressLimits {
   wispBufferFrames: number
   /** Wisp: bytes of one frame on the egress stream (1024 to 1 MiB); above it the session ends `bad-frame`. */
   maxWispFrameBytes: number
-  /** Wisp: bytes one session holds for destinations that are not taking them before it stops reading the consumer. */
+  /** Wisp: bytes one session holds for destinations that are not taking them before only destinations with nothing waiting get data. Half as much again is held meanwhile, then it stops reading the consumer. */
   maxWispQueuedBytes: number
 }
 export const EGRESS_LIMIT_DEFAULTS: Readonly<EgressLimits>

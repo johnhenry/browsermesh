@@ -230,7 +230,7 @@ const DEFAULT_ENVELOPE_TYPE = 'chunk-replication'
  */
 const DEFAULT_REPLICATION_TIMEOUT_MS = 2000
 
-/** How long `askWhoHas()` waits for the FIRST "have" response (it resolves immediately once one arrives) before giving up on a chunk with no known holder. While a peer that was asked sends data, see `limit()`. */
+/** How long `askWhoHas()` takes "have" responses. The first one is used at once; the time matters only if no peer has the chunk, or the ones that say so do not deliver it. While a peer that was asked sends data, see `limit()`. */
 const DEFAULT_HAVE_QUERY_TIMEOUT_MS = 1500
 
 /** How long `fetchFrom()` waits for one specific peer's `chunk-fetch-response` before treating that peer as unreachable and (in `fetchChunk()`) trying the next candidate. It counts from the last data of that peer, see `limit()`. */

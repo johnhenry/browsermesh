@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.16.1
+
+### Patch Changes
+
+- 450cef6: README: the messages of an app's own signalling client must arrive in the order in which they were called.
+
 ## 0.16.0
 
 ### Minor Changes

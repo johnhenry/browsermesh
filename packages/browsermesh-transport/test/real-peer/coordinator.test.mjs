@@ -95,6 +95,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
       await talk(p)
       const [a, b] = [p.lo.sessions[0], p.hi.sessions[0]]
       await p[closer].sessions[0].close()
+      assert.equal(p[closer].open(), 1) // it stays below until the other side has let it go (#594)
       await waitFor(() => a.state === 'closed' && b.state === 'closed', 'the close to reach the other side')
       const second = await p[dialler].coord.connectToPeer(other)
       assert.notEqual(second.transport, first.transport)
@@ -102,7 +103,7 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
       await b.close()
       await talk(p)
       assert.equal(await p[dialler].coord.connectToPeer(other), second)
-      assert.deepEqual([p.lo.open(), p.hi.open()], [1, 1])
+      await waitFor(() => p.lo.open() === 1 && p.hi.open() === 1, 'the first connection to be let go')
     })
   }
 
@@ -129,6 +130,23 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     await p.hi.coord.connectToPeer(LO, { timeout: 15_000 })
     await talk(p)
     await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
+  })
+
+  it('a channel that the peer opens right after close() is not taken (#594)', async () => {
+    const p = pair()
+    await p.lo.coord.connectToPeer(HI)
+    await talk(p)
+    const heard = []
+    const closed = p.hi.sessions[0]
+    closed.on('message', (m) => heard.push(m))
+    await closed.close()
+    for (const label of ['mesh', 'mesh-bulk', 'other']) {
+      const late = p.lo.pcs[0].createDataChannel(label)
+      late.addEventListener('open', () => { try { late.send('late') } catch { /* closed meanwhile */ } })
+    }
+    await waitFor(() => p.lo.sessions[0].state === 'closed', 'the close to reach the other side')
+    await wait(200)
+    assert.deepEqual([heard, closed.state], [[], 'closed'])
   })
 
   it('the side that answers knows how long ICE took (#572)', async () => {

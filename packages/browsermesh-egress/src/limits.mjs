@@ -81,7 +81,7 @@ export const EGRESS_LIMIT_DEFAULTS = Object.freeze({
   wispBufferFrames: 64,
   /** Wisp: bytes of one Wisp frame on the session's streams (the 4-byte length prefix not counted). */
   maxWispFrameBytes: 65536,
-  /** Wisp: bytes queued for destinations, every stream of a session together, before the provider stops reading the session. */
+  /** Wisp: bytes queued for destinations, every stream of a session together; half as much again is held while that is full (`wisp-intake.mjs`), then the session is not read. */
   maxWispQueuedBytes: 16 * MiB,
 })
 

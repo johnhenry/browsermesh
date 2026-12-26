@@ -133,8 +133,11 @@ describeIfReal('a pod torn down while a request is in flight, over real WebRTC a
     await waitFor(() => /listening on http/.test(out.text), WEBRTC_TIMEOUT_MS, `the CLI to start (output so far: ${out.text})`)
     const ingressPodId = /pod id: (\S+)/.exec(out.text)[1]
     const arrived = { count: 0 }
+    const held = Promise.withResolvers() // what `/held/<bytes>` waits for
     const origin = (request) => new Promise((resolve) => {
       if (new URL(request.url).pathname === '/fast') { resolve(new Response('fast')); return }
+      const bytes = /^\/held\/(\d+)$/.exec(new URL(request.url).pathname)?.[1]
+      if (bytes) { arrived.count += 1; held.promise.then(() => resolve(new Response('x'.repeat(Number(bytes))))); return }
       arrived.count += 1 // a slow origin: it never answers by itself, and does not notice that the request is gone
     })
     const served = ingressPkg.serveHttpOnMesh(pod.service, origin, { allowFrom: [ingressPodId], services: { web: origin } })
@@ -146,7 +149,7 @@ describeIfReal('a pod torn down while a request is in flight, over real WebRTC a
     const visit = (p) => get({ port, host: `app.${ZONE}`, path: p, giveUpMs: PROMPT_MS })
     const first = await visit('/fast')
     assert.equal(first.status, 200, out.text)
-    return { pod, served, client, arrived, out, visit }
+    return { pod, served, client, arrived, held, out, visit }
   }
 
   it('the README order, the node closed the moment stop() resolves: the visitor is answered 502 provider-closed at once', async () => {
@@ -175,4 +178,20 @@ describeIfReal('a pod torn down while a request is in flight, over real WebRTC a
     assert.ok(!r.hung, `unanswered ${r.ms} ms\n${t.out.text}`)
     assert.deepEqual([r.status, r.reason], [502, 'provider-closed'], t.out.text)
   })
+
+  for (const bytes of [1_000, 200_000]) {
+    it(`a grace that is enough: the visitor has the whole answer (${bytes} bytes), the connections closed the moment stop() resolves (#603)`, async () => {
+      for (let run = 0; run < 2; run++) {
+        const t = await rig()
+        const answers = [t.visit(`/held/${bytes}`), t.visit(`/held/${bytes}`)]
+        await waitFor(() => t.arrived.count === 2, 15_000, 'the requests to reach the pod')
+        await t.client.close()
+        const stopping = t.served.stop({ graceMs: 20_000 })
+        t.held.resolve()
+        await stopping
+        t.pod.node.meshManager.closeAll()
+        for (const r of await Promise.all(answers)) assert.deepEqual([r.status, r.body.length], [200, bytes], `run ${run}\n${t.out.text}`)
+      }
+    })
+  }
 })

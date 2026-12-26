@@ -43,6 +43,10 @@ b.close()
 
 To pick the best available transport between two peers, use `MeshTransportNegotiator` or `TransportFactory` (order: WebRTC, then wsh over WebTransport, then wsh over WebSocket). The concrete classes (`WebSocketTransport`, `WebRTCTransport`, `WebTransportTransport`) take their configuration in the constructor and report events through `on(event, callback)`; see the sections below.
 
+`close()` of a WebRTC transport takes effect at once on this side. The connection below stays until the peer has let it go, at most 3 s, so
+that the peer hears of it also when a packet is lost. When both sides close at the same moment, it stays for the 3 s. In Node, a `process.exit()` right after `close()` cuts that short: the peer is
+told one time only, and when that packet is lost it notices when ICE gives up, after 20 to 40 s. Better let the process end by itself.
+
 ## Bundling for the browser
 
 The main entry (`@johnhenry/browsermesh-transport`, `src/index.mjs`) is bundlable for a browser with
@@ -104,6 +108,13 @@ also in the `close` handler.
 `handleOffer()` on a transport that is connecting or connected is refused, and the connection it has is left alone. When two pods offer to
 each other at the same time (glare), choosing one of the offers is not the transport's job: `HandshakeCoordinator` in
 `@johnhenry/browsermesh-core` does it, and gives each negotiation its own transport.
+
+### The last message before a close
+
+If the last messages before `close()` matter, wait for the other side's answer to them before you close. A peer that runs in Node with
+`node-datachannel` loses messages that are still waiting when the close of the channel arrives, which happens when its event loop is busy
+(measured with 0.33.7: a message sent 100 ms before the close, to a receiver that was busy for 300 ms, never arrived). A pause before
+`close()` is not enough, as the receiver can be busy for longer.
 
 ## Holding a stream peer to the rules (opt-in)
 
