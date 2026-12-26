@@ -16,7 +16,7 @@ npm install -g @johnhenry/browsermesh-transport @johnhenry/wsh
 npm install -g @johnhenry/browsermesh-realm
 ```
 
-`--signaling` also needs `node-datachannel`. In a project, install without `-g` and run `npx meshctl`.
+`--signaling` also needs `node-datachannel`. In a project, install without `-g` and run `npx @johnhenry/browsermesh-meshctl`.
 
 ## Quick start
 
