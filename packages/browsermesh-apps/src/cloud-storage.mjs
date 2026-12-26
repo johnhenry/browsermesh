@@ -248,7 +248,7 @@
  *   - `cloud-storage:put-completed` `{bucket, key, size, durability}`
  *   - `cloud-storage:replicated` `{bucket, key, to}` -- the replica `to` now has all of
  *     an object that was put here, and finds it. Also when `put()` has answered
- *     `'local-only'` before that.
+ *     `'local-only'` before that, and with `replicaCatchUp` also when the replica was away.
  *   - `cloud-storage:get-completed` `{bucket, key}`
  *   - `cloud-storage:delete-completed` `{bucket, key}`
  *   - `cloud-storage:admin-bootstrapped` `{bucket}` -- `becomeAdmin()` finished.
@@ -464,6 +464,8 @@ export class CloudStorage {
    *   point 3). Ignored if `becomeAdmin()` is never called.
    * @param {number} [opts.replicationFactor] - Advisory only -- see module
    *   doc comment, point 6.
+   * @param {boolean} [opts.replicaCatchUp=false] - `true`: send a designated replica later the data of objects put here that it
+   *   missed, for example because it was away. By default only `put()` sends it data.
    * @param {number} [opts.manifestWaitMs] - Default bound for `get()`'s
    *   "wait for the manifest to sync" behavior (see module doc comment,
    *   point 2). Defaults to `DEFAULT_MANIFEST_WAIT_MS`.
@@ -484,6 +486,7 @@ export class CloudStorage {
     backendScheme,
     replicaPeers = [],
     replicationFactor,
+    replicaCatchUp = false,
     manifestWaitMs = DEFAULT_MANIFEST_WAIT_MS,
     onLog,
     dbName,
@@ -604,10 +607,15 @@ export class CloudStorage {
       bucketId: bucket,
       cloudStorageBackend: this.#backend,
       entryStored: manifestSyncHandle.api.stored,
+      catchUp: replicaCatchUp === true,
       grantsPending: grantLogApi.pending,
       onLog: this.#onLog,
     }))
     this.#chunkReplicationApi = chunkReplicationHandle.api
+    // A replica was designated, or its store was opened anew.
+    manifestSyncHandle.on('manifest-sync:watching', ({ pubKey }) => chunkReplicationHandle.api.catchUp(pubKey))
+    manifestSyncHandle.on('manifest-sync:peer-restarted', ({ pubKey }) => chunkReplicationHandle.api.catchUp(pubKey, { restarted: true }))
+    manifestSyncHandle.on('manifest-sync:peer-confirms', ({ pubKey }) => chunkReplicationHandle.api.catchUp(pubKey, { onlyUnfinished: true }))
     chunkReplicationHandle.on('chunk-replication:object-replicated', ({ key, to }) => {
       this.#events.emit('cloud-storage:replicated', { bucket, key, to })
     })

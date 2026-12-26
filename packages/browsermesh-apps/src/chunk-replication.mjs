@@ -213,6 +213,7 @@ import { randomRequestId } from './internal/secure-id.mjs'
 import { MAX_LINK_MESSAGE_BYTES, SEAL_BYTES, STORED_CHUNK_BYTES } from './internal/link-limits.mjs'
 import { remoteErrorText } from './internal/remote-error.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
+import { createReplicaCatchUp } from './internal/replica-catch-up.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route chunk-replication payloads on the shared `onIncomingData()` bus. */
@@ -286,6 +287,9 @@ const NEEDS_ACCESS = new Set(['chunk-push', 'chunk-have-query', 'chunk-fetch-req
 /** A replica that acknowledges nothing for this long is given up. `put()` does not wait for it. */
 const STALL_MS = 30_000
 
+/** How many "who has it" questions are open to one replica at a time, see `whichHas()`. */
+const HAVE_WINDOW = 256
+
 /** A chunk is lost when this many that were sent after it, or with it, are acknowledged and it is not. */
 const LOST_AFTER = 4 * PUSH_WINDOW
 
@@ -319,6 +323,8 @@ function resourceFor(bucketId) {
  *   `createManifestSyncService()`'s API). A replica counts only then: without
  *   the entry it holds chunks that it cannot find. Without this option, the
  *   chunks alone count.
+ * @param {boolean} [opts.catchUp=false] - Send a replica later what `put()` could not send it: when it connects, when `api.catchUp()`
+ *   is called, and again after a failure (`internal/replica-catch-up.mjs`). Only objects that this node stored itself.
  * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer sends or asks
  *   for waits for the grants that arrived before it.
  * @param {number} [opts.replicationTimeoutMs=2000] - See `DEFAULT_REPLICATION_TIMEOUT_MS`'s doc comment.
@@ -337,6 +343,7 @@ export function createChunkReplicationService({
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   fetchTotalMs = DEFAULT_FETCH_TOTAL_MS,
   entryStored,
+  catchUp = false,
   grantsPending,
   onLog,
 } = {}) {
@@ -689,6 +696,7 @@ export function createChunkReplicationService({
 
         const requestId = nextRequestId()
         const complete = []
+        lateData?.putBegins(key, timestamp)
         /** @type {Map<string, string>} replica -> why it does not have the object */
         const reasons = new Map(targets.map((target) => [target, `not confirmed within ${replicationTimeoutMs}ms, and still being sent`]))
         const replicateTo = async (target) => {
@@ -699,13 +707,18 @@ export function createChunkReplicationService({
           // If the entry is not stored the answer is known, and the data is still sent.
           await Promise.all([listed(), pushTo(target, cids, requestId)])
           complete.push(target)
+          lateData?.putConfirmed(target, key, timestamp)
           ctx.emit('chunk-replication:object-replicated', { bucketId, key, cids, to: target })
         }
         const all = Promise.all(targets.map((target) => replicateTo(target).catch((err) => {
           const reason = err?.message || String(err)
           reasons.set(target, reason)
           log('chunk-replication:push-failed', { bucketId, to: target, key, error: reason })
-        })))
+          return target
+        }))).then((failed) => {
+          lateData?.putEnds(key, timestamp)
+          for (const target of failed) if (target) lateData?.putFailed(target, key, timestamp)
+        })
 
         let timer
         await Promise.race([all, new Promise((resolve) => { timer = setTimeout(resolve, timerMs(replicationTimeoutMs)) })])
@@ -724,6 +737,57 @@ export function createChunkReplicationService({
       }
 
       cloudStorageBackend.setReplicationHook(replicatePut)
+
+      // -----------------------------------------------------------------
+      // What a replica missed is sent to it later
+      // -----------------------------------------------------------------
+
+      /** Which of `cids` the peer says it has. One that it lacks is met with silence: the answer is complete when nothing has come for `haveQueryTimeoutMs`. */
+      async function whichHas(pubKey, cids) {
+        const has = new Set()
+        for (let at = 0; at < cids.length && !detached; at += HAVE_WINDOW) {
+          const some = cids.slice(at, at + HAVE_WINDOW)
+          const queries = new Map(some.map((cid) => [nextRequestId(), cid]))
+          await new Promise((resolve, reject) => {
+            let timer
+            const over = () => { clearTimeout(timer); searches.delete(over); for (const queryId of queries.keys()) pendingHaveQueries.delete(queryId); resolve() }
+            const wait = () => { clearTimeout(timer); timer = setTimeout(over, timerMs(haveQueryTimeoutMs)) }
+            searches.add(over)
+            wait()
+            let open = some.length
+            for (const [queryId, cid] of queries) {
+              pendingHaveQueries.set(queryId, {
+                asked: new Set([pubKey]),
+                has() { if (!has.has(cid)) { has.add(cid); open -= 1; if (open === 0) over(); else wait() } },
+              })
+              ctx.sendTo(pubKey, envelopeType, { bucketId, kind: 'chunk-have-query', queryId, cid }).catch((err) => { reject(err); over() })
+            }
+          })
+        }
+        return has
+      }
+
+      const lateData = !catchUp ? null : createReplicaCatchUp({
+        isReplica: (pubKey) => connectedPeersWithAccess('replica').includes(pubKey),
+        async objects() {
+          const { entries } = await cloudStorageBackend.getManifestSnapshot()
+          return Object.entries(entries)
+            .filter(([, reg]) => reg.nodeId === peerNode.podId && !reg.tombstone)
+            .map(([key, reg]) => ({ key, timestamp: reg.timestamp, cids: [...new Set((reg.value?.chunks || []).map((c) => c?.cid).filter(Boolean))] }))
+        },
+        holds: (cid) => cloudStorageBackend.hasChunkRaw(cid),
+        listed: async (pubKey, key, timestamp) => (entryStored ? entryStored(pubKey, key, timestamp) : { ok: true }),
+        whichHas,
+        push: (pubKey, cids) => pushTo(pubKey, cids, nextRequestId()),
+        onComplete: (to, { key, cids }) => ctx.emit('chunk-replication:object-replicated', { bucketId, key, cids, to }),
+        log: (event, data) => log(event, { bucketId, ...data }),
+      })
+      const handleConnect = (info) => { if (info?.fingerprint) lateData.start(info.fingerprint) }
+      if (lateData) {
+        if (typeof peerNode.on === 'function') peerNode.on('peer:connect', handleConnect)
+        else ctx.registry.onPeerConnect?.(handleConnect)
+        for (const pubKey of connectedPeersWithAccess('replica')) lateData.start(pubKey)
+      }
 
       // -----------------------------------------------------------------
       // Lazy pull / read-repair
@@ -964,6 +1028,17 @@ export function createChunkReplicationService({
         resource,
         fetchChunk,
         syncMissingChunks,
+        /**
+         * Look what a replica lacks of the objects stored here, and send it. Needs the option `catchUp`.
+         * @param {string} pubKey - Nothing happens if it is not a connected replica.
+         * @param {{restarted?: boolean, onlyUnfinished?: boolean}} [opts] - `restarted`: ask again also for what it has confirmed.
+         *   `onlyUnfinished`: it accepts the list now. Look again only if it did not in the last run.
+         */
+        catchUp(pubKey, { restarted = false, onlyUnfinished = false } = {}) {
+          if (onlyUnfinished) return void lateData?.accepts(pubKey)
+          if (restarted) lateData?.forget(pubKey)
+          lateData?.start(pubKey)
+        },
         /** @returns {string[]} Currently-connected peers holding the `replica` scope, per this peer's own registry -- exposed for tests/introspection. */
         listReplicaPeers: () => connectedPeersWithAccess('replica'),
       }
@@ -975,6 +1050,8 @@ export function createChunkReplicationService({
           cloudStorageBackend.setReplicationHook(null)
 
           detached = true
+          lateData?.close()
+          peerNode.off?.('peer:connect', handleConnect)
           for (const lane of lanes.values()) wake(lane)
           for (const stop of [...searches]) stop()
           for (const { timer } of limits) clearTimeout(timer)

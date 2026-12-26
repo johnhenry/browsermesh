@@ -480,6 +480,28 @@ describeIfReal('CloudStorage: real WebRTC peers (Phase K capstone)', () => {
     }
   })
 
+  it('replicaCatchUp: a replica that was away gets the data when it connects (#568)', async () => {
+    const bucket = freshBucket('catch-up')
+    const storeA = new CloudStorage({ bucket, node: nodeA, dbName: freshDbName('alice-late'), replicaCatchUp: true })
+    const storeB = new CloudStorage({ bucket, node: nodeB, founder: nodeA.podId, dbName: freshDbName('bob-late') })
+    try {
+      await storeA.becomeAdmin()
+      await storeA.grant(nodeB.podId, ['read', 'write', 'list'])
+      await storeA.designateReplica(nodeB.podId)
+      nodeA.registry.disconnect(nodeB.podId)
+      const body = new Uint8Array(2_000_000).map((_, i) => (i * 7 + (i >> 8)) & 255)
+      assert.equal((await storeA.put('late.bin', body)).durability, 'local-only')
+      const arrived = new Promise((resolve) => storeA.on('cloud-storage:replicated', resolve))
+      nodeA.registry.connect(nodeB.podId)
+      assert.deepEqual(await arrived, { bucket, key: 'late.bin', to: nodeB.podId })
+      await storeA.close() // so what bob reads is his own
+      assert.deepEqual(new Uint8Array(await storeB.get('late.bin')), body)
+    } finally {
+      await storeA.close()
+      await storeB.close()
+    }
+  })
+
   it('two peers writing the same key at "the same time" converge on ONE silent winner, never a merge of both', async () => {
     const bucket = freshBucket('lww-race')
     const storeA = new CloudStorage({ bucket, node: nodeA, dbName: freshDbName('alice-lww'), manifestWaitMs: 3000 })
