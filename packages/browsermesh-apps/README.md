@@ -883,6 +883,25 @@ such an identity as well, with `signsOn`, the node that signs with it: the
 identity can also be the pod id of a second device, which was then not told. If it
 is no pod id anywhere, you can ignore that entry.
 
+Records are ordered by the time in them, and the last one about a peer and a
+scope counts. `revoke()` takes a later time than every grant that is known here.
+But when another admin made a grant that has not arrived yet, and its clock is
+ahead of this one, that grant is newer: when it arrives, the peer has access
+again. The event `cloud-storage:revocation-overridden` (`{ bucket, pubKey,
+scopes, by }`) or `mesh-kv:revocation-overridden` (`{ storeId, pubKey, scopes,
+by }`) then tells the admin that revoked; the grant may also be one that was made
+on purpose after the revocation. If the revocation should hold, call `revoke()`
+again. The event comes once for each `revoke()`, and only for what was revoked
+since the store was opened: after a reload nobody is told. So if the clocks of
+the admins may differ, do not rely on the event alone, and call `revoke()` again
+when the admins are connected.
+
+If the admin that revoked had itself been removed by another admin and did not
+know yet, its revocation does not count at all. It is told with
+`cloud-storage:revocation-ignored` (`{ bucket, pubKey, scopes }`) or
+`mesh-kv:revocation-ignored` (`{ storeId, pubKey, scopes }`), with the same limits.
+An admin has to revoke then.
+
 A removed admin may still be able to let somebody in. If you no longer trust an
 admin, make a new bucket.
 
