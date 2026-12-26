@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.16.1
+
+### Patch Changes
+
+- f59e1b0: `WebRTCPeerConnection`: ICE candidates of a renegotiation that arrive before its offer or answer wait for it.
+
+  Candidates often overtake the description they belong to. Those of a new connection were held until it came; those of an ICE restart (`reconnect()`) went to the browser at once. Firefox refuses them, and when restarts followed each other quickly the connection could fail or go silent. Now a candidate whose ICE user name is not in the description that the connection has waits for the next one.
+
+- 8173e5c: `WebRTCPeerConnection.addIceCandidate()`: a candidate that arrives after the connection has closed is ignored (`false`) instead of throwing.
+
+  Code that calls it in a message handler without `try`/`catch` met an uncaught error then. Before the first offer it still throws, as documented; the negotiator of `browsermesh-apps` now logs that as `webrtc-negotiator:ice-add-failed`.
+
 ## 0.16.0
 
 ### Minor Changes
