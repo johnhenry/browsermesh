@@ -2041,6 +2041,12 @@ export class WebRTCTransportAdapter extends MeshTransport {
   }
 
   /**
+   * The pod id whose key the peer has proven on this connection (`WebRTCPeerConnection#bound`), else `null`.
+   * @returns {string|null}
+   */
+  get provenPodId() { return this.#connection.bound === true ? this.#connection.remotePodId : null }
+
+  /**
    * Mark transport as connected.
    * The actual WebRTC negotiation (offer/answer) happens outside this adapter.
    */
