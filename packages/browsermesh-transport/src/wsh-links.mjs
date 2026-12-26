@@ -1025,6 +1025,8 @@ export class WshLink {
   get type() { return 'wsh'; }
   get peerPodId() { return this.#peer; }
   get sealed() { return true; }
+  /** The pod id whose key the peer has proven: wsh checks it on every link. */
+  get provenPodId() { return this.#peer; }
   get fingerprint() { return podIdToFingerprint(this.#peer); }
   get latency() { return 0; }
   get connected() { return !this.#closed && this.#hub.isConnected(this.#peer); }

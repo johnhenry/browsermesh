@@ -394,13 +394,12 @@ export class PeerNode {
       if (firstEndpoint) connectOpts.endpoint = firstEndpoint
     }
 
-    this.#registry.connect(pubKey, connectOpts)
-
-    // Create session (and wire its inbound data fan-out) via the same
-    // helper `adoptIncomingSession()` uses for the callee side, so both
-    // sides of a connection end up with identically-shaped bookkeeping.
+    // Connect and create the session (and wire its inbound data fan-out)
+    // via the same helper `adoptIncomingSession()` uses for the callee side,
+    // so both sides of a connection end up with identically-shaped
+    // bookkeeping.
     const connectionId = auth?.connectionId ?? DEFAULT_CONNECTION_ID
-    const session = this.#createSession(pubKey, transportType, transport, connectionId)
+    const session = this.#openSession('connectToPeer', pubKey, transportType, transport, { connectionId, connectOpts })
 
     this.#onLog('peer-node:session:created', {
       sessionId: session.sessionId,
@@ -415,7 +414,7 @@ export class PeerNode {
       transport: transportType,
     })
 
-    return { ...session, transportInstance: undefined }
+    return this.#infoOf(session)
   }
 
   /**
@@ -464,9 +463,12 @@ export class PeerNode {
    * @param {boolean} [opts.restarted] - The peer started over on a connection this node held open (the negotiator saw an
    *   offer for it): emits `peer:transport-restart` `{ pubKey, sessionId, transport, connectionId }`, which a channel
    *   link to that peer follows by ending.
+   * @param {boolean} [opts.identityProven] - What the session says as `identityProven` (see `getSession()`), if you have checked
+   *   the peer yourself. Without it the transport says it: `true` if its `provenPodId` is `pubKey`.
+   * @throws {Error} If the transport is closed already, or throws while this node starts to listen to it. No session stays then.
    * @returns {Promise<object>} Session info (same shape as `connectToPeer()`'s)
    */
-  async adoptIncomingSession(pubKey, transportInstance, transportType, { connectionId = DEFAULT_CONNECTION_ID, restarted = false } = {}) {
+  async adoptIncomingSession(pubKey, transportInstance, transportType, { connectionId = DEFAULT_CONNECTION_ID, restarted = false, identityProven } = {}) {
     this.#ensureRunning('adoptIncomingSession')
     if (!pubKey || typeof pubKey !== 'string') {
       throw new Error('adoptIncomingSession: pubKey is required')
@@ -475,9 +477,7 @@ export class PeerNode {
       throw new Error('adoptIncomingSession: transportInstance must implement send(data)')
     }
 
-    this.#registry.connect(pubKey, { transport: transportType })
-
-    const session = this.#createSession(pubKey, transportType, transportInstance, connectionId)
+    const session = this.#openSession('adoptIncomingSession', pubKey, transportType, transportInstance, { connectionId, identityProven, connectOpts: { transport: transportType } })
 
     this.#onLog('peer-node:session:adopted', {
       sessionId: session.sessionId,
@@ -495,7 +495,35 @@ export class PeerNode {
       direction: 'inbound',
     })
 
-    return { ...session, transportInstance: undefined }
+    return this.#infoOf(session)
+  }
+
+  /**
+   * Mark the peer as connected and create its session. A transport that is closed already, or that throws while this node starts to
+   * listen to it, gives an error and leaves neither.
+   */
+  #openSession(caller, pubKey, transportType, transportInstance, { connectionId, identityProven, connectOpts }) {
+    if (transportInstance?.state === 'closed') throw new Error(`${caller}: the transport to ${pubKey} is closed already`)
+    const before = this.#registry.getPeer?.(pubKey)?.status
+    this.#registry.connect(pubKey, connectOpts)
+    try {
+      const session = this.#createSession(pubKey, transportType, transportInstance, connectionId)
+      if (typeof identityProven === 'boolean') session.identityProven = identityProven
+      return session
+    } catch (err) {
+      if (before !== 'connected' && !this.hasActiveSession(pubKey)) this.#registry.disconnect(pubKey)
+      throw err
+    }
+  }
+
+  /** What the outside sees of a session. */
+  #infoOf(session) {
+    return { ...session, identityProven: this.#isProven(session), transportInstance: undefined }
+  }
+
+  /** Read each time: a WebRTC peer that starts over on the same connection has to prove its key again. */
+  #isProven({ pubKey, identityProven, transportInstance }) {
+    return identityProven ?? (typeof pubKey === 'string' && transportInstance?.provenPodId === pubKey)
   }
 
   /**
@@ -535,6 +563,20 @@ export class PeerNode {
       state: 'active',
     }
     this.#sessions.set(sessionId, session)
+    try {
+      this.#listenTo(session)
+    } catch (err) {
+      // The listeners that were set stay on the transport, and say nothing for a session that is closed.
+      session.state = 'closed'
+      this.#sessions.delete(sessionId)
+      throw err
+    }
+    return session
+  }
+
+  /** Set the listeners of a new session on its transport. */
+  #listenTo(session) {
+    const { sessionId, pubKey, connectionId, transport: transportType, transportInstance } = session
 
     // A `WebRTCTransport` or `WebSocketTransport` used without an adapter (for example from `HandshakeCoordinator`) has `on(event, cb)`
     // instead of `onMessage()`, `onClose()` and `onError()`.
@@ -550,7 +592,7 @@ export class PeerNode {
     listen('onMessage', 'message', (data) => {
       if (session.state !== 'active') return
       for (const cb of this.#dataListeners) {
-        try { cb(pubKey, data, { sessionId, transport: transportType, connectionId }) }
+        try { cb(pubKey, data, { sessionId, transport: transportType, connectionId, identityProven: this.#isProven(session) }) }
         catch (err) { this.#onLog('peer-node:data-listener-error', { error: err?.message || String(err) }) }
       }
     })
@@ -583,8 +625,6 @@ export class PeerNode {
       if (session.state !== 'active') return
       this.#emit('peer:transport-error', { pubKey, sessionId, transport: transportType, error: err?.message || String(err) })
     })
-
-    return session
   }
 
   /**
@@ -733,11 +773,12 @@ export class PeerNode {
 
   /**
    * Subscribe to raw incoming data from any session. The callback
-   * receives `(pubKey, data, {sessionId, transport})`. Used by
+   * receives `(pubKey, data, {sessionId, transport, connectionId, identityProven})`,
+   * see `getSession()` for `identityProven`. Used by
    * `Pod.onMessage` to fan an envelope-level dispatch on
    * top of per-transport bytes. Returns an unsubscribe function.
    *
-   * @param {(pubKey:string, data:any, meta:{sessionId:string, transport:string}) => void} cb
+   * @param {(pubKey:string, data:any, meta:{sessionId:string, transport:string, connectionId:string, identityProven:boolean}) => void} cb
    * @returns {() => void}
    */
   onIncomingData(cb) {
@@ -776,7 +817,7 @@ export class PeerNode {
     return [...this.#sessions.values()]
       .filter((s) => s.pubKey === pubKey)
       .sort((a, b) => (b.connectedAt || 0) - (a.connectedAt || 0))
-      .map((s) => ({ ...s, transportInstance: undefined }));
+      .map((s) => this.#infoOf(s));
   }
 
   /**
@@ -814,13 +855,19 @@ export class PeerNode {
   /**
    * Get a session by ID.
    *
+   * `identityProven` says whether the peer has proven the key behind
+   * `pubKey` on this session's transport: `true` for a WebRTC connection of
+   * `createMeshNode()` whose peer has signed for it, and for a wsh link;
+   * `false` when only signalling names the peer, or the transport does not
+   * say. It informs only: nothing is refused because of it.
+   *
    * @param {string} sessionId
    * @returns {object|null} Session info (without transport instance)
    */
   getSession(sessionId) {
     const session = this.#sessions.get(sessionId)
     if (!session) return null
-    return { ...session, transportInstance: undefined }
+    return this.#infoOf(session)
   }
 
   /**
@@ -831,7 +878,7 @@ export class PeerNode {
   listSessions() {
     const result = []
     for (const session of this.#sessions.values()) {
-      result.push({ ...session, transportInstance: undefined })
+      result.push(this.#infoOf(session))
     }
     return result
   }
