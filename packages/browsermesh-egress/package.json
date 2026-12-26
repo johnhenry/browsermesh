@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-egress",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "A pod lends its network access to peers that hold a grant: TCP, UDP, an HTTP fetch form, Wisp and name lookups to destinations the operator allows, over a protocol channel, with budgets, audit and revocation",
   "type": "module",
   "main": "./src/index.mjs",
@@ -66,16 +66,16 @@
     }
   },
   "optionalDependencies": {
-    "@johnhenry/browsermesh-core": "^0.16.0",
-    "@johnhenry/browsermesh-discovery": "^0.10.0",
-    "@johnhenry/browsermesh-pod": "^0.6.2",
-    "@johnhenry/browsermesh-primitives": "^0.8.2",
-    "@johnhenry/browsermesh-transport": "^0.15.2",
+    "@johnhenry/browsermesh-core": "^0.16.2",
+    "@johnhenry/browsermesh-discovery": "^0.10.1",
+    "@johnhenry/browsermesh-pod": "^0.6.3",
+    "@johnhenry/browsermesh-primitives": "^0.8.3",
+    "@johnhenry/browsermesh-transport": "^0.15.3",
     "node-datachannel": "^0.33.7"
   },
   "devDependencies": {
-    "@johnhenry/browsermesh-apps": "^0.32.2",
-    "@johnhenry/browsermesh-netway": "^0.4.2",
+    "@johnhenry/browsermesh-apps": "^0.33.0",
+    "@johnhenry/browsermesh-netway": "^0.4.3",
     "@johnhenry/wsh": "^0.70.0",
     "@mercuryworkshop/wisp-js": "0.5.4",
     "ws": "^8.23.2"
