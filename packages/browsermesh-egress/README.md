@@ -24,7 +24,7 @@ Needs Node 26 or later. `@johnhenry/browsermesh-apps` and `@johnhenry/browsermes
 Peer dependencies: `@johnhenry/browsermesh-apps` `>=0.21.0` (the protocol channel and its streams; the `./browser` entry
 needs `>=0.25.0`, which has `@johnhenry/browsermesh-apps/lean-node`) and
 `@johnhenry/browsermesh-netway` `>=0.3.0` (the socket a consumer gets, and the backend). The provider's Node entry
-(`./node`) also needs `@johnhenry/wsh` `>=0.69.0` (an optional peer dependency: its address guard,
+(`./node`) also needs `@johnhenry/wsh` `>=0.70.0` (an optional peer dependency: its address guard,
 `@johnhenry/wsh/address-guard`, and its Wisp core, `@johnhenry/wsh/wisp`). The consumer entry imports no `node:` module and no wsh. Real WebRTC from Node needs
 `node-datachannel` (an optional dependency). [Installing for a page](#installing-for-a-page-that-only-consumes) says what
 a consumer-only install brings, and how to leave the provider's parts out.

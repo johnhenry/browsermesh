@@ -81,7 +81,7 @@ describe('an operator\'s set entries, beside the class `relay-destination`', () 
   // lists, and has no IPv6 and no `_` in a name.
   const parse = (pattern) => { try { return parseSetEntry(pattern) } catch (e) { assert.ok(e instanceof TypeError); return null } }
   const ADDED = new Set(['10.0.0.0/8:5432', '10.0.0.0/8:8000-8100', 'example.com:8000-8100', '*.example.com:8000-8100', 'example.com:80-80', 'example.com:080-90', 'example.com:0443'])
-  const LEFT_OUT = new Set(['my_host.internal:80', '[2606:2800:220:1::1]:443', '[::1]:*'])
+  const LEFT_OUT = new Set(['my_host.internal:80', '[2606:2800:220:1::1]:443', '[::1]:443', '[::1]:*', '*.0.0.1:443'])
 
   for (const { pattern, accepted } of vectors.patterns) {
     it(`${JSON.stringify(pattern)} is ${ADDED.has(pattern) || (accepted['relay-destination'] && !LEFT_OUT.has(pattern)) ? 'an' : 'no'} entry`, () => {

@@ -20,7 +20,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
-    "@johnhenry/wsh": "^0.69.0"
+    "@johnhenry/wsh": "^0.70.0"
   },
   "keywords": [
     "networking",

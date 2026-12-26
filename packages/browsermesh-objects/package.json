@@ -42,7 +42,7 @@
     "@johnhenry/browsermesh-core": "^0.15.0",
     "@johnhenry/browsermesh-primitives": "^0.8.2",
     "@johnhenry/browsermesh-transport": "^0.14.0",
-    "@johnhenry/wsh": "^0.69.0",
+    "@johnhenry/wsh": "^0.70.0",
     "node-datachannel": "^0.33.7"
   }
 }

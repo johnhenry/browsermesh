@@ -6,7 +6,7 @@ Wisp runs on the shared Wisp core, `@johnhenry/wsh/wisp`, instead of this packag
 
 **What you may have to change**
 
-- The optional peer `@johnhenry/wsh` is now `>=0.69.0 <1.0.0` (it was `>=0.55.0`).
+- The optional peer `@johnhenry/wsh` is now `>=0.70.0 <1.0.0` (it was `>=0.55.0`).
 - A provider with Wisp on needs the core: `createMeshEgress({ wispCore })`. `nodeDialer()` returns it, so a provider that spreads `nodeDialer()` into its options changes nothing, and neither does the command line. A provider with its own `dial` imports `wispCore` from `@johnhenry/browsermesh-egress/node`; without it `start()` throws.
 - A custom `dial` has to say which `address` it reached. A Wisp stream whose dial does not is refused.
 

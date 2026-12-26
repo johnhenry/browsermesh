@@ -46,7 +46,7 @@
   },
   "devDependencies": {
     "@johnhenry/browsermesh-pod": "^0.6.1",
-    "@johnhenry/wsh": "^0.69.0",
+    "@johnhenry/wsh": "^0.70.0",
     "node-datachannel": "^0.33.7"
   },
   "scripts": {
