@@ -223,6 +223,41 @@ for (const older of [false, true]) {
   }
 }
 
+for (const without of [[], ['glare']]) {
+  test(`the offer of one side overtakes its answer${without.length ? ` (the signalling leaves ${without} out)` : ''}: both can restart afterwards`, async ({ servers, open }) => {
+    const { alice, bob } = await pair(open, servers.a, { identity: true, without })
+    await alice.evaluate(() => window.bm.rtcOffer())
+    await until(alice, () => window.bm.rtcOpen())
+    await until(bob, () => window.bm.rtcOpen())
+    await bob.evaluate(() => {
+      // Only the answer takes long.
+      const { conn } = window.bm.rtc
+      const answer = conn.handleOffer.bind(conn)
+      conn.handleOffer = async (offer) => {
+        const description = await answer(offer)
+        window.bm.rtc.delayMs = 1500
+        setTimeout(() => { window.bm.rtc.delayMs = 0; window.bm.rtcRenegotiate() })
+        conn.handleOffer = answer
+        return description
+      }
+    })
+    await alice.evaluate(() => window.bm.rtcRenegotiate())
+    // The one whose offer was ignored tries again; an offer without an answer is given out again after 5 s.
+    for (const page of [bob, alice, bob]) {
+      const before = await page.evaluate(() => window.bm.rtc.answered)
+      await expect.poll(async () => {
+        await page.evaluate(() => window.bm.rtcRenegotiate())
+        return page.evaluate(() => window.bm.rtc.answered)
+      }, { timeout: 25_000, intervals: [1000] }).toBeGreaterThan(before)
+    }
+    await alice.evaluate(() => new Promise((r) => { setTimeout(r, 6000) }))
+    for (const [page, other] of [[alice, bob], [bob, alice]]) {
+      await page.evaluate(() => window.bm.rtcSend({ n: 'later' }))
+      await until(other, () => window.bm.rtc.inbox.some((m) => m.n === 'later'))
+    }
+  })
+}
+
 for (const unsigned of [false, true]) {
   const who = unsigned ? 'descriptions without a signature (an older peer)' : 'signed descriptions'
   const bound = async ({ servers, open }) => {

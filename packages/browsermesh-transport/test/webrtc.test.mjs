@@ -1658,14 +1658,14 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     const other = await restart(high)
     await assert.rejects(low.conn.handleOffer(other), isIgnored)
     t.mock.timers.tick(1000)
-    assert.deepEqual(again, [offer])
+    assert.deepEqual(again, [{ ...offer, sent: 2 }])
     assert.equal(await restart(low), null)
     now = 6000
-    assert.equal(await restart(low), offer)
+    assert.deepEqual(await restart(low), { ...offer, sent: 3 })
     // Lost, or the signalling is slow. It can be sent again, so it is still used, and goes out at once.
     await assert.rejects(low.conn.handleOffer(other), isIgnored)
     t.mock.timers.tick(0)
-    assert.deepEqual(again, [offer, offer])
+    assert.deepEqual(again, [{ ...offer, sent: 2 }, { ...offer, sent: 4 }])
     // Without a way to send it again, the other one is used.
     const alone = await pair()
     now = 0
@@ -1684,7 +1684,7 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     const first = await manager.reconnectPeer('you', { force: true })
     await assert.rejects(conn.handleOffer(other), isIgnored)
     t.mock.timers.tick(1000)
-    assert.deepEqual(offers, [[first, 'you'], [first, 'you']])
+    assert.deepEqual(offers, [[first, 'you'], [{ ...first, sent: 2 }, 'you']])
     // Not when it was answered, or the connection closed.
     await conn.handleAnswer({ type: 'answer', sdp: 'v=0\r\no=2\r\n' })
     await manager.reconnectPeer('you', { force: true })
@@ -1704,6 +1704,57 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     await assert.rejects(low.conn.handleOffer(other), isIgnored)
     await low.conn.handleAnswer(await high.conn.handleOffer(offer))
     assert.deepEqual([low.pc.signalingState, high.pc.signalingState], ['stable', 'stable'])
+  })
+
+  /** `slow` answers an offer of `first` and restarts itself; that offer arrives before the answer, and is ignored. */
+  async function overtaken(first, slow, pass) {
+    const answer = pass(await slow.conn.handleOffer(pass(await restart(first))))
+    const offer = await restart(slow)
+    await assert.rejects(first.conn.handleOffer(pass(offer)), isIgnored)
+    await first.conn.handleAnswer(answer)
+    return offer
+  }
+
+  it('an offer that overtakes the answer before it still counts: its side can restart', async () => {
+    // With the marks, the one that compares higher is ignored; without `glare`, each side ignores the other.
+    for (const [first, slow, pass] of [['low', 'high', (d) => d], ['low', 'high', older], ['high', 'low', older]]) {
+      const sides = await pair()
+      const offer = await overtaken(sides[first], sides[slow], pass)
+      await sides[slow].conn.handleAnswer(await sides[first].conn.handleOffer(pass({ ...offer, sent: 2 })))
+      await sides[slow].conn.handleAnswer(await sides[first].conn.handleOffer(pass(await restart(sides[slow]))))
+      assert.deepEqual([sides.low.pc.signalingState, sides.high.pc.signalingState], ['stable', 'stable'])
+    }
+  })
+
+  it('an offer taken for an old one counts again when the peer goes on sending it, but not for copies of it', async (t) => {
+    let now = 0
+    t.mock.method(performance, 'now', () => now)
+    // Without `after` and `repeated`, this side cannot know that the peer still waits.
+    const strip = ({ after, repeated, ...rest }) => rest
+    for (const numbered of [true, false]) {
+      const { low, high } = await pair()
+      const { sent, ...bare } = strip(await overtaken(low, high, strip))
+      const again = (n) => low.conn.handleOffer(numbered ? { ...bare, sent: n } : bare)
+      await assert.rejects(again(1), isIgnored)
+      for (let copy = 0; copy < 10; copy += 1) {
+        if (numbered) now += 5000
+        await assert.rejects(again(1), isIgnored)
+      }
+      now += 5000
+      await assert.rejects(again(2), isIgnored)
+      now += 5000
+      await high.conn.handleAnswer(await again(3))
+      assert.deepEqual([low.pc.signalingState, high.pc.signalingState], ['stable', 'stable'])
+    }
+  })
+
+  it('an offer the peer gave up for its answer is old, also when it comes for the first time', async () => {
+    const { low, high } = await pair()
+    const late = await restart(high)
+    await low.conn.handleAnswer(await high.conn.handleOffer(await restart(low)))
+    for (const sent of [1, 1, 1, 1]) await assert.rejects(low.conn.handleOffer({ ...late, sent }), isIgnored)
+    assert.equal(low.pc.signalingState, 'stable')
+    await high.conn.handleAnswer(await low.conn.handleOffer(await restart(high)))
   })
 
   it('an offer that comes twice gets the same answer, and an own offer made since stays', async () => {
