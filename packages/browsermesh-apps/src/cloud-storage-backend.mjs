@@ -178,7 +178,7 @@ import { readJsonMessage, DEFAULT_MAX_MESSAGE_BYTES } from './internal/json-mess
 import { randomUUID } from './internal/secure-id.mjs'
 import { KEY_NOT_AVAILABLE } from './internal/bucket-key-error.mjs'
 import { STORED_CHUNK_BYTES } from './internal/link-limits.mjs'
-import { isNewer, nextTimestamp } from './internal/entry-clock.mjs'
+import { createEntryOrder } from './internal/entry-clock.mjs'
 
 import { IndexedDBChunkStore, IndexedDBSyncStorage } from '@johnhenry/browsermesh-sync'
 import { LWWMap } from '@johnhenry/browsermesh-primitives'
@@ -340,6 +340,17 @@ function resolveCloudStorageBackendClass() {
 
   /** @type {import('@johnhenry/browsermesh-primitives').LWWMap} */
   #manifest = new LWWMap()
+
+  /** Which of two entries of a key counts: see setEntryOrder(). */
+  #order = createEntryOrder()
+
+  /**
+   * The last entry of a key that gave way to one with an earlier time. It is
+   * stored with the manifest: another instance on the storage (a second tab)
+   * may still hold that entry and not know yet why it does not count.
+   * @type {Map<string, {timestamp: number, nodeId: string}>}
+   */
+  #dropped = new Map()
 
   /** @type {Uint8Array|null} 32-byte AES-256-GCM bucket key */
   #bucketKey = null
@@ -696,6 +707,7 @@ function resolveCloudStorageBackendClass() {
     const docs = await this.#manifestStorage.load()
     if (docs && docs.length > 0) {
       const doc = docs.find((d) => d.id === MANIFEST_DOC_ID) || docs[0]
+      this.#dropped = new Map(Object.entries(doc.dropped ?? {}))
       this.#mergeEntries(doc.entries)
     }
   }
@@ -711,7 +723,9 @@ function resolveCloudStorageBackendClass() {
     return this.#exclusive('manifest', async () => {
       await this.#loadManifest()
       change?.()
-      await this.#manifestStorage.save([{ id: MANIFEST_DOC_ID, ...this.#manifest.toJSON() }])
+      const held = this.#manifest.state()
+      for (const [key, { timestamp }] of this.#dropped) if (!(held.get(key)?.state().timestamp <= timestamp)) this.#dropped.delete(key)
+      await this.#manifestStorage.save([{ id: MANIFEST_DOC_ID, ...this.#manifest.toJSON(), dropped: Object.fromEntries(this.#dropped) }])
     })
   }
 
@@ -1019,6 +1033,15 @@ function resolveCloudStorageBackendClass() {
   }
 
   /**
+   * How to tell which of two entries of a key counts, and what time a write
+   * takes: `createManifestSyncService()` knows whose access was revoked.
+   * @param {ReturnType<typeof createEntryOrder>|null} [order]
+   */
+  setEntryOrder(order) {
+    this.#order = order ?? createEntryOrder()
+  }
+
+  /**
    * Write one manifest entry with a timestamp that is later than that of the
    * entry it replaces: two writes can come in the same millisecond, and the
    * entry held may be from a peer whose clock is ahead. Without that the
@@ -1029,20 +1052,26 @@ function resolveCloudStorageBackendClass() {
    */
   #write(key, apply) {
     const held = this.#manifest.state().get(key)?.state()
-    const timestamp = nextTimestamp(held)
+    const timestamp = this.#order.nextTimestamp(held)
     if (held && held.timestamp >= timestamp) this.#forget([key])
     apply(timestamp)
     return timestamp
   }
 
-  /** `LWWMap.merge()`, by the rule of `isNewer()`: an entry that nobody could ever replace gives way. */
+  /** `LWWMap.merge()`, by the rule of `#order`: some entries give way to one with an earlier time. */
   #mergeEntries(entries) {
     const held = this.#manifest.state()
     const lost = []
     const taken = Object.entries(entries).filter(([key, reg]) => {
       const own = held.get(key)?.state()
-      if (!isNewer(reg, own)) return false
-      if (own && own.timestamp >= reg.timestamp) lost.push(key)
+      const dropped = this.#dropped.get(key)
+      const isDropped = (one) => one.nodeId === dropped?.nodeId && one.timestamp === dropped.timestamp
+      if (own && isDropped(reg)) return false
+      if (!(own && isDropped(own)) && !this.#order.isNewer(reg, own)) return false
+      if (own && own.timestamp >= reg.timestamp) {
+        lost.push(key)
+        this.#dropped.set(key, { timestamp: own.timestamp, nodeId: own.nodeId })
+      }
       return true
     })
     if (lost.length > 0) this.#forget(lost)
@@ -1093,8 +1122,10 @@ function resolveCloudStorageBackendClass() {
    */
   async mergeManifestEntries(sanitizedCrdtJSON) {
     await this.#ensureReady()
-    this.#mergeEntries(sanitizedCrdtJSON.entries)
-    await this.#saveManifest()
+    await this.#saveManifest(() => {
+      for (const key of Object.keys(sanitizedCrdtJSON.entries)) this.#dropped.delete(key) // its writer may have access again
+      this.#mergeEntries(sanitizedCrdtJSON.entries)
+    })
     this.#fireManifestChange()
   }
 

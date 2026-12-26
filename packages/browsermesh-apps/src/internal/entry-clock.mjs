@@ -28,14 +28,59 @@ export function msUntilUsable(timestamp) {
 /** @param {*} timestamp */
 const isLost = (timestamp) => !Number.isSafeInteger(timestamp) || msUntilUsable(timestamp) > LIMIT_SLACK_MS
 
-/** `LWWRegister.merge()`'s rule, but an entry that nobody could ever replace counts as the oldest. Does `a` replace `b`? */
-export function isNewer(a, b) {
-  if (!b) return true
-  if (isLost(a.timestamp) !== isLost(b.timestamp)) return isLost(b.timestamp)
-  return a.timestamp > b.timestamp || (a.timestamp === b.timestamp && a.nodeId > b.nodeId)
-}
+/**
+ * @typedef {object} Revocations - `revocationsOf('write')` of `createGrantLogService()`'s API.
+ * @property {(pubKey: string) => number|undefined} at - The time in the record that took the access of `pubKey` away; `undefined` if none did.
+ * @property {() => number|undefined} last - The latest of these times that is not over the limit (`msUntilUsable()`).
+ * @property {(cb: () => void) => (() => void)} onChange
+ */
 
-/** @param {{timestamp: number}} [held] - The entry that is replaced. @returns {number} */
-export function nextTimestamp(held) {
-  return held && !isLost(held.timestamp) ? Math.max(Date.now(), held.timestamp + 1) : Date.now()
+/**
+ * Which of two entries of a key counts, and the timestamp of a write.
+ *
+ * The newest one counts, as in `LWWRegister.merge()`, but these count as older
+ * than all others:
+ *
+ *   - one that nobody could ever replace (see above);
+ *   - one with a later time than the revocation of its writer's access.
+ *     Nobody can have a reason to respect it, and a peer that never heard of
+ *     it would not know that its own write has to be later still.
+ *
+ * The time of the revocation is in its signed record, so all peers that have
+ * the record decide alike, whatever their own clocks say and whenever it came.
+ * For that a write is later than every revocation known where it is made.
+ * An entry that counts as older is not deleted: it stays if there is no other.
+ * If its writer is granted access again, one that is held counts as before.
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.self] - The own identity: what was written here is not judged by a revocation.
+ * @param {Revocations} [opts.revocations] - Without it only the timestamps count.
+ */
+export function createEntryOrder({ self, revocations } = {}) {
+  const usable = (at) => Number.isSafeInteger(at) && msUntilUsable(at) === 0
+
+  function countsLast({ timestamp, nodeId }) {
+    if (isLost(timestamp)) return true
+    const at = nodeId === self ? undefined : revocations?.at(nodeId)
+    // A revocation that is over the limit itself is from a clock that is no measure.
+    return at !== undefined && (!usable(at) || timestamp > at)
+  }
+
+  return {
+    countsLast,
+
+    /** Does `a` replace `b`? */
+    isNewer(a, b) {
+      if (!b) return true
+      const last = countsLast(b)
+      if (countsLast(a) !== last) return last
+      return a.timestamp > b.timestamp || (a.timestamp === b.timestamp && a.nodeId > b.nodeId)
+    },
+
+    /** @param {{timestamp: number}} [held] - The entry that is replaced. @returns {number} */
+    nextTimestamp(held) {
+      const last = revocations?.last()
+      return Math.max(Date.now(), held && !isLost(held.timestamp) ? held.timestamp + 1 : 0, usable(last) ? last + 1 : 0)
+    },
+  }
 }

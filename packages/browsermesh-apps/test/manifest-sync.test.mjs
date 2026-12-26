@@ -550,7 +550,7 @@ describe('manifest-sync: a list larger than one message', () => {
     link.breakAfter = 2
     a.api.watch(bob.podId)
     await assert.rejects(a.api.syncWith(bob.podId), /no active session/)
-    await new Promise((r) => setTimeout(r, 100))
+    await waitFor(async () => (await keysOf(backendB)).length === 3001, 5000, 'the pages that were sent')
     const during = (await backendB.getManifestSnapshot()).entries
     const updated = Object.values(during).filter((e) => e.timestamp === 1 && e.nodeId === alice.podId).length
     assert.ok(updated > 0 && updated < 3000, `part of the list arrived (${updated})`)

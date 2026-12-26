@@ -977,7 +977,18 @@ founder for it.
 - **Clocks that differ.** The newest entry of a key wins. A write takes a later time than the entry that it replaces, so a peer that has
   an entry can replace it, whatever the clocks say. When two peers write the same key without having heard of each other, the one whose
   clock is ahead wins. Entries more than ten years ahead of a peer's clock are not taken over by it until they are within that limit;
-  `put()` on the peer that made them does not tell so.
+  `put()` on the peer that made them does not tell so. `MeshKv` does the same.
+- **An entry that is ahead of your clock** and that only some peers have wins there over what you write, and `put()` does not tell so. To
+  end that, `revoke()` the `write` of the peer that made it. Entries with a later time than the revocation of their writer count as older
+  than all others, on every peer as soon as it knows of the revocation, also over what it was sent before. So the newest entry of another
+  writer comes back. Without one, the entry stays: a revocation deletes nothing. `revoke()` tells which peers have confirmed; wait for
+  them before you grant that peer `write` again. `MeshKv` does the same.
+- **What comes back is kept in memory only**, up to 1 MB of entries (not of their data) for each writer. A peer whose store was opened
+  anew before the revocation, or that had no room, still has the entry of the revoked peer afterwards, while others have the older one,
+  until the writer of the older one sends it again: an admin does when it sends the store the key, any other with its next change to the
+  bucket or store. What a peer wrote itself and has lost this way does not come back there. To be sure, write the key. The event
+  `cloud-storage:entry-not-kept` (`{ bucket, from, key }`) or `mesh-kv:entry-not-kept` (`{ storeId, from, key }`) tells that there was
+  no room.
 - **After a lost link** the list is sent again after 1 s, then after 2 s, 4 s and so on, at most 30 s apart. So a peer can lack the last
   changes for up to 30 s after the link is back, or until the next `put()` or `delete()`.
 - **`put()` waits 2 s for a replica.** On a slow link it can answer `'local-only'` before all is sent. The rest is still sent while the
