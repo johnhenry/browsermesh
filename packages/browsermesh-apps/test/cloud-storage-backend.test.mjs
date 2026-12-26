@@ -695,6 +695,18 @@ describe('CloudStorageBackend: when the stored list of objects is read', () => {
     assert.deepEqual(stored(shared), ['a', 'b', 'c', 'd'])
   })
 
+  it('again after a list that cannot be read, which stays as it is', async () => {
+    const shared = storage()
+    const one = open(shared)
+    await one.add('a')
+    // Another instance has stored a list that this one cannot read, with a stamp.
+    await shared.save([{ id: 'manifest', entries: { theirs: null } }, { id: 'manifest-stamp', stamp: 'of the other one' }])
+    const before = structuredClone(shared.docs)
+    await assert.rejects(one.add('b'))
+    await assert.rejects(one.add('c'))
+    assert.deepEqual(shared.docs, before)
+  })
+
   it('each time, with a storage that cannot load one record', async () => {
     const shared = storage({ loadOne: false })
     const [one, two] = [open(shared), open(shared)]

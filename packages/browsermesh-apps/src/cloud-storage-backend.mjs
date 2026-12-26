@@ -713,12 +713,13 @@ function resolveCloudStorageBackendClass() {
 
   async #loadManifest() {
     const docs = await this.#manifestStorage.load()
-    this.#stamp = docs?.find((d) => d.id === STAMP_DOC_ID)?.stamp ?? null
     if (docs && docs.length > 0) {
       const doc = docs.find((d) => d.id === MANIFEST_DOC_ID) || docs[0]
       this.#dropped = new Map(Object.entries(doc.dropped ?? {}))
       this.#mergeEntries(doc.entries)
     }
+    // Only now: if the list could not be taken over, the next change must read it again, and not store over it.
+    this.#stamp = docs?.find((d) => d.id === STAMP_DOC_ID)?.stamp ?? null
   }
 
   /**
