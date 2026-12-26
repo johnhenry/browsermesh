@@ -216,9 +216,11 @@ const bm = {
   /**
    * `identity: true` proves this page's pod key on every connection (see `rtcIdentityCreate`). `unsigned: true` sends the
    * descriptions without their signature, as an older release does. `keep: true` gives every offer to the connection this page
-   * already has, as `WebRTCMeshManager` does; otherwise only a renegotiation goes there.
+   * already has, as `WebRTCMeshManager` does; otherwise only a renegotiation goes there. `older: true` does with a
+   * renegotiation what an earlier release does: the offer has no `glare`, and the peer's offer is always taken. `delayMs`:
+   * how long what this page sends is under way.
    */
-  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, unsigned = false, keep = false }) {
+  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, unsigned = false, keep = false, older = false, delayMs = 0 }) {
     const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
     const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0, candidates: [] }
     bm.rtc = st
@@ -226,7 +228,10 @@ const bm = {
     const signal = (payload) => {
       const { auth, ...description } = payload.description ?? {}
       const envelope = unsigned && auth ? { ...payload, description } : payload
-      st.ws.send(JSON.stringify({ type: 'signal', target: remote, envelope }))
+      if (older && envelope.description) { envelope.description = { ...envelope.description }; delete envelope.description.glare }
+      const text = JSON.stringify({ type: 'signal', target: remote, envelope })
+      if (delayMs) setTimeout(() => st.ws.send(text), delayMs)
+      else st.ws.send(text)
     }
     const fresh = () => {
       // No STUN, no TURN: host candidates only, so the link is loopback.
@@ -251,7 +256,13 @@ const bm = {
       const msg = JSON.parse(event.data)
       if (msg.type !== 'signal') return
       const { kind, description, candidate, renegotiation } = msg.envelope
-      if (kind === 'offer') {
+      if (kind === 'offer' && older && renegotiation) {
+        const pc = bm.rtcMade.at(-1)
+        await pc.setRemoteDescription({ type: 'offer', sdp: description.sdp })
+        const answer = await pc.createAnswer()
+        await pc.setLocalDescription(answer)
+        signal({ kind: 'answer', description: { type: 'answer', sdp: answer.sdp, renegotiation: true } })
+      } else if (kind === 'offer') {
         const conn = (renegotiation || keep) && st.conn ? st.conn : fresh()
         // A description the connection refuses (it does not verify) is recorded, not applied.
         try { signal({ kind: 'answer', description: await conn.handleOffer(description) }) } catch (e) { st.refusals.push(e.message) }
