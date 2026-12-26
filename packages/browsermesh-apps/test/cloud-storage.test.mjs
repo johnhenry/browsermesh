@@ -1548,46 +1548,46 @@ describe('CloudStorage: what is too large leaves the store usable', () => {
   })
 })
 
-describe("CloudStorage: a granted peer's changes reach the bucket's admins (#614)", { concurrency: true }, () => {
-  const ALL = ['read', 'write', 'list', 'delete']
-  const keys = async (store) => (await store.list()).map((e) => e.key).sort()
+const ALL = ['read', 'write', 'list', 'delete']
+const keys = async (store) => (await store.list()).map((e) => e.key).sort()
 
-  /**
-   * Stores of one bucket for `labels`; the first makes it. A node throws for a peer in `away`, as a `PeerNode` without a
-   * session does. `lists` records who sent whom a page of the list.
-   */
-  async function rig(t, labels) {
-    const away = new Set()
-    const lists = []
-    const bus = createBus()
-    const peers = {}
-    for (const label of labels) peers[label] = await createPeer(label)
-    const stores = {}
-    const open = (label, dbName = freshDbName(label)) => {
-      const node = bus.nodeFor(peers[label])
-      const id = peers[label].podId
-      const store = new CloudStorage({
-        bucket: BUCKET, dbName, manifestWaitMs: 3000, founder: peers[labels[0]].podId,
-        node: {
-          ...node,
-          sendTo: async (to, data) => {
-            if (away.has(id) || away.has(to)) throw new Error('no session')
-            if (data?.payload?.type === 'lww-map' && Object.keys(data.payload.crdt.entries).length > 0) lists.push({ from: id, to, keys: Object.keys(data.payload.crdt.entries) })
-            await node.sendTo(to, data)
-          },
+/**
+ * Stores of one bucket for `labels`; the first makes it. A node throws for a peer in `away`, as a `PeerNode` without a
+ * session does. `lists` records who sent whom a page of the list.
+ */
+async function rig(t, labels) {
+  const away = new Set()
+  const lists = []
+  const bus = createBus()
+  const peers = {}
+  for (const label of labels) peers[label] = await createPeer(label)
+  const stores = {}
+  const open = (label, dbName = freshDbName(label)) => {
+    const node = bus.nodeFor(peers[label])
+    const id = peers[label].podId
+    const store = new CloudStorage({
+      bucket: BUCKET, dbName, manifestWaitMs: 3000, founder: peers[labels[0]].podId,
+      node: {
+        ...node,
+        sendTo: async (to, data) => {
+          if (away.has(id) || away.has(to)) throw new Error('no session')
+          if (data?.payload?.type === 'lww-map' && Object.keys(data.payload.crdt.entries).length > 0) lists.push({ from: id, to, keys: Object.keys(data.payload.crdt.entries) })
+          await node.sendTo(to, data)
         },
-      })
-      stores[label] = store
-      return { store, dbName }
-    }
-    for (const a of labels) for (const b of labels) if (a !== b) markConnected(peers[a], peers[b])
-    t.after(async () => { for (const store of Object.values(stores)) await store.close() })
-    for (const label of labels) open(label)
-    await stores[labels[0]].becomeAdmin()
-    return { peers, stores, away, lists, open }
+      },
+    })
+    stores[label] = store
+    return { store, dbName }
   }
-  const granted = (store, id) => waitFor(() => store.effectiveGrants().grants[id]?.includes('s3:photos:write'), 3000, 'the grant to arrive')
+  for (const a of labels) for (const b of labels) if (a !== b) markConnected(peers[a], peers[b])
+  t.after(async () => { for (const store of Object.values(stores)) await store.close() })
+  for (const label of labels) open(label)
+  await stores[labels[0]].becomeAdmin()
+  return { peers, stores, away, lists, open }
+}
+const granted = (store, id) => waitFor(() => store.effectiveGrants().grants[id]?.includes('s3:photos:write'), 3000, 'the grant to arrive')
 
+describe("CloudStorage: a granted peer's changes reach the bucket's admins (#614)", { concurrency: true }, () => {
   it('a put() and a delete() of a granted peer are in the list of the peer that granted it, which can read the object', async (t) => {
     const { peers: { bob }, stores } = await rig(t, ['alice', 'bob'])
     await stores.alice.put('one', '1')
@@ -1698,6 +1698,70 @@ describe("CloudStorage: a granted peer's changes reach the bucket's admins (#614
     assert.equal((await keys(stores.alice)).includes('two'), false, 'alice does not know of the grant')
     await stores.carol.grant(alice.podId, 'list') // sends alice the log, with bob's grant
     await waitFor(async () => (await keys(stores.alice)).includes('two'), 15_000, "bob's put() at alice")
+  })
+})
+
+describe('CloudStorage: peers whose clocks differ', () => { // not concurrent: the clock is that of the process
+  const YEAR = 365 * 24 * 60 * 60 * 1000
+
+  /** `fn` with a clock that is `ms` ahead. */
+  async function withClockAhead(ms, fn) {
+    const real = Date.now
+    Date.now = () => real() + ms
+    try { return await fn() } finally { Date.now = real }
+  }
+
+  for (const [skew, name] of [[5000, '5 s'], [2 * YEAR, '2 years'], [9 * YEAR, '9 years']]) {
+    for (const [fast, slow] of [['bob', 'alice'], ['alice', 'bob']]) {
+      it(`${fast}'s clock is ${name} ahead: what ${slow} puts and deletes afterwards counts, for both`, async (t) => {
+        const { peers: { bob }, stores } = await rig(t, ['alice', 'bob'])
+        await stores.alice.put('one', 'first')
+        await stores.alice.put('gone', 'first')
+        await stores.alice.grant(bob.podId, ALL)
+        await granted(stores.bob, bob.podId)
+        await waitFor(async () => (await keys(stores.bob)).length === 2, 3000, "bob's list")
+
+        await withClockAhead(skew, async () => {
+          await stores[fast].put('one', 'fast')
+          await stores[fast].put('two', 'fast')
+          await stores[fast].delete('gone')
+        })
+        await waitFor(async () => String(await keys(stores[slow])) === 'one,two', 5000, `the changes at ${slow}`)
+        await waitFor(async () => dec.decode(await stores[slow].get('one')) === 'fast', 5000, 'the new content')
+
+        await stores[slow].put('one', 'slow')
+        await stores[slow].put('gone', 'slow')
+        await stores[slow].delete('two')
+        for (const store of [stores[slow], stores[fast]]) {
+          await waitFor(async () => String(await keys(store)) === 'gone,one', 5000, 'the list')
+          await waitFor(async () => dec.decode(await store.get('one')) === 'slow', 5000, 'the content')
+          assert.equal(dec.decode(await store.get('gone')), 'slow')
+        }
+      })
+    }
+  }
+
+  it("a second store on the same storage, which has not read the other peer's entry, replaces it too", async (t) => {
+    const alice = await createPeer('alice')
+    const dbName = freshDbName('tab')
+    const tab = () => new CloudStorage({ bucket: 'tabs', dbName, node: createBus().nodeFor(alice) })
+    const [first, second] = [tab(), tab()]
+    t.after(async () => { await first.close(); await second.close() })
+    await first.becomeAdmin()
+    await second.put('one', 'first')
+    await withClockAhead(YEAR, () => first.put('one', 'ahead'))
+    await second.put('one', 'last')
+    assert.equal(dec.decode(await second.get('one')), 'last')
+  })
+
+  it('a peer whose clock starts in 1970 takes part as the others do', async (t) => {
+    const { peers: { bob }, stores } = await rig(t, ['alice', 'bob'])
+    await stores.alice.put('one', 'first')
+    await stores.alice.grant(bob.podId, ALL)
+    await granted(stores.bob, bob.podId)
+    await waitFor(async () => (await keys(stores.bob)).length === 1, 3000, "bob's list")
+    await withClockAhead(-Date.now(), () => stores.bob.put('one', 'bob'))
+    await waitFor(async () => dec.decode(await stores.alice.get('one').catch(() => new Uint8Array())) === 'bob', 5000, "bob's put() at alice") // the step of the clock can end a transfer
   })
 })
 

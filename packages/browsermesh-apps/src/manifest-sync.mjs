@@ -94,6 +94,14 @@
  * deterministic (but not "correct" -- there is no correct answer here)
  * outcome.
  *
+ * Clocks that differ: a write takes a later timestamp than the entry that it
+ * replaces, so a peer that HAS an entry can always replace it, also when the
+ * other clock is ahead. Between two peers that have not heard of each other's
+ * write, the one whose clock is ahead wins. An entry that is more than ten years ahead of the
+ * clock of the receiver is not taken over until it is within that limit
+ * (`internal/entry-clock.mjs`); until then it waits in memory, at most
+ * `MAX_EARLY_BYTES` per writer, and is not sent again.
+ *
  * ---------------------------------------------------------------------------
  * PAGES. One message between two peers is limited (`internal/link-limits.mjs`),
  * so the list travels in pages:
@@ -118,7 +126,7 @@
  *   - If a page cannot be sent, is refused or is not answered, the rest is tried again
  *     while the peer is watched, after 1 s and then less and less often. To
  *     a peer that refused the last page (it may not know of the grant of this
- *     one yet) only one page goes, until it accepts one.
+ *     one yet) only one page with one small entry goes, until it accepts one.
  *   - An entry that alone is over the limit (a huge key or metadata) is sent
  *     after all others, by itself. A WebRTC channel refuses it; nothing else
  *     is held up. See `manifest-sync:entry-not-sent`.
@@ -138,7 +146,7 @@
  *     copy and the durable backend.
  *   - `manifest-sync:write-rejected` `{bucketId, from, key, reason}` -- one
  *     remote entry was dropped BEFORE merge (`reason` is
- *     `'attribution-mismatch'` or `'unauthorized'`); this is the gate this
+ *     `'attribution-mismatch'`, `'unauthorized'` or `'timestamp-too-far-ahead'`); this is the gate this
  *     whole file exists to enforce, so its rejections are exactly the kind
  *     of security-relevant transition worth a dashboard being able to see.
  *   - `manifest-sync:watching` `{bucketId, pubKey}` -- `api.watch()` started
@@ -162,6 +170,7 @@ import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync
 import { LWWMap } from '@johnhenry/browsermesh-primitives'
 import { LIST_PAGE_BYTES, MAX_LINK_MESSAGE_BYTES } from './internal/link-limits.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
+import { isNewer, msUntilUsable } from './internal/entry-clock.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route manifest-sync payloads on the shared `onIncomingData()` bus. */
@@ -190,8 +199,11 @@ const encoder = new TextEncoder()
 /** @param {*} value @returns {number} */
 const jsonBytes = (value) => encoder.encode(JSON.stringify(value)).length
 
-/** `LWWRegister.merge()`'s rule: does `a` replace `b`? */
-const isNewer = (a, b) => !b || a.timestamp > b.timestamp || (a.timestamp === b.timestamp && a.nodeId > b.nodeId)
+/** Entries of one sender whose time is too far ahead to take them over yet, in bytes of JSON. */
+const MAX_EARLY_BYTES = 1024 * 1024
+
+/** How often they are looked at again at least: the own clock may have been set. */
+const EARLY_CHECK_MS = 60_000
 
 /** @param {string} bucketId @returns {string} */
 function docIdFor(bucketId) {
@@ -357,6 +369,42 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       const pending = new Map()
       let storing = false
 
+      /** @type {Map<string, Map<string, {reg: object, bytes: number}>>} Per sender: entries whose time is too far ahead. */
+      const early = new Map()
+      let earlyTimer = null
+
+      /**
+       * An entry whose time is too far ahead (`internal/entry-clock.mjs`) is not
+       * refused, or its writer would send it again and again. It waits here
+       * until it can be taken over, in memory.
+       */
+      function keepForLater(from, key, reg) {
+        const kept = early.get(from) ?? new Map()
+        const bytes = jsonBytes(key) + jsonBytes(reg)
+        const fits = Number.isSafeInteger(reg.timestamp) && [...kept.values()].reduce((sum, one) => sum + one.bytes, bytes) <= MAX_EARLY_BYTES
+        if (fits) early.set(from, kept.set(key, { reg, bytes }))
+        log('manifest-sync:entry-too-far-ahead', { bucketId, key, from, timestamp: reg.timestamp, kept: fits })
+        ctx.emit('manifest-sync:write-rejected', { bucketId, from, key, reason: 'timestamp-too-far-ahead' })
+        checkEarlyLater()
+      }
+
+      function checkEarlyLater() {
+        const waits = [...early.values()].flatMap((kept) => [...kept.values()].map(({ reg }) => msUntilUsable(reg.timestamp)))
+        if (closed || earlyTimer || waits.length === 0) return
+        earlyTimer = setTimeout(() => {
+          earlyTimer = null
+          for (const [from, kept] of early) {
+            const due = [...kept].filter(([, { reg }]) => msUntilUsable(reg.timestamp) === 0)
+            for (const [key] of due) kept.delete(key)
+            if (kept.size === 0) early.delete(from)
+            // Checked again as if it came now: the access may have been revoked.
+            if (due.length > 0) handleIncoming(from, { crdt: { entries: Object.fromEntries(due.map(([key, { reg }]) => [key, reg])) } }, null)
+          }
+          checkEarlyLater()
+        }, Math.min(EARLY_CHECK_MS, Math.min(...waits) + 1))
+        earlyTimer.unref?.()
+      }
+
       function answer(pubKey, page, ok) {
         if (page === null) return
         ctx.sendTo(pubKey, envelopeType, { docId, answer: { page, ok, epoch } }).catch((err) => {
@@ -401,6 +449,12 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
             })
             ctx.emit('manifest-sync:write-rejected', { bucketId, from: fromPubKey, key, reason: 'unauthorized' })
             refused += 1
+            continue
+          }
+
+          early.get(fromPubKey)?.delete(key) // this one is the later word of its writer
+          if (!Number.isSafeInteger(regState.timestamp) || msUntilUsable(regState.timestamp) > 0) {
+            keepForLater(fromPubKey, key, regState)
             continue
           }
 
@@ -500,6 +554,12 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         if (target.confirms && !before) ctx.emit('manifest-sync:peer-confirms', { bucketId, pubKey: fromPubKey })
       }
 
+      /** @returns {number} The index of the entry with the fewest bytes. */
+      function smallest(entries) {
+        const sizes = entries.map((entry) => jsonBytes(entry))
+        return sizes.indexOf(sizes.reduce((a, b) => Math.min(a, b)))
+      }
+
       /**
        * The pages for `entries`, in their order. An entry that needs more
        * than a page has one of its own; one that is over the limit comes last.
@@ -552,7 +612,9 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         }
         settleWanted(target)
         const version = engine.get(docId).version.toJSON()
-        const pages = paginate(entries, version)
+        // A peer that refused the last page may refuse for good. It is asked with one small entry, not with a full page.
+        const probe = target.refused && entries.length > 1 ? entries.splice(smallest(entries), 1) : []
+        const pages = [...paginate(probe, version), ...paginate(entries, version)]
 
         let window = target.refused ? 1 : WINDOW
         target.refused = false
@@ -739,6 +801,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         api,
         teardown() {
           closed = true
+          clearTimeout(earlyTimer)
           for (const target of targets.values()) drop(target, 'the store was closed')
           unsubscribeLocal()
           unsubscribeBroadcast()
