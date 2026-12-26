@@ -14,8 +14,9 @@
 //                                             access watcher closes the promoted peer at its next access change
 //   result { ok: true, role, notAfter }  ------>      then link.promote()
 //
-// Any failure: `realm:result { ok: false, reason }`, then `link.close(reason)`. A peer that goes quiet is the seam's
-// deadline's problem, not ours: this handler holds no timer.
+// Any failure: `realm:result { ok: false, reason }`. The peer closes the link when it has it (closing here at once can lose the
+// result on the way); if it has not after `refusalCloseMs`, or sends more frames than allowed, `link.close(reason)`. A peer that
+// goes quiet before that is the seam's deadline's problem, not ours.
 //
 // Reasons (stable; also the `reason` of the `refused` event):
 //   protocol:    bad-frame, unexpected-frame, too-many-frames, wrong-realm, unproven
@@ -43,6 +44,8 @@ const DEFAULTS = Object.freeze({
   maxDescriptorReplies: 2,
   /** Seconds an open-mode guest grant lasts (capped by the descriptor's ttl). */
   guestTtl: 3600,
+  /** Milliseconds a refused peer has to close the link itself, once the result has been sent. 0 closes at once. */
+  refusalCloseMs: 2000,
 });
 
 /** Reasons from `verifyCredential` that are passed to the peer as they are; anything else is `credential-rejected`. */
@@ -88,7 +91,7 @@ export function createRealmVerifier({ pinnedId, store, registry, now, skew, trac
   function handler(link) {
     const linkId = ++nextLink;
     const peerKey = link.peerKey;
-    const st = { frames: 0, replies: 0, peer: null, awaiting: false, credentialSeen: false, finished: false };
+    const st = { frames: 0, replies: 0, peer: null, awaiting: false, credentialSeen: false, finished: false, gone: false, cut: null };
     let settle;
     const done = new Promise((resolve) => { settle = resolve; });
 
@@ -102,8 +105,16 @@ export function createRealmVerifier({ pinnedId, store, registry, now, skew, trac
       end();
       emit({ type: "refused", peerKey, reason, ...(detail ? { detail } : {}) });
       try { await link.send({ t: "realm:result", ok: false, reason }); } catch { /* the link may already be gone */ }
-      link.close(reason);
-      settle();
+      if (st.gone) return;
+      const timer = setTimeout(() => st.cut?.(), L.refusalCloseMs);
+      timer.unref?.();
+      st.cut = () => {
+        st.cut = null;
+        clearTimeout(timer);
+        if (!st.gone) link.close(reason);
+        settle();
+      };
+      if (!(L.refusalCloseMs > 0) || st.frames > L.maxFrames + 1) st.cut();
     }
 
     const send = (frame) => link.send(frame);
@@ -164,8 +175,9 @@ export function createRealmVerifier({ pinnedId, store, registry, now, skew, trac
     }
 
     async function onFrame(raw) {
-      if (st.finished) return;
-      if (++st.frames > L.maxFrames) return refuse("too-many-frames");
+      st.frames++;
+      if (st.finished) { if (st.frames > L.maxFrames) st.cut?.(); return; }
+      if (st.frames > L.maxFrames) return refuse("too-many-frames");
       const parsed = parseFrame(raw);
       if (!parsed.ok) return refuse("bad-frame");
       const f = parsed.frame;
@@ -222,7 +234,7 @@ export function createRealmVerifier({ pinnedId, store, registry, now, skew, trac
       chain = chain.then(() => onFrame(raw)).catch(() => refuse("internal-error"));
       return chain;
     });
-    link.onClose(() => { if (!st.finished) end(); settle(); });
+    link.onClose(() => { st.gone = true; if (!st.finished) end(); st.cut?.(); settle(); });
     return done;
   }
 
