@@ -45,7 +45,7 @@ export class EgressBackend extends Backend {
 
   /**
    * @param {string} name
-   * @param {string} [type='A']
+   * @param {string} [type='A'] any other type rejects with `bad-request`
    * @returns {Promise<string[]>} IPv4 addresses; rejects with `name-not-found` (`posix: 'ENOTFOUND'`) for a name that does not exist
    */
   async resolve(name, type = 'A') {
