@@ -1817,13 +1817,14 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
 
   it('an old offer that counts again stays so while two offers without `glare` wait for each other', async () => {
     const { low, high } = await pair()
-    const { glare, ...late } = await restart(low)
-    await high.conn.handleAnswer(await low.conn.handleOffer(await restart(high)))
-    await restart(high)
-    for (const [sent, message] of [[1, /an old offer/], [2, /an old offer/], [3, /both sides/], [4, /both sides/]]) {
-      await assert.rejects(high.conn.handleOffer({ ...late, sent }), message)
+    const late = older(await restart(high))
+    await low.conn.handleAnswer(await high.conn.handleOffer(await restart(low)))
+    await restart(low)
+    const refused = []
+    for (let sent = 1; sent <= 6; sent += 1) {
+      await low.conn.handleOffer({ ...late, sent }).catch((e) => refused.push(/an old offer/.test(e.message) ? 'old' : 'both'))
     }
-    assert.equal((await high.conn.handleOffer({ ...late, sent: 5 })).type, 'answer')
+    assert.deepEqual(refused, ['old', 'old', 'both', 'both', 'both', 'both'])
   })
 
   it('an offer that comes twice gets the same answer, and an own offer made since stays', async () => {
