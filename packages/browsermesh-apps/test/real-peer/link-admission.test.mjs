@@ -108,6 +108,18 @@ describeIfReal('inbound WebRTC sessions behind `admission`', () => {
     assert.equal(asked[0].peerKey, a.podId)
   })
 
+  it('a session says whether the peer has proven its key (#584)', async () => {
+    const proven = await pair()
+    await dial(proven.a, proven.b)
+    await waitFor(() => proven.b.hasActiveSession(proven.a.podId), 10_000, 'the session')
+    assert.equal(proven.a.sessionsFor(proven.b.podId)[0].identityProven, true)
+    assert.equal(proven.b.sessionsFor(proven.a.podId)[0].identityProven, true)
+    const { a, b } = await pair({ alice: { webrtcIdentityBinding: false }, bob: { webrtcAllowUnboundPeers: true } })
+    await dial(a, b)
+    await waitFor(() => b.hasActiveSession(a.podId), 10_000, 'the session without proof')
+    assert.equal(b.sessionsFor(a.podId)[0].identityProven, false)
+  })
+
   it('deny closes the link and never adopts a session', async () => {
     const { a, b } = await pair({ bob: { admission: { decide: () => 'deny', handler() {} } } })
     await dial(a, b).catch(() => {})

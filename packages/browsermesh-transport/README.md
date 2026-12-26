@@ -177,7 +177,15 @@ key, which must hash to `remotePodId`, the pod id claimed in signalling.
 - A peer that sends no proof is closed after `bindingTimeoutMs` (default
   10000). With `requirePeerBinding: false` such a peer (an older build) is
   accepted unbound (`bound` stays false), while a proof that fails is still
-  fatal.
+  fatal. A peer that has proven its key once has to do so on every connection
+  that replaces the one it was proven on, also with this option.
+- The proof is about one connection. A renegotiation (an ICE restart, a new
+  track, in either direction) must name the same DTLS fingerprints as the
+  peer's description the connection was set up with, signed or not. One that
+  names others is refused: `handleOffer()` / `handleAnswer()` throw,
+  `descriptionFailure` is `other-certificate`, and the connection goes on as
+  it was. A peer with a new certificate (a page that was loaded again) sends a
+  fresh offer; `bound` is then `false` until it has proven its key again.
 - Nothing changes without `identity`. An older peer that receives the proof
   frame sees one extra JSON message of type `mesh:bind` on the control channel.
   `createMeshNode()` does not enable this yet.
@@ -205,7 +213,9 @@ description.
   `false`; the proof on the connection still binds it.
 - `requireSignedDescription: true` (also accepted by `WebRTCMeshManager`)
   refuses an unsigned description (`unsigned`). Off by default, since it would
-  refuse every peer that predates the field.
+  refuse every peer that predates the field. Once a signed description of the
+  peer has verified on a `WebRTCPeerConnection`, an unsigned one is refused
+  there either way.
 - The signalling path must forward the whole description object, not just
   `sdp`; `browsermesh-apps`' signalling channel already does.
 - Not covered: freshness. A recorded offer can be replayed to the pod it was

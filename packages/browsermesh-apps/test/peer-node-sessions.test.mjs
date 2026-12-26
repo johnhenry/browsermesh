@@ -281,3 +281,88 @@ describe('a session that has ended hears nothing more from its transport', () =>
     }
   }
 })
+
+describe('a transport that cannot carry a session leaves none (#585)', () => {
+  const ways = {
+    adoptIncomingSession: async (transport) => { const node = await bootedNode('a'); return { node, open: () => node.adoptIncomingSession('peer-x', transport, 'webrtc') } },
+    connectToPeer: async (transport) => { const node = await bootedNode('a', { transportNegotiator: { negotiate: async () => transport } }); return { node, open: () => node.connectToPeer('peer-x', { webrtc: 'peer-x' }) } },
+  }
+  for (const [name, way] of Object.entries(ways)) {
+    it(`${name}: a transport that is closed already is refused`, async () => {
+      const transport = fakeTransport()
+      transport.close()
+      const { node, open } = await way(transport)
+      await assert.rejects(open(), new RegExp(`^Error: ${name}: the transport to peer-x is closed already$`))
+      assert.equal(node.hasActiveSession('peer-x'), false)
+      assert.deepEqual(node.listSessions(), [])
+      assert.notEqual(node.registry.getPeer('peer-x')?.status, 'connected')
+    })
+
+    it(`${name}: a transport that throws while the node starts to listen`, async () => {
+      const transport = fakeTransport()
+      transport.onError = () => { throw new Error('Unknown event: error') }
+      const { node, open } = await way(transport)
+      const seen = []
+      node.onIncomingData((_, data) => seen.push(data))
+      node.on('peer:transport-close', () => seen.push('closed'))
+      await assert.rejects(open(), /Unknown event/)
+      assert.equal(node.hasActiveSession('peer-x'), false)
+      assert.deepEqual(node.listSessions(), [])
+      assert.equal(node.registry.getPeer('peer-x')?.status, 'disconnected')
+      transport.receive('late') // the listeners that were set say nothing
+      transport.close()
+      assert.deepEqual(seen, [])
+    })
+  }
+
+  it('another session of the peer stays, and the peer stays connected', async () => {
+    const node = await bootedNode('a')
+    const live = fakeTransport()
+    await node.adoptIncomingSession('peer-x', live, 'wsh')
+    const broken = fakeTransport()
+    broken.onMessage = () => { throw new Error('no') }
+    await assert.rejects(node.adoptIncomingSession('peer-x', broken, 'webrtc'), /no/)
+    assert.equal(node.registry.getPeer('peer-x').status, 'connected')
+    await node.sendTo('peer-x', 'x')
+    assert.deepEqual(live.sent, ['x'])
+  })
+})
+
+describe('a session says whether the peer has proven its identity (#584)', () => {
+  /** What each of the ways to ask says, and what comes with a message. */
+  async function told(node, transport, { sessionId }) {
+    let meta
+    const off = node.onIncomingData((_, __, m) => { meta = m })
+    transport.receive('x')
+    off()
+    const all = [node.getSession(sessionId), node.listSessions()[0], node.sessionsFor('peer-x')[0], meta].map((s) => s.identityProven)
+    assert.equal(new Set(all).size, 1, JSON.stringify(all))
+    return all[0]
+  }
+
+  for (const [name, provenPodId, option, expected] of [
+    ['the transport does not say', undefined, undefined, false],
+    ['the transport says null', null, undefined, false],
+    ['the peer has proven this id', 'peer-x', undefined, true],
+    ['the peer has proven another id', 'peer-y', undefined, false],
+    ['the caller has checked the peer', undefined, true, true],
+    ['the caller says no', 'peer-x', false, false],
+  ]) {
+    it(name, async () => {
+      const node = await bootedNode('a')
+      const transport = Object.assign(fakeTransport(), { provenPodId })
+      const session = await node.adoptIncomingSession('peer-x', transport, 'webrtc', option === undefined ? {} : { identityProven: option })
+      assert.equal(session.identityProven, expected)
+      assert.equal(await told(node, transport, session), expected)
+    })
+  }
+
+  it('connectToPeer, and a peer that starts over on the connection and has not proven its key again', async () => {
+    const transport = Object.assign(fakeTransport(), { provenPodId: 'peer-x' })
+    const node = await bootedNode('a', { transportNegotiator: { negotiate: async () => transport } })
+    const session = await node.connectToPeer('peer-x', { webrtc: 'peer-x' })
+    assert.equal(session.identityProven, true)
+    transport.provenPodId = null
+    assert.equal(await told(node, transport, session), false)
+  })
+})

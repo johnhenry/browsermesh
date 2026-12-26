@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.33.0
+
+Needs `@johnhenry/browsermesh-transport` 0.16.0 or later.
+
+### Minor Changes
+
+- d3db040: `CloudStorage`: new option `replicaCatchUp` (off by default). With `true`, a designated replica is sent later the data of objects that it missed, because it was away, the link broke, or it was designated after they were stored. Before, it got the list of objects and never their data, unless the objects were stored again.
+
+  - It is sent when the replica connects, when it is designated, and again after a failure (after 1 s, then 2 s and so on, at most 5 minutes apart).
+  - The replica is asked first which chunks it has, with the message that `get()` uses already. Only the others are sent, in the same lane and with the same limit as those of `put()`.
+  - A replica may not take the list right after it connects, for example because its grants are still on the way. The run is then repeated as soon as the replica takes the list.
+  - `cloud-storage:replicated` tells when the replica has an object.
+  - `createChunkReplicationService()` has the option `catchUp` and its API `catchUp(pubKey)`; `createManifestSyncService()` emits `manifest-sync:peer-restarted` and `manifest-sync:peer-confirms`.
+
+- 32120b8: A `PeerNode` session says whether the peer has proven its identity, and a transport that cannot carry a session leaves none.
+
+  - `getSession()`, `listSessions()`, `sessionsFor()` and the third argument of `onIncomingData()` callbacks have `identityProven`. It is `true` for a wsh link and for a WebRTC connection whose peer has signed for it, else `false`. It only informs. It needs this release of the transport package too; with an older one it is `false`.
+  - `WebRTCTransportAdapter` and `WshLink` have `provenPodId`, and `adoptIncomingSession()` takes `identityProven` from a caller that has checked the peer itself.
+  - `adoptIncomingSession()` and `connectToPeer()` give an error for a transport that is closed already. Before, its session stayed active for good.
+  - When a transport throws while the node starts to listen to it, no session stays, and the peer is not left as connected.
+
+### Patch Changes
+
+- a77a5b1: `WebRTCPeerConnection` with an `identity`: what a peer has proven counts for the one connection it was proven on.
+
+  - A renegotiation offer, and the answer to one, must name the same DTLS fingerprints as the peer's description the connection was set up with. One with others is refused (`handleOffer()` and `handleAnswer()` throw, `descriptionFailure` is `other-certificate`), and the connection goes on as it was. ICE restarts and new tracks keep the certificate, so nothing changes for them. A peer that starts over sends a fresh offer, as before, and proves its key again.
+  - Once a signed description of the peer has verified, an unsigned one is refused on that connection, also without `requireSignedDescription`. Your signalling must forward the whole description object, as the README says.
+  - When an offer replaces a connection, a check of the connection before it that is still running no longer has an effect on the new one. A `handleOffer()`, `createOffer()` or `reconnect()` whose connection was replaced meanwhile rejects, with `superseded: true` on the error; in browsers it could wait for ever.
+  - With `requirePeerBinding: false`, a peer that has proven its key once has to do so again on every connection that replaces that one. So on the same `WebRTCPeerConnection` object it cannot go back to a transport before 0.6.0.
+  - A session description with a fingerprint line that cannot be read counts as one without a fingerprint.
+
+  Without an `identity`, only the third point changes something.
+
+- e40676e: `CloudStorage`: what a granted peer changes reaches the peer that granted it.
+
+  A `put()` or `delete()` was sent only to the peers that the store itself had granted access. A peer that was granted `write` has usually granted nobody anything, so the owner's list never showed its new objects and kept the ones it had deleted. Now it sends its own changes to the bucket's admins that hold `read`, as soon as it has received its grant, also those made while an admin was away. The messages are the ones used so far, and an admin with an earlier release takes them.
+
+  An entry of the list that a peer refuses is now tried again while the store is open, at most 30 s apart, as the peer may not know of the grant yet. Until it accepts one, it is asked with one small entry.
+
+  Clocks that differ: a `put()` or `delete()` now takes a later time than the entry that it replaces, also when that one came from a peer whose clock is ahead. Before, it returned `stored: true` and had no effect. An entry that is more than ten years ahead of the receiver's clock is not taken over until it is within that limit: it waits in memory, `manifest-sync:write-rejected` tells of it with the reason `timestamp-too-far-ahead`, and it is not sent again and again.
+
+- 834d52c: `MeshKv` with peers whose clocks differ: a `set()` or `delete()` now takes a later time than the entry that it replaces, also when that one came from a peer whose clock is ahead. Before, it had no effect. An entry that is more than ten years ahead of the receiver's clock is not taken over until it is within that limit, and `mesh-kv:write-rejected` tells of it with the reason `timestamp-too-far-ahead`. `CloudStorage` does the same. `mesh-kv:entry-set` and `mesh-kv:entry-deleted` are no longer sent for an entry that did not change anything because a newer one is held.
+
+  `MeshKv` and `CloudStorage`: after a peer's `write` was revoked, its entries with a later time than the revocation count as older than all others, so that what the other peers write counts everywhere. The newest entry of another writer comes back, if it is still in memory. `mesh-kv:entry-not-kept` and `cloud-storage:entry-not-kept` tell of an entry that there was no room for. `createGrantLogService()`'s API has `revocationsOf(action)` for this, which `createMeshKvService()` and `createManifestSyncService()` take as `revocations`.
+
+- 4556b24: A time in milliseconds that is longer than a timer can wait (2147483647 ms, about 24.8 days) no longer takes effect at once.
+
+  Timeouts, grace times, idle limits, retry delays and intervals such as `stop({ graceMs })`, `requestTimeoutMs`, `connectTimeoutMs` and `idleMs` were given to `setTimeout()` as they are, and a timer that is too long fires after 1 ms. They now wait as long as a timer can. Options that take `Infinity` work with it where they fired at once before; options that refuse it still do.
+
+- 2b0eb61: A page that hosts a realm (`createMeshNode({ realm })`) ends the channel of a renewal itself. It used `setImmediate()`, which only Node has: the grant was renewed, but the channel stayed open until the member closed it.
+
 ## 0.32.2
 
 ### Patch Changes

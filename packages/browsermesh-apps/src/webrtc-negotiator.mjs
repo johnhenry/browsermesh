@@ -400,7 +400,8 @@ export function createWebRTCTransportFactory({
       }
     } catch (err) {
       early?.release?.()
-      if (entry) {
+      // Replaced by a newer offer for the same connection: the slot, and the connection, are that one's now.
+      if (entry && err?.superseded !== true) {
         // Still held: the offer failed before the connection opened, so do not leave it in the table. Already
         // released (opened, evicted, timed out): nothing more to close.
         const held = halfOpen.get(key) === entry

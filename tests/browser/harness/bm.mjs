@@ -213,13 +213,21 @@ const bm = {
     bm.rtcIdentity = await PodIdentity.generate()
     return bm.rtcIdentity.podId
   },
-  /** `identity: true` proves this page's pod key on every connection (see `rtcIdentityCreate`). */
-  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer }) {
+  /**
+   * `identity: true` proves this page's pod key on every connection (see `rtcIdentityCreate`). `unsigned: true` sends the
+   * descriptions without their signature, as an older release does. `keep: true` gives every offer to the connection this page
+   * already has, as `WebRTCMeshManager` does; otherwise only a renegotiation goes there.
+   */
+  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, unsigned = false, keep = false }) {
     const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
-    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0 }
+    const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0, candidates: [] }
     bm.rtc = st
 
-    const signal = (payload) => st.ws.send(JSON.stringify({ type: 'signal', target: remote, envelope: payload }))
+    const signal = (payload) => {
+      const { auth, ...description } = payload.description ?? {}
+      const envelope = unsigned && auth ? { ...payload, description } : payload
+      st.ws.send(JSON.stringify({ type: 'signal', target: remote, envelope }))
+    }
     const fresh = () => {
       // No STUN, no TURN: host candidates only, so the link is loopback.
       const conn = new WebRTCPeerConnection({
@@ -229,7 +237,7 @@ const bm = {
         ...(sendBuffer ? { sendBuffer } : {}),
         ...(identity ? { identity: bm.rtcIdentity, ...(bindingTimeoutMs ? { bindingTimeoutMs } : {}), ...(requireSignedDescription ? { requireSignedDescription } : {}) } : {}),
       })
-      conn.onIceCandidate((candidate) => signal({ kind: 'ice', candidate }))
+      conn.onIceCandidate((candidate) => { st.candidates.push(JSON.parse(JSON.stringify(candidate))); signal({ kind: 'ice', candidate }) })
       conn.onMessage((data) => { st.inbox.push(data); for (const cb of st.listeners) cb(data) })
       conn.onStateChange((state) => st.events.push(state))
       st.conn = conn
@@ -244,7 +252,7 @@ const bm = {
       if (msg.type !== 'signal') return
       const { kind, description, candidate, renegotiation } = msg.envelope
       if (kind === 'offer') {
-        const conn = renegotiation && st.conn ? st.conn : fresh()
+        const conn = (renegotiation || keep) && st.conn ? st.conn : fresh()
         // A description the connection refuses (it does not verify) is recorded, not applied.
         try { signal({ kind: 'answer', description: await conn.handleOffer(description) }) } catch (e) { st.refusals.push(e.message) }
       } else if (kind === 'answer') {
@@ -285,6 +293,25 @@ const bm = {
     st.signal({ kind: 'offer', description: offer, renegotiation: true })
   },
   rtcOpen() { return !!bm.rtc?.conn?.isOpen },
+  /** Give the connection a description that did not come over the signalling socket: the answer, or why it was refused. */
+  async rtcTake(offer) {
+    try { return { answer: await bm.rtc.conn.handleOffer(offer) } } catch (e) { return { refused: e.message } }
+  },
+  /** Another endpoint: an RTCPeerConnection with its own certificate and a `mesh` channel. Returns its offer. */
+  other: null,
+  async otherOffer() {
+    const pc = new RTCPeerConnection({ iceServers: [] })
+    const channel = pc.createDataChannel('mesh')
+    bm.other = { pc, channel, got: [] }
+    channel.onmessage = (e) => bm.other.got.push(e.data)
+    await pc.setLocalDescription(await pc.createOffer())
+    if (pc.iceGatheringState !== 'complete') await new Promise((resolve) => { pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') resolve() } })
+    return { type: 'offer', sdp: pc.localDescription.sdp }
+  },
+  async otherAnswered({ answer, candidates }) {
+    await bm.other.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp })
+    for (const c of candidates) await bm.other.pc.addIceCandidate(c).catch(() => {})
+  },
   /** What this page refused or could not apply of the signalling it was sent. */
   rtcErrors() { return [...bm.rtc.refusals, ...bm.rtc.iceErrors] },
   /** From here on, keep every RTCPeerConnection this page makes, for `rtcReport`. */
