@@ -620,3 +620,101 @@ describe('CloudStorageBackend', () => {
     assert.equal(await reader.peekKeyRaw(), null)
   })
 })
+
+describe('CloudStorageBackend: when the stored list of objects is read', () => {
+  /** A storage in memory that several backends share, and that counts the reads of the whole. */
+  function storage({ loadOne = true } = {}) {
+    const it = {
+      docs: [], loads: 0,
+      load: async () => { it.loads += 1; return structuredClone(it.docs) },
+      save: async (docs) => { it.docs = structuredClone(docs) },
+    }
+    if (loadOne) it.loadOne = async (id) => structuredClone(it.docs.find((d) => d.id === id) ?? null)
+    return it
+  }
+  const entry = (timestamp = 1) => ({ value: { cid: 'c', size: 1, updatedAt: 1, version: 1, metadata: {} }, timestamp, nodeId: 'other', tombstone: false })
+  const open = (manifestStorage) => {
+    const backend = createCloudStorageBackend({ bucket: freshBucket(), manifestStorage })
+    return {
+      add: (key, timestamp) => backend.mergeManifestEntries({ entries: { [key]: entry(timestamp) } }),
+      keys: async () => Object.keys((await backend.getManifestSnapshot()).entries).sort(),
+    }
+  }
+  const stored = ({ docs }) => Object.keys(docs.find((d) => d.id === 'manifest').entries).sort()
+
+  it('once, while no other instance writes', async () => {
+    const shared = storage()
+    const one = open(shared)
+    await one.add('a')
+    const { loads } = shared
+    for (const key of ['b', 'c', 'd']) await one.add(key)
+    assert.equal(shared.loads, loads)
+    assert.deepEqual(stored(shared), ['a', 'b', 'c', 'd'])
+
+    const later = open(shared)
+    await later.add('e')
+    assert.equal(shared.loads, loads + 1, 'one that is opened later reads it once')
+    assert.deepEqual(stored(shared), ['a', 'b', 'c', 'd', 'e'])
+  })
+
+  it('after another instance has written, so that nothing of it is lost', async () => {
+    const shared = storage()
+    const [one, two] = [open(shared), open(shared)]
+    assert.deepEqual([await one.keys(), await two.keys()], [[], []])
+    for (const i of [1, 2, 3]) {
+      await one.add(`one-${i}`)
+      await two.add(`two-${i}`)
+    }
+    assert.deepEqual(stored(shared), ['one-1', 'one-2', 'one-3', 'two-1', 'two-2', 'two-3'])
+  })
+
+  it('after an instance with an earlier release has written', async () => {
+    const shared = storage()
+    const one = open(shared)
+    await one.add('a')
+    // It stores one record, as `save()` replaces them all.
+    const [{ entries, ...rest }] = shared.docs
+    await shared.save([{ ...rest, entries: { ...entries, theirs: entry() } }])
+    await one.add('b')
+    assert.deepEqual(stored(shared), ['a', 'b', 'theirs'])
+  })
+
+  it('after a write that failed', async () => {
+    const shared = storage()
+    const one = open(shared)
+    await one.add('a')
+    const { save } = shared
+    shared.save = async () => { throw new Error('full') }
+    await assert.rejects(one.add('b'), /full/)
+    shared.save = save
+    const { loads } = shared
+    await one.add('c')
+    assert.equal(shared.loads, loads + 1)
+    await one.add('d')
+    assert.equal(shared.loads, loads + 1)
+    assert.deepEqual(stored(shared), ['a', 'b', 'c', 'd'])
+  })
+
+  it('again after a list that cannot be read, which stays as it is', async () => {
+    const shared = storage()
+    const one = open(shared)
+    await one.add('a')
+    // Another instance has stored a list that this one cannot read, with a stamp.
+    await shared.save([{ id: 'manifest', entries: { theirs: null } }, { id: 'manifest-stamp', stamp: 'of the other one' }])
+    const before = structuredClone(shared.docs)
+    await assert.rejects(one.add('b'))
+    await assert.rejects(one.add('c'))
+    assert.deepEqual(shared.docs, before)
+  })
+
+  it('each time, with a storage that cannot load one record', async () => {
+    const shared = storage({ loadOne: false })
+    const [one, two] = [open(shared), open(shared)]
+    await one.add('a')
+    await two.add('b')
+    const { loads } = shared
+    await one.add('c')
+    assert.equal(shared.loads, loads + 1)
+    assert.deepEqual(stored(shared), ['a', 'b', 'c'])
+  })
+})

@@ -883,6 +883,25 @@ such an identity as well, with `signsOn`, the node that signs with it: the
 identity can also be the pod id of a second device, which was then not told. If it
 is no pod id anywhere, you can ignore that entry.
 
+Records are ordered by the time in them, and the last one about a peer and a
+scope counts. `revoke()` takes a later time than every grant that is known here.
+But when another admin made a grant that has not arrived yet, and its clock is
+ahead of this one, that grant is newer: when it arrives, the peer has access
+again. The event `cloud-storage:revocation-overridden` (`{ bucket, pubKey,
+scopes, by }`) or `mesh-kv:revocation-overridden` (`{ storeId, pubKey, scopes,
+by }`) then tells the admin that revoked; the grant may also be one that was made
+on purpose after the revocation. If the revocation should hold, call `revoke()`
+again. The event comes once for each `revoke()`, and only for what was revoked
+since the store was opened: after a reload nobody is told. So if the clocks of
+the admins may differ, do not rely on the event alone, and call `revoke()` again
+when the admins are connected.
+
+If the admin that revoked had itself been removed by another admin and did not
+know yet, its revocation does not count at all. It is told with
+`cloud-storage:revocation-ignored` (`{ bucket, pubKey, scopes }`) or
+`mesh-kv:revocation-ignored` (`{ storeId, pubKey, scopes }`), with the same limits.
+An admin has to revoke then.
+
 A removed admin may still be able to let somebody in. If you no longer trust an
 admin, make a new bucket.
 
@@ -1034,6 +1053,10 @@ founder for it.
   more than about 260,000 bytes together do not fit one message over WebRTC: that one object stays unknown to the other peer (logged as
   `manifest-sync:entry-not-sent`), and all others arrive. A peer that still has 0.31.0 gets the pages too, but cannot send a list of its
   own that is larger than one message.
+- **How many objects.** A bucket is meant for up to about 10,000 objects. The list is stored as one record, and each `put()`, `delete()`
+  and change from another peer writes all of it, so the time and memory for one change grow with the number of objects: in Node, with a
+  storage in memory, about 60 ms of computing and 70 MB for a moment with 10,000 objects, and 320 ms and 300 MB with 50,000. Deleted
+  objects stay in the list as a note that they are deleted. For more, use several buckets.
 
 ### Joining a bucket: pass the founder
 
