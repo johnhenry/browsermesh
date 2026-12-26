@@ -23,6 +23,7 @@ import {
   remoteCertificateFingerprints, certificateMatches,
 } from './identity-binding.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
+import { isTooLargeToHold } from './internal/candidate-size.mjs'
 
 /** Default time to wait for the peer's identity proof once the control channel is open. */
 const DEFAULT_BINDING_TIMEOUT_MS = 10_000
@@ -771,7 +772,7 @@ export class WebRTCPeerConnection {
   addIceCandidate(candidate) {
     if (this.#state === 'closed') return Promise.resolve(false)
     if (!this.#pc && this.#verifyingOffer) {
-      if (this.#pendingRemoteCandidates.length >= MAX_PENDING_REMOTE_CANDIDATES) return Promise.resolve(false)
+      if (isTooLargeToHold(candidate) || this.#pendingRemoteCandidates.length >= MAX_PENDING_REMOTE_CANDIDATES) return Promise.resolve(false)
       this.#pendingRemoteCandidates.push(candidate)
       return Promise.resolve(true)
     }
@@ -803,6 +804,10 @@ export class WebRTCPeerConnection {
     const sdp = this.#pc.remoteDescription?.sdp
     if (!sdp || isOfOtherGeneration(candidate, sdp)) {
       if (isOfGeneration(candidate, this.#ignoredOfferSdp)) return Promise.resolve(false)
+      if (isTooLargeToHold(candidate)) {
+        this.#log(`Dropped an early ICE candidate from ${this.#remotePodId}: too large`)
+        return Promise.resolve(false)
+      }
       if (this.#pendingRemoteCandidates.length >= MAX_PENDING_REMOTE_CANDIDATES) {
         // Bounded: a peer that floods candidates before answering must not be
         // able to grow this without limit.
