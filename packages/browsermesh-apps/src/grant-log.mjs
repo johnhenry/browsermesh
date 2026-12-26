@@ -584,8 +584,12 @@ export class GrantLog {
    *   `grantCapabilities()`/`revokeCapabilities()`.
    * @param {Function} [opts.onLog]
    * @param {(change: {pubKey: string, before: Set<string>, after: Set<string>,
-   *   added: string[], removed: string[]}) => void} [opts.onGrantChange] - See
+   *   added: string[], removed: string[], overridden: Array<{scope: string, by: string}>,
+   *   ignored: string[]}) => void} [opts.onGrantChange] - See
    *   the module doc comment's "Change notification" section.
+   *   `overridden`: scopes that were revoked here and are held again, as a
+   *   newer grant (signed by `by`) counts. `ignored`: scopes whose revocation
+   *   here does not count, as this peer was no admin any more.
    * @param {() => void} [opts.onReplay] - Called whenever records were added, when they count.
    * @param {string} [opts.founder] - podId of the peer that created the
    *   resource. Recommended on every peer, the creator included -- see the
@@ -1554,7 +1558,8 @@ function paginate(elements) {
  *   (see the friction note above).
  * @param {Function} [opts.onLog]
  * @param {(change: {pubKey: string, before: Set<string>, after: Set<string>,
- *   added: string[], removed: string[]}) => void} [opts.onGrantChange] -
+ *   added: string[], removed: string[], overridden: Array<{scope: string, by: string}>,
+ *   ignored: string[]}) => void} [opts.onGrantChange] -
  *   Forwarded to `GrantLog`'s constructor. See that module's doc comment's
  *   "Change notification" section -- this is Phase E's (`key-distribution.mjs`)
  *   hook into "a pubKey just gained some capability on this resource".
