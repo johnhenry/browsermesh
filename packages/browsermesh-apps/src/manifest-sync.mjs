@@ -115,8 +115,10 @@
  *     answer about one key: `put()` calls an object `replicated` only then.
  *   - 0.31.0 does not answer. It gets the whole list on every change, as
  *     before; if that is more than one page, at most once a second.
- *   - If a page cannot be sent, or is not answered, the rest is tried again
- *     while the peer is watched, after 1 s and then less and less often.
+ *   - If a page cannot be sent, is refused or is not answered, the rest is tried again
+ *     while the peer is watched, after 1 s and then less and less often. To
+ *     a peer that refused the last page (it may not know of the grant of this
+ *     one yet) only one page goes, until it accepts one.
  *   - An entry that alone is over the limit (a huge key or metadata) is sent
  *     after all others, by itself. A WebRTC channel refuses it; nothing else
  *     is held up. See `manifest-sync:entry-not-sent`.
@@ -476,7 +478,10 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
           target.epoch = theirs
         }
         if (ok === true) for (const [key, reg] of sent.entries) target.confirmed.set(key, reg.timestamp)
-        else target.refused = true
+        else {
+          target.refused = true
+          if (target.watched) retry(fromPubKey, target) // it may not know of this peer's grant yet
+        }
         settleWanted(target)
         if (ok !== true) for (const want of target.wanted) want.settle({ ok: false, reason: 'the peer does not accept objects from this one' })
         sent.settle(ok === true)
@@ -536,6 +541,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         const version = engine.get(docId).version.toJSON()
         const pages = paginate(entries, version)
 
+        let window = target.refused ? 1 : WINDOW
         target.refused = false
         const open = [] // the pages of this pass that wait for an answer
         /** Wait until at most `max` pages are open. `false`: stop here. */
@@ -572,7 +578,8 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
           }
           open.push(sent)
           if (target.answers === false && i % WINDOW === WINDOW - 1) await new Promise((r) => setTimeout(r, NO_ANSWER_PAUSE_MS))
-          if (!(await roomFor(WINDOW - 1))) return false
+          if (!(await roomFor(window - 1))) return false
+          if (!target.refused) window = WINDOW
         }
         if (target.answers === true) return roomFor(0)
         if (pages.length > 1) target.notBefore = Date.now() + NO_ANSWER_LIST_MS
@@ -630,8 +637,8 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
             // The peer was restarted since it confirmed the entries that were left out.
             if (complete && before !== null && target.epoch !== before) complete = await sendList(pubKey, target)
           } finally {
-            if (complete) target.retryMs = RETRY_MS
-            else retry(pubKey, target)
+            if (!complete) retry(pubKey, target)
+            else if (!target.refused) target.retryMs = RETRY_MS
           }
         })
         target.tail = target.queued.catch(() => {})

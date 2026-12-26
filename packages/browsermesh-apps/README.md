@@ -965,6 +965,9 @@ founder for it.
   for objects of every allowed size since the release after 0.31.0, on both peers: a replica with 0.31.0 or earlier does not confirm the
   list, so the answer is `'local-only'`, also if it got everything. A replica gets entries of the list only from the peer that
   designated it: a `put()` on any other peer sends it the data, and answers `'local-only'`. `reason` says why.
+- **Who hears of a change.** A `put()` or `delete()` goes to the peers that this one has granted access, and, if this one was granted
+  `write` itself, to the admins of the bucket that hold `read`. Other peers do not get it: the admins cannot pass it on. With more than
+  one admin, an admin takes the change only when it knows of the grant: `grant()` tells the peer it is for, not the other admins.
 - **After a lost link** the list is sent again after 1 s, then after 2 s, 4 s and so on, at most 30 s apart. So a peer can lack the last
   changes for up to 30 s after the link is back, or until the next `put()` or `delete()`.
 - **`put()` waits 2 s for a replica.** On a slow link it can answer `'local-only'` before all is sent. The rest is still sent while the
