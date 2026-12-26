@@ -185,6 +185,11 @@ import { LWWMap } from '@johnhenry/browsermesh-primitives'
 
 /** Fixed document id for the single manifest record persisted via `IndexedDBSyncStorage`. */
 const MANIFEST_DOC_ID = 'manifest'
+/**
+ * Fixed id of the record beside it, with a new random `stamp` for each time the manifest is stored. `save()` replaces all that
+ * is stored, so when a release without it stores the manifest, there is no stamp.
+ */
+const STAMP_DOC_ID = 'manifest-stamp'
 
 /** Fixed document id for the single bucket-key record persisted via its own local-only `IndexedDBSyncStorage`. */
 const KEY_DOC_ID = 'bucket-key'
@@ -351,6 +356,9 @@ function resolveCloudStorageBackendClass() {
    * @type {Map<string, {timestamp: number, nodeId: string}>}
    */
   #dropped = new Map()
+
+  /** @type {string|null} the stamp of the stored manifest that `#manifest` has all of */
+  #stamp = null
 
   /** @type {Uint8Array|null} 32-byte AES-256-GCM bucket key */
   #bucketKey = null
@@ -705,6 +713,7 @@ function resolveCloudStorageBackendClass() {
 
   async #loadManifest() {
     const docs = await this.#manifestStorage.load()
+    this.#stamp = docs?.find((d) => d.id === STAMP_DOC_ID)?.stamp ?? null
     if (docs && docs.length > 0) {
       const doc = docs.find((d) => d.id === MANIFEST_DOC_ID) || docs[0]
       this.#dropped = new Map(Object.entries(doc.dropped ?? {}))
@@ -716,16 +725,24 @@ function resolveCloudStorageBackendClass() {
    * Persist the manifest. `save()` replaces what is stored, and another
    * instance on the same storage (a second tab) may have stored entries this
    * one has not read: they are merged in first, by the manifest's own
-   * last-write-wins rule.
+   * last-write-wins rule. If the stamp says that no other one has stored
+   * anything since, the manifest is not read. That needs a storage with `loadOne()`.
    * @param {() => void} [change] - Made after that, so that a write knows the entry it replaces.
    */
   #saveManifest(change) {
     return this.#exclusive('manifest', async () => {
-      await this.#loadManifest()
+      const stamp = this.#stamp && await this.#manifestStorage.loadOne?.(STAMP_DOC_ID)
+      if (!stamp || stamp.stamp !== this.#stamp) await this.#loadManifest()
+      this.#stamp = null // until it is stored: if that fails, the next one reads it
       change?.()
       const held = this.#manifest.state()
       for (const [key, { timestamp }] of this.#dropped) if (!(held.get(key)?.state().timestamp <= timestamp)) this.#dropped.delete(key)
-      await this.#manifestStorage.save([{ id: MANIFEST_DOC_ID, ...this.#manifest.toJSON(), dropped: Object.fromEntries(this.#dropped) }])
+      const next = randomUUID()
+      await this.#manifestStorage.save([
+        { id: MANIFEST_DOC_ID, ...this.#manifest.toJSON(), dropped: Object.fromEntries(this.#dropped) },
+        { id: STAMP_DOC_ID, stamp: next },
+      ])
+      this.#stamp = next
     })
   }
 
@@ -1074,6 +1091,7 @@ function resolveCloudStorageBackendClass() {
       }
       return true
     })
+    if (taken.length === 0) return
     if (lost.length > 0) this.#forget(lost)
     this.#manifest = this.#manifest.merge(LWWMap.fromJSON({ entries: Object.fromEntries(taken) }))
   }
