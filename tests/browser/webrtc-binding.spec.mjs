@@ -167,6 +167,41 @@ test('the ICE candidates of a renegotiation may arrive before its descriptions',
   }
 })
 
+for (const older of [false, true]) {
+  test(`both sides restart ICE at the same moment${older ? ', one of them with an earlier release' : ''}`, async ({ servers, open }) => {
+    test.setTimeout(60_000)
+    // What one sends is under way for long enough that both have made their offer when the other one's comes.
+    const { alice, bob } = await pair(open, servers.a, { identity: !older, delayMs: 300 })
+    if (older) {
+      await alice.evaluate(() => window.bm.rtcRegister({ local: 'pod-alice', remote: 'pod-bob', older: true, delayMs: 300 }))
+      await alice.evaluate(() => window.bm.rtcWatch())
+    }
+    await bob.evaluate(() => window.bm.rtcWatch())
+    await alice.evaluate(() => window.bm.rtcOffer())
+    await until(alice, () => window.bm.rtcOpen())
+    await until(bob, () => window.bm.rtcOpen())
+    const answered = async () => (await Promise.all([alice, bob].map((page) => page.evaluate(() => window.bm.rtc.answered)))).reduce((a, b) => a + b)
+    const carries = async (n) => {
+      for (const [page, other] of [[alice, bob], [bob, alice]]) {
+        await page.evaluate((x) => window.bm.rtcSend({ n: x }), n)
+        await until(other, (x) => window.bm.rtc.inbox.some((m) => m.n === x), n)
+      }
+    }
+    for (let round = 1; round <= 4; round += 1) {
+      await Promise.all([alice, bob].map((page) => page.evaluate(() => window.bm.rtcRenegotiate())))
+      await expect.poll(answered).toBe(1 + round) // one of the two offers, not both
+      await carries(round)
+    }
+    // A path that is not checked any more is given up after a while.
+    await alice.evaluate(() => new Promise((r) => { setTimeout(r, 8000) }))
+    await carries('later')
+    const refusals = (await Promise.all([alice, bob].map((page) => page.evaluate(() => window.bm.rtc.refusals)))).flat()
+    expect(refusals.filter((r) => !/^Ignored: both sides/.test(r))).toEqual([])
+    expect(refusals).toHaveLength(4)
+    for (const page of [alice, bob]) expect(await status(page)).toMatchObject({ state: 'connected', bound: !older, failure: null })
+  })
+}
+
 for (const unsigned of [false, true]) {
   const who = unsigned ? 'descriptions without a signature (an older peer)' : 'signed descriptions'
   const bound = async ({ servers, open }) => {
