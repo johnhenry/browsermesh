@@ -218,15 +218,17 @@ const bm = {
    * descriptions without their signature, as an older release does. `keep: true` gives every offer to the connection this page
    * already has, as `WebRTCMeshManager` does; otherwise only a renegotiation goes there. `delayMs`: how long what this page
    * sends is under way (`bm.rtc.delayMs` changes it). `againMs`: every renegotiation offer is delivered a second time, this much later.
+   * `without`: the signalling leaves these fields of a description out.
    */
-  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, unsigned = false, keep = false, delayMs = 0, againMs = 0 }) {
+  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, unsigned = false, keep = false, delayMs = 0, againMs = 0, without = [] }) {
     const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
     const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0, candidates: [], delayMs }
     bm.rtc = st
 
     const signal = (payload) => {
       const { auth, ...description } = payload.description ?? {}
-      const envelope = unsigned && auth ? { ...payload, description } : payload
+      const envelope = (unsigned && auth) || without.length ? { ...payload, description: payload.description && { ...description, ...(auth && !unsigned && { auth }) } } : payload
+      for (const field of without) delete envelope.description?.[field]
       const text = JSON.stringify({ type: 'signal', target: remote, envelope })
       if (st.delayMs) setTimeout(() => st.ws.send(text), st.delayMs)
       else st.ws.send(text)

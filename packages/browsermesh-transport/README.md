@@ -114,11 +114,13 @@ each other at the same time (glare), choosing one of the offers is not the trans
 `reconnect()` gives an offer for the connection that exists. Send it to the peer, give it to `handleOffer()` there, and the answer to
 `handleAnswer()` here. **Pass both on as they are, with every field.** `renegotiation` says that the offer is for the existing connection,
 `glare` that this side can tell which of two offers counts when both sides make one at once, `answers` which offer an answer is for, and
-`repeated` that it was given before. Without `glare` each side takes the other for an earlier release that gives way: when both restart at once,
-neither does until the offers have been sent three times.
+`repeated` that it was given before. In an offer, `after` names the description of the other side that it was made after, and `sent`
+counts how often it was sent: they tell an offer that comes late from one that still waits. Without `glare` each side takes the other for
+an earlier release that gives way: when both restart at once, neither does until the offers have been sent three times.
 
 `handleOffer()` and `handleAnswer()` refuse what came late or lost against the own offer. The error has `ignored: true`, and there is
-nothing to send back. An offer that comes a second time gets the same answer again.
+nothing to send back. An offer that comes a second time gets the same answer again. One that was taken for an old one by mistake counts
+again when the peer has sent it three times more.
 
 If both sides may restart at once, register `onResendOffer()` (`WebRTCMeshManager` does it for you when `onReconnectOffer()` is used) and
 send what it gives. An offer that has waited for more than 5 s then still counts, so signalling that is slower than that works too.
