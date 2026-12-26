@@ -972,6 +972,11 @@ founder for it.
   an entry can replace it, whatever the clocks say. When two peers write the same key without having heard of each other, the one whose
   clock is ahead wins. Entries more than ten years ahead of a peer's clock are not taken over by it until they are within that limit;
   `put()` on the peer that made them does not tell so. `MeshKv` does the same.
+- **An entry that is ahead of your clock** and that only some peers have wins there over what you write, and `put()` does not tell so. To
+  end that, `revoke()` the `write` of the peer that made it, then write the key. Entries with a later time than the revocation of their
+  writer count as older than all others, on every peer as soon as it knows of the revocation, also over what it was sent before. They are
+  not deleted: one stays until somebody else writes the key. `revoke()` tells which peers have confirmed; wait for them before you grant
+  that peer `write` again. `MeshKv` does the same.
 - **After a lost link** the list is sent again after 1 s, then after 2 s, 4 s and so on, at most 30 s apart. So a peer can lack the last
   changes for up to 30 s after the link is back, or until the next `put()` or `delete()`.
 - **`put()` waits 2 s for a replica.** On a slow link it can answer `'local-only'` before all is sent. The rest is still sent while the

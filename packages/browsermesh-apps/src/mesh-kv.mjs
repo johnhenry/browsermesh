@@ -159,8 +159,8 @@ import { attachService, createEventBus } from './mesh-service.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
 import { LIST_PAGE_BYTES } from './internal/link-limits.mjs'
 import { createGrantLogService } from './grant-log.mjs'
-import { isNewer, nextTimestamp } from './internal/entry-clock.mjs'
-import { createEarlyEntries } from './internal/early-entries.mjs'
+import { createEntryOrder } from './internal/entry-clock.mjs'
+import { createBeatenEntries, createEarlyEntries } from './internal/early-entries.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route mesh-kv sync payloads on the shared `onIncomingData()` bus. */
@@ -231,6 +231,8 @@ function resourceFor(storeId) {
  * @param {string} [opts.envelopeType='mesh-kv']
  * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: what a peer
  *   sends waits for the grants that arrived before it. Without it, a write that comes while a grant is being checked is refused.
+ * @param {import('./internal/entry-clock.mjs').Revocations} [opts.revocations] - `revocationsOf('write')` of the same API. Without it, an
+ *   entry of a peer whose access was revoked is judged by its time only, like any other.
  * @param {(api: {storeId: string, docId: string, resource: string,
  *   get: (key: string) => *, set: (key: string, value: *) => void,
  *   delete: (key: string) => void, keys: (prefix?: string) => string[],
@@ -244,7 +246,7 @@ function resourceFor(storeId) {
  * @param {Function} [opts.onLog]
  * @returns {import('./mesh-service.mjs').MeshService}
  */
-export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_TYPE, grantsPending, onReady, onLog } = {}) {
+export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_TYPE, grantsPending, revocations, onReady, onLog } = {}) {
   if (!storeId || typeof storeId !== 'string') {
     throw new Error('createMeshKvService: storeId is required and must be a non-empty string')
   }
@@ -269,6 +271,8 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
 
       let closed = false
 
+      const { isNewer, nextTimestamp } = createEntryOrder({ self: peerNode.podId, revocations })
+
       /**
        * Make a local write with a timestamp that is later than that of the
        * entry it replaces: two writes can come in the same millisecond, and
@@ -291,12 +295,20 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
         engine.get(docId).crdt = LWWMap.fromJSON({ entries })
       }
 
+      /** Entries that were kept: checked again as if they came now, since the access may have been revoked. */
+      function takeKept(from, entries) {
+        handleIncoming(from, { id: docId, type: 'lww-map', crdt: { entries }, version: {} }).catch((err) => {
+          log('mesh-kv:merge-failed', { storeId, from, error: err?.message || String(err) })
+        })
+      }
+
+      const beaten = createBeatenEntries()
+      const unsubscribeRevocations = revocations?.onChange(() => {
+        for (const [from, entries] of beaten.takeAll()) takeKept(from, entries)
+      })
+
       const early = createEarlyEntries({
-        onDue: (from, entries) => {
-          handleIncoming(from, { id: docId, type: 'lww-map', crdt: { entries }, version: {} }).catch((err) => {
-            log('mesh-kv:merge-failed', { storeId, from, error: err?.message || String(err) })
-          })
-        },
+        onDue: takeKept,
         onEarly: (from, key, { timestamp }, kept) => {
           log('mesh-kv:entry-too-far-ahead', { storeId, key, from, timestamp, kept })
           ctx.emit('mesh-kv:write-rejected', { storeId, from, key, reason: 'timestamp-too-far-ahead' })
@@ -414,18 +426,26 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
         const mergedKeys = Object.keys(sanitizedEntries)
         if (mergedKeys.length === 0) return
 
-        // Newer by `isNewer()` and not by the timestamp: the one held is one that nobody could ever replace.
-        const held = engine.get(docId).crdt.state()
-        const lost = mergedKeys.filter((key) => {
-          const own = held.get(key)?.state()
-          return own && own.timestamp > sanitizedEntries[key].timestamp && isNewer(sanitizedEntries[key], own)
-        })
+        const all = engine.get(docId).crdt.state()
+        const lost = []
+        for (const key of mergedKeys) {
+          const held = all.get(key)?.state()
+          const reg = sanitizedEntries[key]
+          beaten.forget(fromPubKey, key) // this one is the later word of its writer
+          if (isNewer(reg, held)) {
+            if (held && held.timestamp >= reg.timestamp) lost.push(key)
+            continue
+          }
+          delete sanitizedEntries[key]
+          // If there is no room, it comes again with the next change that its writer makes: that brings the whole store.
+          if (held.nodeId !== fromPubKey && held.nodeId !== peerNode.podId) beaten.keep(fromPubKey, key, reg)
+        }
         if (lost.length > 0) forget(lost)
 
         const sanitizedPayload = { ...payload, crdt: { entries: sanitizedEntries } }
         engine.merge(docId, sanitizedPayload)
 
-        for (const key of mergedKeys) {
+        for (const key of Object.keys(sanitizedEntries)) {
           emitEntryChange(key, Boolean(sanitizedEntries[key].tombstone), fromPubKey)
         }
       }
@@ -478,6 +498,7 @@ export function createMeshKvService({ storeId, envelopeType = DEFAULT_ENVELOPE_T
         teardown() {
           closed = true
           early.close()
+          unsubscribeRevocations?.()
           unsubscribeBroadcast()
           unsubscribeIncoming()
         },
@@ -585,6 +606,7 @@ export class MeshKv {
     const kvHandle = attachService(node, network, createMeshKvService({
       storeId: store,
       grantsPending: grantLogApi.pending,
+      revocations: grantLogApi.revocationsOf('write'),
       onLog: this.#onLog,
     }))
     this.#kvApi = kvHandle.api

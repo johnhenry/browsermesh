@@ -478,6 +478,9 @@ export class GrantLog {
   /** @type {Function|null} See the module doc comment's "Change notification" section. */
   #onGrantChange
 
+  /** @type {Function|null} Called after every replay. */
+  #onReplay
+
   /**
    * Every record held, by its canonical JSON. `seq` counts up in the order in
    * which they came. `vouched`: made here, or from the complete log of an
@@ -512,8 +515,8 @@ export class GrantLog {
   /** @type {Set<string>} The last transfers that were given up for others, `sender id`: what still comes of them is refused. */
   #givenUp = new Set()
 
-  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>}} Last replayed snapshot. */
-  #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set() }
+  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>}} Last replayed snapshot. */
+  #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set(), revoked: new Map() }
 
   /** @type {string|null} The only identity whose bootstrap counts, once known -- see "Founder" in the module doc comment. */
   #founder = null
@@ -566,6 +569,7 @@ export class GrantLog {
    * @param {(change: {pubKey: string, before: Set<string>, after: Set<string>,
    *   added: string[], removed: string[]}) => void} [opts.onGrantChange] - See
    *   the module doc comment's "Change notification" section.
+   * @param {() => void} [opts.onReplay] - Called whenever records were added, when they count.
    * @param {string} [opts.founder] - podId of the peer that created the
    *   resource. Recommended on every peer, the creator included -- see the
    *   module doc comment's "Founder" section.
@@ -576,7 +580,7 @@ export class GrantLog {
    *   return it; it is then the founder here too. Without a store, and without
    *   `founder`, a restarted peer learns it again from the first log it gets.
    */
-  constructor({ resource, localPodId, wallet, registry, onLog, onGrantChange, founder, founderStore } = {}) {
+  constructor({ resource, localPodId, wallet, registry, onLog, onGrantChange, onReplay, founder, founderStore } = {}) {
     if (!resource || typeof resource !== 'string') {
       throw new Error('GrantLog: resource is required and must be a non-empty string')
     }
@@ -605,6 +609,7 @@ export class GrantLog {
     this.#registry = registry
     this.#onLog = onLog || (() => {})
     this.#onGrantChange = typeof onGrantChange === 'function' ? onGrantChange : null
+    this.#onReplay = typeof onReplay === 'function' ? onReplay : null
     this.#founder = founder ?? null
     this.#founderGiven = this.#founder !== null
     this.#founderStore = founderStore || null
@@ -1178,7 +1183,7 @@ export class GrantLog {
   /**
    * What is in effect: what the vouched records grant, without what the
    * records held altogether take away (see "Pages" in the module doc comment).
-   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>}}
+   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>}}
    */
   #computeEffective() {
     const none = new Map()
@@ -1191,17 +1196,19 @@ export class GrantLog {
       if (both.size > 0) grants.set(pubKey, both)
     }
     const admins = new Set([...granted.admins].filter((admin) => known.admins.has(admin)))
-    return { admins, grants, founder: granted.founder, everAdmins: known.everAdmins }
+    return { admins, grants, founder: granted.founder, everAdmins: known.everAdmins, revoked: known.revoked }
   }
 
   /**
    * Replay `records` (already verified, see `mergeRemote()`/local
    * construction) in deterministic order, computing the authorized admin set
    * and per-pubKey effective grants. `everAdmins`: every identity that was an
-   * admin at some point of the order.
+   * admin at some point of the order. `revoked`: since when a scope is
+   * revoked, by its pubKey (the first revocation after the last grant);
+   * `-Infinity` if it was only ever granted by somebody who may not grant it.
    *
    * @param {object[]} records
-   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>}}
+   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>}}
    */
   #compute(records) {
     records.sort(GrantLog.#compareRecords)
@@ -1212,6 +1219,9 @@ export class GrantLog {
     let founder = null
     /** @type {Map<string, Map<string, 'grant'|'revoke'>>} pubKey -> scope -> last action */
     const perPubKeyScope = new Map()
+    /** @type {Map<string, Map<string, number>>} */
+    const revoked = new Map()
+    const revokedOf = (pubKey) => revoked.get(pubKey) ?? revoked.set(pubKey, new Map()).get(pubKey)
 
     for (const record of records) {
       const { pubKey, scope, action, signedBy } = record
@@ -1219,7 +1229,10 @@ export class GrantLog {
       const isBootstrap = isAdminScope && adminSet.size === 0 && action === 'grant' && signedBy === pubKey &&
         (this.#founder === null || pubKey === this.#founder)
       const authorized = isBootstrap || adminSet.has(signedBy)
-      if (!authorized) continue
+      if (!authorized) {
+        if (action === 'grant' && !perPubKeyScope.get(pubKey)?.has(scope)) revokedOf(pubKey).set(scope, -Infinity)
+        continue
+      }
       if (isBootstrap && founder === null) founder = pubKey
 
       let byScope = perPubKeyScope.get(pubKey)
@@ -1227,6 +1240,8 @@ export class GrantLog {
         byScope = new Map()
         perPubKeyScope.set(pubKey, byScope)
       }
+      if (action === 'grant') revokedOf(pubKey).delete(scope)
+      else if (byScope.get(scope) !== 'revoke') revokedOf(pubKey).set(scope, record.at)
       byScope.set(scope, action)
 
       if (isAdminScope) {
@@ -1246,7 +1261,7 @@ export class GrantLog {
       if (active.size > 0) grants.set(pubKey, active)
     }
 
-    return { admins: adminSet, grants, founder, everAdmins }
+    return { admins: adminSet, grants, founder, everAdmins, revoked }
   }
 
   /**
@@ -1287,6 +1302,7 @@ export class GrantLog {
 
     this.#effective = next
     this.#version += 1
+    this.#onReplay?.()
     await this.#findOwn()
   }
 
@@ -1299,6 +1315,27 @@ export class GrantLog {
     const grants = {}
     for (const [pubKey, scopes] of this.#effective.grants) grants[pubKey] = [...scopes]
     return { admins: [...this.#effective.admins], grants }
+  }
+
+  /**
+   * @param {string} pubKey
+   * @param {string} action - Bare capability suffix, e.g. 'write'.
+   * @returns {number|undefined} The `at` of the record that took it away; `-Infinity` if no admin ever granted it, only somebody else;
+   *   `undefined` if `pubKey` has it, or no record says anything about it.
+   */
+  revokedAt(pubKey, action) {
+    return this.#effective.revoked.get(pubKey)?.get(scopeFor(this.#resource, action))
+  }
+
+  /** @param {string} action @returns {number|undefined} The latest `at` that `revokedAt()` gives for any peer. */
+  lastRevokedAt(action) {
+    const scope = scopeFor(this.#resource, action)
+    let last
+    for (const byScope of this.#effective.revoked.values()) {
+      const at = byScope.get(scope)
+      if (Number.isFinite(at) && !(last >= at)) last = at
+    }
+    return last
   }
 
   /**
@@ -1486,6 +1523,8 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
     name: `grant-log:${resource}`,
 
     attach(peerNode, ctx) {
+      /** @type {Set<() => void>} */
+      const replayListeners = new Set()
       const grantLog = new GrantLog({
         resource,
         localPodId: peerNode.podId,
@@ -1513,6 +1552,9 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
             }
           }
           if (typeof onGrantChange === 'function') onGrantChange(change)
+        },
+        onReplay() {
+          for (const cb of replayListeners) cb()
         },
       })
 
@@ -1964,6 +2006,18 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         claimFounder: (podId) => grantLog.claimFounder(podId),
         ready: () => grantLog.ready(),
         pending,
+        /**
+         * Since when peers do not have `action` any more: see `Revocations` in `internal/entry-clock.mjs`.
+         * @param {string} action
+         */
+        revocationsOf: (action) => ({
+          at: (pubKey) => grantLog.revokedAt(pubKey, action),
+          last: () => grantLog.lastRevokedAt(action),
+          onChange: (cb) => {
+            replayListeners.add(cb)
+            return () => replayListeners.delete(cb)
+          },
+        }),
         toJSON: () => grantLog.toJSON(),
       }
 

@@ -102,6 +102,12 @@
  * (`internal/entry-clock.mjs`); until then it waits in memory
  * (`internal/early-entries.mjs`), and is not sent again.
  *
+ * Revoked access: an entry with a later time than the revocation of its
+ * writer's `write` counts as older than every other one, so nobody can keep a
+ * key from being written after that. An entry that lost against one of
+ * another writer is kept in memory, in case that one is revoked. See
+ * `createEntryOrder()` in `internal/entry-clock.mjs`.
+ *
  * ---------------------------------------------------------------------------
  * PAGES. One message between two peers is limited (`internal/link-limits.mjs`),
  * so the list travels in pages:
@@ -170,8 +176,8 @@ import { MeshSyncEngine, InMemorySyncStorage } from '@johnhenry/browsermesh-sync
 import { LWWMap } from '@johnhenry/browsermesh-primitives'
 import { LIST_PAGE_BYTES, MAX_LINK_MESSAGE_BYTES } from './internal/link-limits.mjs'
 import { afterGrants } from './internal/after-grants.mjs'
-import { isNewer } from './internal/entry-clock.mjs'
-import { createEarlyEntries } from './internal/early-entries.mjs'
+import { createEntryOrder } from './internal/entry-clock.mjs'
+import { createBeatenEntries, createEarlyEntries } from './internal/early-entries.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
 
 /** Default `envelope.type` used to route manifest-sync payloads on the shared `onIncomingData()` bus. */
@@ -240,6 +246,8 @@ function resourceFor(bucketId) {
  * @param {string} [opts.envelopeType='manifest-sync']
  * @param {(from: string) => Promise<void>|null} [opts.grantsPending] - `pending()` of `createGrantLogService()`'s API: entries wait for the
  *   grants that arrived before them. Without it, an entry that comes while a grant is being checked is refused.
+ * @param {import('./internal/entry-clock.mjs').Revocations} [opts.revocations] - `revocationsOf('write')` of the same API. Without it, an
+ *   entry of a peer whose access was revoked is judged by its time only, like any other.
  * @param {(api: {bucketId: string, docId: string, watch: (pubKey: string) => void,
  *   unwatch: (pubKey: string) => void, syncWith: (pubKey: string, opts?: {missingOnly?: boolean}) => Promise<void>}) => void} [opts.onReady]
  *   Invoked synchronously inside `attach()` with the service's public API --
@@ -251,7 +259,7 @@ function resourceFor(bucketId) {
  * @param {Function} [opts.onLog]
  * @returns {import('./mesh-service.mjs').MeshService}
  */
-export function createManifestSyncService({ bucketId, cloudStorageBackend, envelopeType = DEFAULT_ENVELOPE_TYPE, grantsPending, onReady, onLog } = {}) {
+export function createManifestSyncService({ bucketId, cloudStorageBackend, envelopeType = DEFAULT_ENVELOPE_TYPE, grantsPending, revocations, onReady, onLog } = {}) {
   if (!bucketId || typeof bucketId !== 'string') {
     throw new Error('createManifestSyncService: bucketId is required and must be a non-empty string')
   }
@@ -287,7 +295,11 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       // Not from 1: another service on this node and bucket has numbers of its own.
       let lastPage = crypto.getRandomValues(new Uint32Array(1))[0]
       /** This `attach()`, for the peers whose pages are answered. */
-      const epoch = crypto.randomUUID()
+      let epoch = crypto.randomUUID()
+      /** The backend keeps the entries by the same rule. */
+      const order = createEntryOrder({ self: peerNode.podId, revocations })
+      const { isNewer } = order
+      cloudStorageBackend.setEntryOrder?.(order)
 
       function targetFor(pubKey) {
         let target = targets.get(pubKey)
@@ -363,6 +375,16 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       /** @type {Map<string, {entries: Map<string, {reg: object, bytes: number}>, bytes: number, pages: number[], clock: number}>} Accepted, not stored yet, per sender. */
       const pending = new Map()
       let storing = false
+
+      const beaten = createBeatenEntries()
+      let beatenDropped = false
+      const unsubscribeRevocations = revocations?.onChange(() => {
+        // Checked again as if they came now.
+        for (const [from, entries] of beaten.takeAll()) handleIncoming(from, { crdt: { entries } }, null)
+        // There was no room for some: with another epoch, a peer sends its whole list again with its next change.
+        if (beatenDropped) epoch = crypto.randomUUID()
+        beatenDropped = false
+      })
 
       const early = createEarlyEntries({
         onDue: (from, entries) => handleIncoming(from, { crdt: { entries } }, null),
@@ -475,7 +497,13 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         // The access may have been revoked since the page was checked.
         const allowed = ctx.registry.checkAccess(from, resource, 'write').allowed
         const held = engine.get(docId).crdt.state()
-        const fresh = allowed ? [...entries].filter(([key, { reg }]) => isNewer(reg, held.get(key)?.state())) : []
+        const fresh = !allowed ? [] : [...entries].filter(([key, { reg }]) => {
+          const own = held.get(key)?.state()
+          beaten.forget(from, key) // this one is the later word of its writer
+          if (isNewer(reg, own)) return true
+          if (own.nodeId !== from && own.nodeId !== peerNode.podId && !beaten.keep(from, key, reg)) beatenDropped = true
+          return false
+        })
 
         if (fresh.length > 0) {
           const crdt = { entries: Object.fromEntries(fresh.map(([key, { reg }]) => [key, reg])) }
@@ -484,7 +512,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
           // accepted entries -- never the raw, unfiltered payload.
           engine.merge(docId, { crdt, version: clock > 0 ? { [from]: clock } : {} })
           // Persist into the actual source of truth every get/list/head op
-          // reads from.
+          // reads from. The engine's copy is made anew from it, by its rule.
           await cloudStorageBackend.mergeManifestEntries(crdt)
           ctx.emit('manifest-sync:entry-merged', { bucketId, from, keys: fresh.map(([key]) => key) })
         }
@@ -765,6 +793,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         teardown() {
           closed = true
           early.close()
+          unsubscribeRevocations?.()
           for (const target of targets.values()) drop(target, 'the store was closed')
           unsubscribeLocal()
           unsubscribeBroadcast()

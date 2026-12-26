@@ -612,6 +612,7 @@ export class CloudStorage {
       bucketId: bucket,
       cloudStorageBackend: this.#backend,
       grantsPending: grantLogApi.pending,
+      revocations: grantLogApi.revocationsOf('write'),
       onLog: this.#onLog,
     }))
     this.#manifestSyncApi = manifestSyncHandle.api
