@@ -135,6 +135,21 @@ export class IndexedDBSyncStorage {
   }
 
   /**
+   * Load one persisted document, without reading the others.
+   * @param {string} id
+   * @returns {Promise<object|null>} The stored document, or `null` when there is none with this id.
+   */
+  async loadOne(id) {
+    if (!this.#db) await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = this.#db.transaction(this.#storeName, 'readonly');
+      const req = tx.objectStore(this.#storeName).get(id);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => reject(new Error(`Failed to load a sync document from "${this.#dbName}": ${req.error?.message}`));
+    });
+  }
+
+  /**
    * Empty the object store.
    * @returns {Promise<void>}
    */
