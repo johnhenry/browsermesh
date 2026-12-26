@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.33.1
+
+### Patch Changes
+
+- 8173e5c: `WebRTCPeerConnection.addIceCandidate()`: a candidate that arrives after the connection has closed is ignored (`false`) instead of throwing.
+
+  Code that calls it in a message handler without `try`/`catch` met an uncaught error then. Before the first offer it still throws, as documented; the negotiator of `browsermesh-apps` now logs that as `webrtc-negotiator:ice-add-failed`.
+
 ## 0.33.0
 
 Needs `@johnhenry/browsermesh-transport` 0.16.0 or later.
