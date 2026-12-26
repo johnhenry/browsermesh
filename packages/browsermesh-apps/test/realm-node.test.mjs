@@ -98,7 +98,7 @@ describe('createMeshNode({ realm }): boot', () => {
     const closed = []
     const channel = { send() {}, onFrame() {}, onClose() {}, close: (r) => closed.push(r), adopt() {} }
     await bob.admission.admit({ peerKey: 'someone', transport: 'webrtc', proven: false, channel })
-    await waitFor(() => closed.length > 0, 2000, 'the channel closed')
+    await waitFor(() => closed.length > 0, 5000, 'the channel closed') // this peer never closes by itself: 2 s
     assert.deepEqual(closed, ['unproven'])
     assert.equal(events.some((e) => e.type === 'refused' && e.reason === 'unproven'), true)
   })

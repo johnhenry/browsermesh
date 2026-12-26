@@ -145,7 +145,9 @@ include `mesh:link:connect` and the host's policy must admit it**, or the watche
 **Subject.** A credential's `subject` is the peer's POD ID (what a link calls `peerKey`: the registry and wsh key by it),
 not the raw public key.
 
-**Refusal reasons** (`realm:result.reason`, then `link.close(reason)`; stable):
+**Refusal reasons** (`realm:result.reason`; stable). The refused peer closes the link when it has the result (`createRealmProver`
+does), because a close right after the result can overtake it. A peer that has not closed after `limits.refusalCloseMs` (default
+2000, `0` for at once), or that sends more frames than allowed, is closed with `link.close(reason)`:
 - protocol: `bad-frame`, `unexpected-frame`, `too-many-frames`, `wrong-realm`, `unproven`
 - descriptor: `descriptor-rejected` (a peer's descriptor did not verify, was a fork or regression, or was not higher),
   `rate-limited`, `no-descriptor`, `descriptor-stale`
@@ -155,7 +157,7 @@ not the raw public key.
 - grant: `no-grant` (the registry granted nothing), `grant-error` (it threw)
 - `internal-error`. The prover adds `peer-does-not-speak-realms` (no `realm:` frame before `timeoutMs`; an older peer
   ignores unknown types), `timeout` (it began and stalled) and `peer-closed`. A peer that goes quiet is the seam's deadline's
-  problem, not the handler's: the handler holds no timer.
+  problem, not the handler's.
 
 **Unproven links** are refused (`unproven`), guest or not: a grant to a key the link did not prove would be a grant to
 whoever claims it.
