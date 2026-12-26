@@ -1173,6 +1173,8 @@ export async function createMeshNode(options = {}) {
     onBindingFailure: ({ remotePodId, connectionId, reason }) => {
       node.reportBindingFailure(remotePodId, { transport: 'webrtc', connectionId, reason })
     },
+    // The peer closed the connection before it was open: connectToPeer() rejects.
+    onClosedEarly: ({ remotePodId, connectionId, error }) => node.reportClosedEarly(remotePodId, { connectionId, error }),
     // Callee side: once an auto-answered inbound offer's DataChannel opens,
     // give it the same PeerNode-level session bookkeeping connectToPeer()
     // gives the caller side, so sendTo()/onIncomingData() work symmetrically

@@ -71,6 +71,9 @@ export class PeerNode {
   /** @type {Map<string, object>} sessionId -> session info */
   #sessions = new Map()
 
+  /** The negotiations of `connectToPeer()` that are under way: see `reportClosedEarly()`. @type {Set<{pubKey: string, connectionId: string, closedEarly: Error|null}>} */
+  #dials = new Set()
+
   /** @type {'stopped'|'booting'|'running'|'shutting_down'} */
   #state = 'stopped'
 
@@ -359,16 +362,21 @@ export class PeerNode {
    *   `sendTo()`/`hasActiveSession()` can address it specifically afterward.
    *   Omit it to get (or add another anonymous session sharing) the peer's
    *   `DEFAULT_CONNECTION_ID` session, exactly as before this was added.
-   * @returns {Promise<object>} Session info (includes `connectionId`)
+   * @returns {Promise<object>} Session info (includes `connectionId`). When the negotiation fails, a session with `transport: null`.
+   * @throws {Error} `code: 'CONNECTION_CLOSED_EARLY'`: a WebRTC connection was made and closed before it was open: the peer refused it,
+   *   or did not prove its identity (`bindingFailure` says why, else it is `null`). No session stays then.
    */
   async connectToPeer(pubKey, endpoints, auth) {
     this.#ensureRunning('connectToPeer')
 
     let transport = null
     let transportType = null
+    const connectionId = auth?.connectionId ?? DEFAULT_CONNECTION_ID
 
     // Try transport negotiation if we have a negotiator and endpoints
     if (this.#transportNeg && endpoints && Object.keys(endpoints).length > 0) {
+      const dial = { pubKey, connectionId, closedEarly: null }
+      this.#dials.add(dial)
       try {
         transport = await this.#transportNeg.negotiate(endpoints, auth)
         transportType = transport.type
@@ -381,7 +389,15 @@ export class PeerNode {
         // A negotiator told to require one transport (`require: 'wsh'`) must
         // never fall through to a session on something else.
         if (this.#transportNeg.required) throw err
+        // Neither to one with a peer that was reached and is gone again: nothing would ever end it.
+        if (dial.closedEarly) {
+          this.#dropWithoutTransport(pubKey, connectionId)
+          if (!this.hasActiveSession(pubKey)) this.#registry.disconnect(pubKey)
+          throw dial.closedEarly
+        }
         // Fall through to direct registry connection
+      } finally {
+        this.#dials.delete(dial)
       }
     }
 
@@ -398,7 +414,6 @@ export class PeerNode {
     // via the same helper `adoptIncomingSession()` uses for the callee side,
     // so both sides of a connection end up with identically-shaped
     // bookkeeping.
-    const connectionId = auth?.connectionId ?? DEFAULT_CONNECTION_ID
     const session = this.#openSession('connectToPeer', pubKey, transportType, transport, { connectionId, connectOpts })
 
     this.#onLog('peer-node:session:created', {
@@ -503,7 +518,9 @@ export class PeerNode {
    * listen to it, gives an error and leaves neither.
    */
   #openSession(caller, pubKey, transportType, transportInstance, { connectionId, identityProven, connectOpts }) {
-    if (transportInstance?.state === 'closed') throw new Error(`${caller}: the transport to ${pubKey} is closed already`)
+    if (transportInstance?.state === 'closed') {
+      throw Object.assign(new Error(`${caller}: the transport to ${pubKey} is closed already`), { code: 'CONNECTION_CLOSED_EARLY', bindingFailure: null })
+    }
     const before = this.#registry.getPeer?.(pubKey)?.status
     this.#registry.connect(pubKey, connectOpts)
     try {
@@ -551,6 +568,8 @@ export class PeerNode {
           return s
         }
       }
+      // A session that an earlier, failed negotiation left without a transport is replaced by this one, and ends with it.
+      this.#dropWithoutTransport(pubKey, connectionId)
     }
     const sessionId = crypto.randomUUID()
     const session = {
@@ -572,6 +591,15 @@ export class PeerNode {
       throw err
     }
     return session
+  }
+
+  /** Forget the sessions of this connection that have no transport: there is one now, or there was one and it is closed. */
+  #dropWithoutTransport(pubKey, connectionId) {
+    for (const [sessionId, session] of this.#sessions) {
+      if (session.pubKey !== pubKey || session.connectionId !== connectionId || session.transportInstance) continue
+      session.state = 'closed'
+      this.#sessions.delete(sessionId)
+    }
   }
 
   /** Set the listeners of a new session on its transport. */
@@ -1003,6 +1031,18 @@ export class PeerNode {
   reportBindingFailure(pubKey, { transport, connectionId, reason }) {
     this.#onLog('peer-node:binding-failed', { pubKey, transport, connectionId, reason })
     this.#emit('peer:binding-failed', { pubKey, transport, connectionId, reason })
+  }
+
+  /**
+   * Say that a connection which `connectToPeer()` is making was closed before it was open: it then rejects with `error` if no
+   * other transport works, instead of leaving a session without a transport. Called by the transport adapters
+   * (`webrtc-negotiator.mjs`), as a negotiator passes on only the text of an error; not for application code.
+   *
+   * @param {string} pubKey
+   * @param {{ connectionId?: string, error: Error }} detail
+   */
+  reportClosedEarly(pubKey, { connectionId = DEFAULT_CONNECTION_ID, error }) {
+    for (const dial of this.#dials) if (dial.pubKey === pubKey && dial.connectionId === connectionId) dial.closedEarly = error
   }
 
   /**

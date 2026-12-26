@@ -181,6 +181,18 @@ export function resolveIceTransportPolicy(policy, iceServers) {
  */
 const MAX_PENDING_REMOTE_CANDIDATES = 64
 
+/**
+ * Both sides may offer to renegotiate at the same moment. Then one offer must
+ * give way and both sides must agree which. A renegotiation offer says with
+ * `glare: 1` that its sender follows the rule (see `#keepsOwnOffer()`); an
+ * older release always gives way.
+ */
+const GLARE_VERSION = 1
+/** With no answer this long after the peer's offer was ignored, the own one may not have arrived: it is sent again. */
+const RESEND_OFFER_MS = 1000
+/** An offer that has no answer after this long counts as lost: it gives way, and `reconnect()` gives it out again. */
+const LOST_OFFER_MS = 5000
+
 // ---------------------------------------------------------------------------
 // Dual data channels: control + bulk
 // ---------------------------------------------------------------------------
@@ -243,10 +255,23 @@ const EXTRA_CHANNEL_NAME = /^[A-Za-z0-9._-]{1,64}$/
  * none (older browsers) may be of any. The description can have more than one: each m-line has its own.
  */
 function isOfOtherGeneration(candidate, sdp) {
+  const ufrag = ufragOf(candidate)
+  return ufrag !== null && !hasUfrag(sdp, ufrag)
+}
+
+/** Whether a candidate names an ICE generation that this description has. */
+function isOfGeneration(candidate, sdp) {
+  const ufrag = ufragOf(candidate)
+  return ufrag !== null && hasUfrag(sdp, ufrag)
+}
+
+function ufragOf(candidate) {
   const line = candidate?.candidate
   const ufrag = candidate?.usernameFragment ?? (typeof line === 'string' ? / ufrag (\S+)/.exec(line)?.[1] : undefined)
-  return typeof ufrag === 'string' && ufrag !== '' && !sdp.split(/\r?\n/).includes(`a=ice-ufrag:${ufrag}`)
+  return typeof ufrag === 'string' && ufrag !== '' ? ufrag : null
 }
+
+const hasUfrag = (sdp, ufrag) => sdp.split(/\r?\n/).includes(`a=ice-ufrag:${ufrag}`)
 
 /**
  * Manages a single WebRTC peer connection with a DataChannel.
@@ -288,6 +313,16 @@ export class WebRTCPeerConnection {
    * @type {Array<RTCIceCandidate|object>}
    */
   #pendingRemoteCandidates = []
+  /**
+   * The renegotiation offer of this side that has no answer yet. `offer` is null until it is given out, `at` is when that was.
+   * @type {{offer: {type: 'offer', sdp: string}|null, at: number, resend: any}|null}
+   */
+  #ownOffer = null
+  /** @type {Promise<void>|null} An answer that is being applied. */
+  #answering = null
+  /** The peer's offer that was ignored last: its candidates are of no use. */
+  #ignoredOfferSdp = ''
+  #resendOfferCbs = []
   #verifyingOffer = false       // a first offer is being verified (no RTCPeerConnection exists yet)
   #closing = false // reentrancy guard for close(); see close()
   #iceCandidateCbs = []
@@ -500,6 +535,8 @@ export class WebRTCPeerConnection {
    */
   async createOffer() {
     this.#ensureNotClosed()
+    this.#dropOwnOffer()
+    this.#ignoredOfferSdp = ''
     const pc = this.#pc = new RTCPeerConnection(this.#rtcConfig())
     // What was proven, was proven on the connection before this one.
     this.#resetBinding('offerer', null, null)
@@ -571,7 +608,9 @@ export class WebRTCPeerConnection {
    * @throws {Error} If the offer is refused, or is a renegotiation but there is
    *   no live connection to renegotiate -- the sender must start a fresh one --
    *   or if another offer replaced the connection meanwhile (`superseded` is
-   *   then `true` on the error).
+   *   then `true` on the error), or if this side sent a renegotiation offer at
+   *   the same moment and that one is used (`ignored` is then `true`): there is
+   *   nothing to send back then, the peer answers the offer it was sent.
    */
   async handleOffer(offer) {
     this.#ensureNotClosed()
@@ -599,6 +638,14 @@ export class WebRTCPeerConnection {
         )
       }
       this.#ensureSameCertificate('offer', offer.sdp)
+      // An answer that came before this offer counts before it.
+      while (this.#answering) await this.#answering
+      this.#ensureCurrent(pc)
+      if (this.#keepsOwnOffer(offer)) {
+        this.#ignoreOffer(offer)
+        throw Object.assign(new Error('Ignored: both sides made an offer at once, and the peer answers this one\'s'), { ignored: true })
+      }
+      this.#dropOwnOffer()
       // Deliberately no #setState() and no new handlers: a renegotiation
       // keeps the DataChannel, the callbacks and the transport state it
       // already has. Data keeps flowing over the old path until the new one
@@ -671,6 +718,13 @@ export class WebRTCPeerConnection {
    * @param {{type: string, sdp: string}} answer
    */
   async handleAnswer(answer) {
+    const applied = this.#applyAnswer(answer)
+    const settled = applied.catch(() => {}).then(() => { if (this.#answering === settled) this.#answering = null })
+    this.#answering = settled
+    return applied
+  }
+
+  async #applyAnswer(answer) {
     const pc = this.#pc
     if (!pc) throw new Error('No peer connection — call createOffer() first')
     if (!answer || !answer.sdp) throw new Error('Invalid answer: missing sdp')
@@ -678,6 +732,7 @@ export class WebRTCPeerConnection {
     this.#ensureCurrent(pc)
     if (this.#peerSdp()) this.#ensureSameCertificate('answer', answer.sdp)
     await this.#step(pc, () => pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp }))
+    this.#dropOwnOffer()
     // The answerer of this connection gets one too, to a renegotiation it asked for: the binding is over the first two.
     if (this.#role !== 'answerer') this.#answerSdp = answer.sdp
     this.#maybeStartBinding()
@@ -747,6 +802,7 @@ export class WebRTCPeerConnection {
     // connection then (tests/browser/webrtc-binding.spec.mjs).
     const sdp = this.#pc.remoteDescription?.sdp
     if (!sdp || isOfOtherGeneration(candidate, sdp)) {
+      if (isOfGeneration(candidate, this.#ignoredOfferSdp)) return Promise.resolve(false)
       if (this.#pendingRemoteCandidates.length >= MAX_PENDING_REMOTE_CANDIDATES) {
         // Bounded: a peer that floods candidates before answering must not be
         // able to grow this without limit.
@@ -941,15 +997,12 @@ export class WebRTCPeerConnection {
    *
    * It also declines while a negotiation is already in flight
    * (`signalingState !== 'stable'`), so a retry loop cannot stack offers on
-   * top of each other.
+   * top of each other. If the answer to a renegotiation offer does not come
+   * for five seconds, it gives out the same offer again.
    *
-   * Known limitation: if the answer to a renegotiation offer never comes
-   * back, the connection stays in `have-local-offer` and every later
-   * `reconnect()` declines. Recovering from that needs a rollback
-   * (`setLocalDescription({type: 'rollback'})`), which libdatachannel does
-   * not implement, so it is not attempted here. In practice the peer
-   * connection reaches `failed` on its own and the connection is torn down;
-   * the visible symptom until then is a peer that stops being repaired.
+   * When the peer offers at the same moment, one of the two offers is used:
+   * `handleOffer()` refuses the peer's (`ignored`), or takes it, and this
+   * resolves with `null` if its own had not been given out yet.
    *
    * ICE restart still requires a full signaling round-trip: the caller must
    * send the returned offer through the same external signaling channel used
@@ -981,6 +1034,11 @@ export class WebRTCPeerConnection {
     const pc = this.#pc
     if (!pc) throw new Error('Cannot reconnect: no underlying connection — call createOffer() first')
 
+    if (this.#ownOffer?.offer === null) {
+      this.#log(`ICE restart for ${this.#remotePodId} skipped: an offer is being made already`)
+      return null
+    }
+    if (this.#ownOffer && this.#isLost(this.#ownOffer)) return this.#ownOffer.offer
     const signalingState = pc.signalingState
     if (signalingState !== undefined && signalingState !== 'stable') {
       this.#log(`ICE restart for ${this.#remotePodId} skipped: negotiation already in flight (${signalingState})`)
@@ -991,12 +1049,72 @@ export class WebRTCPeerConnection {
       return null
     }
 
-    const offer = await this.#step(pc, () => pc.createOffer({ iceRestart: true }))
-    await this.#step(pc, () => pc.setLocalDescription(offer))
-    this.#sentOfferSdp = offer.sdp
-    const auth = await this.#signOutgoing('offer', offer.sdp)
-    this.#log(`ICE restart offer created for ${this.#remotePodId}`)
-    return { type: 'offer', sdp: offer.sdp, renegotiation: true, ...auth }
+    this.#dropOwnOffer()
+    const own = this.#ownOffer = { offer: null, at: 0, resend: null }
+    const gaveWay = () => this.#ownOffer !== own
+    try {
+      const offer = await this.#step(pc, () => pc.createOffer({ iceRestart: true }))
+      if (gaveWay()) return null
+      await this.#step(pc, () => pc.setLocalDescription(offer))
+      if (gaveWay()) return null
+      const auth = await this.#signOutgoing('offer', offer.sdp)
+      if (gaveWay()) return null
+      this.#sentOfferSdp = offer.sdp
+      own.offer = { type: 'offer', sdp: offer.sdp, renegotiation: true, glare: GLARE_VERSION, ...auth }
+      own.at = performance.now()
+      this.#log(`ICE restart offer created for ${this.#remotePodId}`)
+      return own.offer
+    } catch (err) {
+      if (gaveWay() && this.#pc === pc) return null
+      if (!gaveWay()) this.#dropOwnOffer()
+      throw err
+    }
+  }
+
+  /**
+   * Register a callback for an offer of `reconnect()` that must be sent to the
+   * peer again: the peer made one at the same moment, which was ignored, and
+   * it has not answered this one, so it may never have got it.
+   * WebRTCMeshManager passes these to `onReconnectOffer()`.
+   *
+   * @param {Function} cb - Called with (offer: {type, sdp, renegotiation})
+   */
+  onResendOffer(cb) { this.#resendOfferCbs.push(cb) }
+
+  #isLost({ offer, at }) { return offer !== null && performance.now() - at > LOST_OFFER_MS }
+
+  /**
+   * Whether this side's offer is used, and the peer's ignored. Both sides know
+   * both offers, so they are compared: names would not do, as those are given
+   * by the caller. An offer that was not given out yet always gives way.
+   * One that is lost does too: the peer cannot answer it.
+   */
+  #keepsOwnOffer(theirs) {
+    const own = this.#ownOffer
+    if (!own?.offer || this.#isLost(own)) return false
+    // Marked as a renegotiation, but not with the rule: an older release, which gives way.
+    if (theirs.renegotiation === true && !(Number(theirs.glare) >= GLARE_VERSION)) return true
+    return own.offer.sdp < theirs.sdp
+  }
+
+  #ignoreOffer({ sdp }) {
+    this.#log(`Ignored the offer of ${this.#remotePodId}: both sides made one at once`)
+    this.#ignoredOfferSdp = sdp
+    this.#pendingRemoteCandidates = this.#pendingRemoteCandidates.filter((candidate) => !isOfGeneration(candidate, sdp))
+    const own = this.#ownOffer
+    if (own.resend) return
+    own.resend = setTimeout(() => {
+      own.resend = null
+      for (const cb of this.#resendOfferCbs) {
+        try { cb(own.offer) } catch (e) { silentCatch('webrtc', 'swallow', e) }
+      }
+    }, RESEND_OFFER_MS)
+    own.resend.unref?.()
+  }
+
+  #dropOwnOffer() {
+    clearTimeout(this.#ownOffer?.resend)
+    this.#ownOffer = null
   }
 
   /**
@@ -1072,6 +1190,7 @@ export class WebRTCPeerConnection {
     this.#closing = true
     clearTimeout(this.#bindingTimer)
     this.#bindingTimer = null
+    this.#dropOwnOffer()
     try {
       // The connection may stay for a moment, see closePeerConnection(). Nothing that happens on it counts any more.
       for (const dc of [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()]) {
@@ -1214,6 +1333,8 @@ export class WebRTCPeerConnection {
    * even though we are only swapping the transport underneath.
    */
   #releasePeerConnection() {
+    this.#dropOwnOffer()
+    this.#ignoredOfferSdp = ''
     const dc = this.#dataChannel
     const bulkDc = this.#bulkChannel
     const pc = this.#pc
@@ -1900,6 +2021,7 @@ export class WebRTCMeshManager {
     conn.onStateChange((state) => {
       if (state === 'connected') this.#clearReconnectState(remotePodId, connectionId)
     })
+    conn.onResendOffer((offer) => this.#notifyReconnectOffer(offer, remotePodId, connectionId))
     // Auto-retry with exponential backoff on failure/disconnect
     conn.onError(() => this.#scheduleReconnect(remotePodId, connectionId, conn))
     byConnectionId.set(connectionId, conn)
