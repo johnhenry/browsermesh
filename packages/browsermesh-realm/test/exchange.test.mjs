@@ -112,7 +112,8 @@ describe("realm exchange: happy paths", () => {
     const { w: wr, result } = await w.connect(w.r.bobKey, null);
     assert.deepEqual(result, { ok: false, reason: "no-credential" });
     assert.equal(wr.promoted, false);
-    assert.equal(wr.closed, "no-credential");
+    await until(() => wr.closed !== null);
+    assert.equal(wr.closed, "peer:no-credential", "the peer closes once it has the reason");
     assert.equal(w.registry.grants.length, 0);
   });
 
@@ -130,7 +131,8 @@ describe("realm exchange: happy paths", () => {
     const { w: wr, result } = await w.connect(w.r.aliceKey, await w.cred());
     assert.deepEqual(result, { ok: false, reason: "no-grant" });
     assert.equal(wr.promoted, false);
-    assert.equal(wr.closed, "no-grant");
+    await until(() => wr.closed !== null);
+    assert.equal(wr.closed, "peer:no-grant");
   });
 
   it("a registry that throws is a refusal (grant-error), not a crash", async () => {
@@ -147,7 +149,8 @@ describe("realm exchange: credential refusals", () => {
     const { w: wr, result } = await w.connect(key, await w.cred(over, issuer ?? w.r.issuerA, subject ?? w.r.aliceKey), { proven });
     assert.equal(reason(result), expected);
     assert.equal(wr.promoted, false, `${expected}: not promoted`);
-    assert.equal(wr.closed, expected, `${expected}: closed with the reason`);
+    await until(() => wr.closed !== null);
+    assert.equal(wr.closed, `peer:${expected}`, `${expected}: closed with the reason`);
     assert.equal(w.registry.grants.length, 0, `${expected}: nothing granted`);
   };
 
@@ -291,7 +294,7 @@ describe("realm exchange: descriptors", () => {
   });
 
   it("a descriptor that does not verify is refused and nothing is adopted (forged, foreign, stale lie)", async () => {
-    const w = await world();
+    const w = await world({ verifier: { limits: { refusalCloseMs: 5 } } });
     const rogue = await identityFromSeed(SEEDS.rogue);
     const foreign = await signDescriptor(await createDescriptor({
       name: "other", serial: 9, root: { key: await publicKeyOf(rogue), chain: [] }, roles: ROLES, rendezvous: RENDEZVOUS,
@@ -307,6 +310,7 @@ describe("realm exchange: descriptors", () => {
       p.send({ t: "realm:descriptor", text });
       await until(() => p.refusal());
       assert.equal(p.refusal(), "descriptor-rejected");
+      await until(() => p.w.closed !== null);
       assert.equal(p.w.closed, "descriptor-rejected");
     }
     assert.equal(w.store.current().serial, 1);
@@ -505,7 +509,7 @@ describe("realm exchange: frames and abuse", () => {
   });
 
   it("malformed, unknown and oversized frames close the exchange with bad-frame", async () => {
-    const w = await world();
+    const w = await world({ verifier: { limits: { refusalCloseMs: 5 } } });
     const bad = [
       { t: "realm:nope" }, { t: "mesh:ping" }, { hello: 1 }, "garbage", 42, null, [], { t: "realm:hello", id: 1 },
       { t: "realm:hello", id: w.r.id, serial: -1, epoch: 0 }, { t: "realm:credential", text: "x".repeat(3000) },
@@ -517,6 +521,7 @@ describe("realm exchange: frames and abuse", () => {
       p.send(f);
       await until(() => p.refusal(), 3000, JSON.stringify(f)?.slice(0, 40));
       assert.equal(p.refusal(), "bad-frame");
+      await until(() => p.w.closed !== null);
       assert.equal(p.w.closed, "bad-frame");
     }
     assert.equal(w.registry.grants.length, 0);
@@ -530,6 +535,42 @@ describe("realm exchange: frames and abuse", () => {
     for (let i = 0; i < 20; i++) { try { p.send({ t: "realm:need-descriptor", have: 0 }); } catch { break; } }
     await until(() => p.w.closed !== null);
     assert.equal(p.w.closed, "too-many-frames");
+  });
+
+  it("a refused peer is told why, and closed only when it has not closed itself within refusalCloseMs (#604)", async () => {
+    const w = await world({ verifier: { limits: { refusalCloseMs: 150 } } });
+    const p = w.raw(w.r.aliceKey);
+    await until(() => p.got.length >= 1);
+    p.send({ t: "realm:nope" });
+    await until(() => p.refusal());
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(p.w.closed, null, "still open: the result can be on its way");
+    p.hello();
+    p.send({ t: "realm:credential", text: await w.cred() });
+    await until(() => p.w.closed !== null);
+    assert.equal(p.w.closed, "bad-frame");
+    assert.equal(w.registry.grants.length, 0, "a credential after the refusal changes nothing");
+    assert.equal(w.events.filter((e) => e.type === "refused").length, 1);
+  });
+
+  it("a refused peer that goes on sending is closed at the frame limit", async () => {
+    const w = await world({ verifier: { limits: { maxFrames: 6, refusalCloseMs: 60_000 } } });
+    const p = w.raw(w.r.aliceKey);
+    await until(() => p.got.length >= 1);
+    for (let i = 0; i < 6; i++) p.send({ t: "realm:nope" });
+    await until(() => p.refusal());
+    for (let i = 0; i < 5; i++) await settle();
+    assert.equal(p.w.closed, null);
+    p.send({ t: "realm:nope" });
+    await until(() => p.w.closed !== null);
+    assert.equal(p.w.closed, "bad-frame");
+  });
+
+  it("refusalCloseMs: 0 closes at once, as before", async () => {
+    const w = await world({ verifier: { limits: { refusalCloseMs: 0 } } });
+    const { w: wr, result } = await w.connect(w.r.aliceKey, null);
+    assert.deepEqual(result, { ok: false, reason: "no-credential" });
+    assert.equal(wr.closed, "no-credential");
   });
 
   it("need-descriptor is answered at most a couple of times per link (no amplification)", async () => {

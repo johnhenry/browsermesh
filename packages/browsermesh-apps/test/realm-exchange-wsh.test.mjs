@@ -183,7 +183,9 @@ describe('realm exchange over a real wsh link, the real admission seam and the r
     const host = await makeHost(env, realm)
     const { alice, result } = await dial(env, realm, host, { credentialFor: null })
     assert.deepEqual(result, { ok: false, reason: 'no-credential' })
-    await waitFor(() => host.events.some((e) => e.type === 'closed' && e.reason === 'no-credential'), 4000, 'closed with the reason')
+    assert.equal(host.events.find((e) => e.type === 'refused')?.reason, 'no-credential')
+    // The dialler closes once it has the reason; the host does not wait for its own limit (2 s).
+    await waitFor(() => host.events.some((e) => e.type === 'closed'), 1500, 'the dialler to close')
     assert.equal(host.bob.hasActiveSession(alice.podId), false)
     assert.equal(host.bob.registry.listRealmGrants().length, 0)
   })

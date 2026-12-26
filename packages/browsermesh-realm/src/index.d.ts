@@ -230,7 +230,7 @@ export interface RealmRegistry {
   }): { granted: string[]; dropped: { scope: string | null; reason: string }[] };
   revokeRealmGrants(selector: { realmId: string; peerKey?: string; serial?: string | number; belowEpoch?: number }): number;
 }
-export interface RealmVerifierLimits { maxFrames: number; maxDescriptorReplies: number; guestTtl: number }
+export interface RealmVerifierLimits { maxFrames: number; maxDescriptorReplies: number; guestTtl: number; refusalCloseMs: number }
 export type RealmEvent =
   | { type: "refused"; peerKey: string; reason: string; detail?: string }
   | { type: "granted"; peerKey: string; role: string; serial: number; granted: string[]; dropped: { scope: string | null; reason: string }[] }

@@ -67,4 +67,23 @@ describeIfReal('the realm option over real WebRTC', () => {
     assert.equal(res.ok, true, JSON.stringify(res))
     assert.equal(bob.registry.listRealmGrants({ peerKey: alice.podId })[0].serial, 2)
   })
+
+  it('a refused dialler learns why, and closes the link itself (#604)', async () => {
+    const realm = await makeRealm()
+    const mk = createBus()
+    const events = []
+    const bob = await createMeshNode({ label: 'bob', discoveryStrategies: [new ManualStrategy()], signalingTransport: mk(), iceServers: [], realm: { ...realmOption(realm), onEvent: (e) => events.push(e) } })
+    const alice = await createMeshNode({ label: 'alice', discoveryStrategies: [new ManualStrategy()], signalingTransport: mk(), iceServers: [], realm: { pinnedId: realm.id, descriptor: realm.text, policy: {} } })
+    nodes.push(alice, bob)
+    alice.realm.setCredential(await realm.credential(bob.podId)) // of somebody else
+
+    const result = await alice.realm.present(bob.podId, { timeoutMs: 15_000, auth: { answerTimeoutMs: 10_000, openTimeoutMs: 10_000 } })
+    assert.deepEqual(result, { ok: false, reason: 'subject-mismatch' })
+    await waitFor(() => events.some((e) => e.type === 'closed'), 10_000, 'the link to close')
+    assert.equal(events.find((e) => e.type === 'refused').reason, 'subject-mismatch')
+    assert.equal(bob.admission.stats().restricted ?? 0, 0)
+    assert.equal(alice.hasActiveSession(bob.podId), false)
+    assert.equal(bob.hasActiveSession(alice.podId), false)
+    assert.equal(events.find((e) => e.type === 'closed').reason, 'peer-closed', 'the dialler closed, not the host')
+  })
 })
