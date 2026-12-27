@@ -1184,6 +1184,9 @@ const CLOSED_EARLY = 'WEBRTC_CLOSED_EARLY'
 /** The longest pause before a dial offers again, from the second time on. Random, as two tabs with the same id would else offer in step and each get the other's answer. */
 const OFFER_AGAIN_PAUSE_MS = 3000
 
+/** How long an answer may take before a dial that waits for it asks for another offer. Up to twice as long on a slow network, see `stuckAfter()`. */
+const STUCK_ANSWER_MS = 5000
+
 /** How often a pause looks whether signalling is still there. A signalling client does not have to tell when it closes. */
 const PAUSE_CHECK_MS = 100
 
@@ -1211,6 +1214,13 @@ function turnOf(transport) {
   const { iceState, iceConnectedMs = 0 } = transport?.getStats?.() ?? {}
   if (!['connected', 'completed'].includes(iceState)) return ANSWER_TURN_MS
   return Math.min(SLOW_ANSWER_MS, Math.max(CONNECTING_ANSWER_MS, iceConnectedMs * CONNECTION_PER_ICE))
+}
+
+/** How long an answer may take on this transport before a dial that waits for it asks for another offer. */
+function stuckAfter(transport) {
+  const { iceState, iceConnectedMs = 0 } = transport?.getStats?.() ?? {}
+  if (!['connected', 'completed'].includes(iceState)) return STUCK_ANSWER_MS
+  return Math.min(2 * STUCK_ANSWER_MS, Math.max(STUCK_ANSWER_MS, iceConnectedMs * CONNECTION_PER_ICE))
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, timerMs(ms)))
@@ -1293,6 +1303,8 @@ export class HandshakeCoordinator {
    * @property {boolean} [askedAgain] - Offering side: the peer has asked for another offer since.
    * @property {boolean} [retried] - Offering side: it has offered once more, as a connection closed by itself. It does so only once.
    * @property {object} [deserted] - Offering side: the transport that the peer has given up, see `#handleOfferRequest()`.
+   * @property {number} [askedAt] - Answering side: when a dial last asked for another offer, as the answer led to nothing.
+   * @property {number} [askPause] - Answering side: the time from then to the next such request.
    * @property {(err: Error) => void} [abort] - Answering side: end the attempt that is under way.
    */
   #peerConnections = new Map()
@@ -1434,11 +1446,14 @@ export class HandshakeCoordinator {
       if (this.#isDesignatedOfferer(remotePodId)) return this.#upTo(existing, timeout)
       // An offer that is being answered. It may be one that remotePodId has given up on (our answer was lost): if it comes to
       // nothing, ask for a new one in the time that is left (#559).
+      const stopAsking = this.#askWhenStuck(remotePodId)
       try {
         return await within(existing.promise, timeout)
       } catch (e) {
         if (Date.now() >= deadline) throw e
         this.#onLog(2, `The negotiation with ${remotePodId} failed, asking for a new offer: ${e?.message ?? e}`)
+      } finally {
+        stopAsking()
       }
     }
 
@@ -1464,11 +1479,12 @@ export class HandshakeCoordinator {
         }
         return waiting
       }
+      const stopAsking = this.#askWhenStuck(remotePodId)
       return askAndWait().catch((e) => {
         if (e?.code !== CLOSED_EARLY || Date.now() >= deadline || this.#signalingClient.connected === false) throw e
         this.#onLog(2, `Waiting for another offer of ${remotePodId}: the connection closed by itself`)
         return askAndWait()
-      })
+      }).finally(stopAsking)
     }
 
     this.#onLog(2, `Initiating connection to ${remotePodId}`)
@@ -1663,6 +1679,39 @@ export class HandshakeCoordinator {
       else entry.abort(REPLACED)
     }
     replaceAfter(time)
+  }
+
+  /**
+   * While a dial waits for an answer that leads to nothing: the peer may be gone, for example because its page was reloaded, and be
+   * back without knowing of the offer that is being answered. Ask it for a new one 5 s after the answer began (up to 10 s when
+   * ICE is connected and took long, see `stuckAfter()`), and again after pauses of 10 s, 20 s and so on. A peer that is still at it offers again at most once for that.
+   * @param {string} remotePodId
+   * @returns {() => void} Stop
+   */
+  #askWhenStuck(remotePodId) {
+    let timer
+    const look = () => {
+      const entry = this.#peerConnections.get(remotePodId)
+      const now = Date.now()
+      let due = now + STUCK_ANSWER_MS
+      if (entry?.startedAt && !entry.connected) {
+        due = Math.max(entry.startedAt + stuckAfter(entry.transport), (entry.askedAt ?? 0) + (entry.askPause ?? 0))
+        if (due <= now) {
+          entry.askedAt = now
+          entry.askPause = 2 * (entry.askPause ?? STUCK_ANSWER_MS)
+          due = now + entry.askPause
+          this.#onLog(2, `The answer to ${remotePodId} leads to nothing, asking for a new offer`)
+          try {
+            this.#signalingClient.requestOffer?.(remotePodId)
+          } catch (e) {
+            this.#onLog(1, `Could not ask ${remotePodId} for an offer: ${e?.message ?? e}`)
+          }
+        }
+      }
+      timer = setTimeout(look, Math.min(due - now, 500))
+    }
+    look()
+    return () => clearTimeout(timer)
   }
 
   /** The peer waits for an answer that will not come, or for a connection that is gone. A dial that waits here still asks for an offer, in case the peer has given up. */

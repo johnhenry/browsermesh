@@ -1063,3 +1063,88 @@ describe('HandshakeCoordinator: a new connection closes by itself (#570)', () =>
     assert.deepEqual([w.lo.made.length, w.lo.live().length], [2, 0])
   })
 })
+
+describe('HandshakeCoordinator: the peer went away while its offer was being answered, and is back (#562)', () => {
+  const asks = (w) => w.sent.filter((m) => m.kind === 'ask').length
+  /** hi answers an offer of an earlier page of lo. The lo that is there now does not know of it. */
+  const stuck = async (options) => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+    const w = world(options)
+    offerTo(w, 'gone')
+    await flush()
+    const run = async (ms) => { for (let i = 0; i < ms; i += 100) { mock.timers.tick(100); await flush() } }
+    return { w, run }
+  }
+  const outcome = (dial) => { const o = {}; dial.then((session) => { o.session = session }, (error) => { o.error = error }); return o }
+
+  it('hi dials: 5 s after its answer it asks for a new offer, and connects', async () => {
+    const { w, run } = await stuck()
+    const o = outcome(w.hi.coord.connectToPeer(LO))
+    await run(4900)
+    assert.equal(asks(w), 0)
+    await run(600)
+    assert.equal(asks(w), 1)
+    assert.equal(o.session?.transport.state, 'connected')
+    assert.deepEqual([w.lo.live().length, w.hi.live().length], [1, 1])
+    await run(60_000)
+    assert.equal(asks(w), 1)
+    assert.equal(o.session.transport.state, 'connected')
+  })
+
+  it('hi dials when the answer is that old already: it asks at once', async () => {
+    const { w, run } = await stuck()
+    await run(20_000)
+    assert.equal(asks(w), 0, 'not without a dial')
+    const o = outcome(w.hi.coord.connectToPeer(LO))
+    await run(500)
+    assert.equal(o.session?.transport.state, 'connected')
+  })
+
+  it('hi was dialling when the offer came: the same', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+    const w = world({ drop: (kind, n) => kind === 'ask' && n === 1 })
+    const o = outcome(w.hi.coord.connectToPeer(LO))
+    await flush()
+    offerTo(w, 'gone')
+    for (let i = 0; i < 12; i++) { await flush(); mock.timers.tick(500) }
+    await flush()
+    assert.equal(asks(w), 2)
+    assert.equal(o.session?.transport.state, 'connected')
+  })
+
+  it('nobody is there: it asks again after 10 s, once for all dials, and not after they are over', async () => {
+    const { w, run } = await stuck({ drop: (kind) => kind === 'ask' })
+    const dials = [outcome(w.hi.coord.connectToPeer(LO, { timeout: 16_000 })), outcome(w.hi.coord.connectToPeer(LO, { timeout: 16_000 }))]
+    await run(14_900)
+    assert.equal(asks(w), 1)
+    await run(1100)
+    assert.equal(asks(w), 2)
+    for (const o of dials) assert.equal(o.error?.code, 'CONNECTION_TIMEOUT')
+    await run(60_000)
+    assert.equal(asks(w), 2)
+  })
+
+  for (const [iceState, iceConnectedMs, after] of [['connected', undefined, 5000], ['connected', 50, 5000], ['completed', 1200, 7200], ['connected', 4000, 10_000], ['disconnected', 4000, 5000]]) {
+    it(`ICE is ${iceState} after ${iceConnectedMs} ms: it asks after ${after} ms`, async () => {
+      const { w, run } = await stuck()
+      w.hi.made[0].getStats = () => ({ iceState, iceConnectedMs })
+      const o = outcome(w.hi.coord.connectToPeer(LO))
+      await run(after - 100)
+      assert.equal(asks(w), 0)
+      await run(600)
+      assert.equal(asks(w), 1)
+      assert.equal(o.session?.transport.state, 'connected')
+    })
+  }
+
+  it('without requestOffer(), or when it cannot send, the dial ends at its timeout as before', async () => {
+    for (const requestOffer of [undefined, () => { throw new Error('SignalingClient not connected') }]) {
+      const { w, run } = await stuck()
+      w.hi.signalingClient.requestOffer = requestOffer
+      const o = outcome(w.hi.coord.connectToPeer(LO, { timeout: 8000 }))
+      await run(8000)
+      assert.equal(o.error?.code, 'CONNECTION_TIMEOUT')
+      mock.timers.reset()
+    }
+  })
+})
