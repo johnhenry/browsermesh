@@ -71,6 +71,8 @@ const MAX_PAUSE_MS = 60_000
 /** The wait after a try that failed: up to this, then up to twice as long, and so on. */
 const RETRY_MS = 1_000
 export const MAX_TRIES = 6
+/** An answer may still come this long after the last page. */
+const SILENCE_MS = 10_000
 /** More than `send()` takes at most. */
 const SEND_WAIT_MS = 60_000
 /** Grants that follow each other are told together. */
@@ -150,20 +152,21 @@ export function decodeTable(text) {
  * @param {(to: string, elements: string[], may: () => boolean, stopped?: Promise<void>) => Promise<{store: string}|false>} opts.sendElements - In pages, while
  *   `may()`. `stopped`: it has asked for them, so it answers pages, until this resolves. `store`: the open store that confirmed them. `false`: it does not answer pages. Rejects with
  *   `code: 'GRANT_LOG_NOT_CONFIRMED'` if they were not taken, with another error if it is not connected.
- * @param {(to: string) => void} opts.onGivenUp
+ * @param {(to: string) => boolean} opts.answersPages - Whether it has ever answered a page.
+ * @param {(to: string, info: {neverAnswered: boolean}) => void} opts.onGivenUp - `neverAnswered`: nothing has ever come back from it.
  * @param {string} opts.store - The id of this one.
  * @param {() => string} opts.newId
  * @param {() => number} opts.random - From 0 to 1.
  */
-export function createAdminSync({ grantLog, adminNodes, sources, send, sendElements, onGivenUp, store, newId, random }) {
+export function createAdminSync({ grantLog, adminNodes, sources, send, sendElements, answersPages, onGivenUp, store, newId, random }) {
   let closed = false
 
   /**
-   * What the other nodes were told. `knows`: whether it knows these messages, `null` until known. `told`: the digest it was told last, and has heard. `connected`: it did so since
+   * What the other nodes were told. `knows`: whether it knows these messages, `null` until known. `told`: the digest it was told last, and has heard. `answered`: any of the new messages has come from it. `silence`: the timer that reports that nothing has, once for each connection. `connected`: it did so since
    * the last round of tries began. `base`: what an earlier release has confirmed, as a `seq` of the log, with its open `store`;
    * `check`: it may be another one now. `wanted`: the transfers to be made, `stopped`: the one among them that is not wanted any more. `tellBy`: when it is told at the latest. `sent`: the bytes that count against its budget, at `sentAt`.
    * @type {Map<string, {knows: boolean|null, acked: boolean, base: number, store: string|undefined, check: boolean, connected: boolean,
-   *   running: boolean, again: boolean, busy: boolean, told: string|null, wake: (() => void)|null, serving: boolean, wanted: Map<string, object>, stopped: string|null, stop: ((id: string) => void)|null, tellBy: number, sent: number, sentAt: number}>}
+   *   running: boolean, again: boolean, busy: boolean, told: string|null, answered: boolean, silence: any, wake: (() => void)|null, serving: boolean, wanted: Map<string, object>, stopped: string|null, stop: ((id: string) => void)|null, tellBy: number, sent: number, sentAt: number}>}
    */
   const others = new Map()
 
@@ -172,7 +175,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     if (!one) {
       one = {
         knows: null, acked: false, base: 0, store: undefined, check: false, connected: false,
-        running: false, again: false, busy: false, told: null, wake: null, serving: false, wanted: new Map(), stopped: null, stop: null, tellBy: Infinity, sent: 0, sentAt: 0,
+        running: false, again: false, busy: false, told: null, answered: false, silence: null, wake: null, serving: false, wanted: new Map(), stopped: null, stop: null, tellBy: Infinity, sent: 0, sentAt: 0,
       }
       others.set(id, one)
     }
@@ -221,6 +224,8 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       if (one.store === undefined) one.base = 0 // it does not say whether its store is the same
       one.check = true
       one.told = null
+      clearTimeout(one.silence)
+      one.silence = null
       one.connected = true
     }
     one.again = true
@@ -230,6 +235,17 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     }
     one.running = true
     run(id, one)
+  }
+
+  const givenUp = (id, one) => onGivenUp(id, { neverAnswered: !one.answered && !answersPages(id) })
+
+  /** It was sent everything and says nothing: an earlier release, or one that has no store open. */
+  function watchSilence(id, one) {
+    if (one.answered || one.silence !== null) return
+    one.silence = setTimeout(() => {
+      if (isAdmin(id) && !one.answered && !answersPages(id)) givenUp(id, one)
+    }, SILENCE_MS)
+    one.silence.unref?.()
   }
 
   async function run(id, one) {
@@ -252,7 +268,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
         if (one.busy && performance.now() - start < MAX_FETCH_MS) tries = Math.min(tries, 1)
         await pause(one, backoff(tries))
       }
-      if (tries === MAX_TRIES && !closed) onGivenUp(id)
+      if (tries === MAX_TRIES && !closed) givenUp(id, one)
     }
     one.running = false
   }
@@ -296,6 +312,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       return false
     }
     const confirmed = await sendElements(id, elements, () => isAdmin(id))
+    if (confirmed === false) watchSilence(id, one)
     const isSame = base === 0 || confirmed?.store === one.store
     one.store = confirmed?.store
     one.base = isSame ? seq : 0 // another store was opened there, which has nothing of what was sent before
@@ -305,6 +322,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   /** Any of the new messages came from it. */
   function heard(one) {
     one.knows = true
+    one.answered = true
     one.acked = true
     one.wake?.()
   }
@@ -334,6 +352,8 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
 
   /** Nothing is in effect in the log yet: who is an admin is not known. What comes is checked by the log. */
   const isNew = () => grantLog.admins().length === 0
+  /** There has never been one either. Only then nodes that are not known are fetched from. */
+  const isEmpty = () => isNew() && !grantLog.hasHadAdmins()
   const isKnown = (id) => (isNew() ? sources() : adminNodes()).has(id)
 
   /** When something new came the last time, fetched or not. */
@@ -354,7 +374,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   function handleHave(from, { digest, store: theirStore, ack, busy }) {
     if (closed) return
     const known = isKnown(from)
-    if (!known && !isNew()) return ack === true ? undefined : answerBusy(from)
+    if (!known && !isEmpty()) return ack === true ? undefined : answerBusy(from)
     if (ack === true) {
       other(from).busy = busy === true
       return heard(other(from))
@@ -445,7 +465,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     while (start(true));
     // What a known one sent is being checked: whether that is anything is known soon.
     const isChecking = () => [...nodes.values()].some(({ node, fetch }) => fetch && isPaused(fetch) && isKnown(node))
-    if (isNew() && quietSince !== null && !isChecking()) {
+    if (isEmpty() && quietSince !== null && !isChecking()) {
       const left = quietSince + UNKNOWN_MS - now
       if (left > 0) wait = Math.min(wait, left)
       else while (start(false));
@@ -484,7 +504,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
         store.notBefore = performance.now() + backoff(store.tries)
         if (store.tries >= MAX_TRIES) {
           store.theirs = null
-          if (isAdmin(node.node)) onGivenUp(node.node)
+          if (isAdmin(node.node)) givenUp(node.node, other(node.node))
         }
       }
     }
@@ -507,7 +527,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       const fetch = { id, store, backwards, start, last: start, since: start, bytes: 0, isSlow: false, checking: null, pages: 0, isFirst: true, empty: 0, hasNew: false, timer: null, settle }
       node.fetch = fetch
       watch(fetch)
-      send(node.node, { want: { id, store: store.id, have: encodeTable(grantLog.table()), ...(backwards ? { backwards } : {}) } }).catch((err) => { reject(err); settle(false) })
+      send(node.node, { want: { id, store: store.id, have: encodeTable(isKnown(node.node) ? grantLog.table() : tableOf([], MIN_PARTS)), ...(backwards ? { backwards } : {}) } }).catch((err) => { reject(err); settle(false) })
     })
   }
 
@@ -639,7 +659,10 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       closed = true
       clearTimeout(nextTimer)
       for (const { fetch } of nodes.values()) fetch?.settle(false)
-      for (const one of others.values()) one.wake?.()
+      for (const one of others.values()) {
+        clearTimeout(one.silence)
+        one.wake?.()
+      }
     },
   }
 }

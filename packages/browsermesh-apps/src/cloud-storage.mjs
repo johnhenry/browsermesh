@@ -264,6 +264,8 @@
  *     `grant-log:revocation-overridden`, see there; `scopes` as in `revoke()`.
  *   - `cloud-storage:revocation-ignored` `{bucket, pubKey, scopes}` --
  *     `grant-log:revocation-ignored`, the same way.
+ *   - `cloud-storage:admin-not-told` `{bucket, to, neverAnswered}` --
+ *     `grant-log:admin-not-told`, see there.
  *
  * `close()` calls the bus's own `closeAll()`, stopping further delivery, the
  * same as `attachService()`'s handle does on `teardown()`.
@@ -618,6 +620,7 @@ export class CloudStorage {
       onReady: (api) => { grantLogApi = api },
       onLog: this.#onLog,
     }))
+    grantLogHandle.on('grant-log:admin-not-told', ({ to, neverAnswered }) => this.#events.emit('cloud-storage:admin-not-told', { bucket, to, neverAnswered }))
     // `onReady` above runs synchronously inside `attach()` (see
     // grant-log.mjs's own doc comment on why it must), so `grantLogApi` is
     // already assigned by the time `attachService()` returns.

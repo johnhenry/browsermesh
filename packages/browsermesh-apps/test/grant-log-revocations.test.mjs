@@ -310,6 +310,30 @@ for (const Store of [CloudStorage, MeshKv]) {
 }
 
 for (const Store of [CloudStorage, MeshKv]) {
+  it(`${Store.name}: an event names an admin that has never answered, once`, { timeout: 90_000 }, async (t) => {
+    const bus = createBus()
+    const { alice } = await stores(t, ['alice'], { Store, bus })
+    const bob = await createPeer('bob')
+    const bobsNode = bus.node(bob) // connected, and no store is open there
+    const told = []
+    alice.store.on(`${Store === MeshKv ? 'mesh-kv' : 'cloud-storage'}:admin-not-told`, (data) => told.push(data))
+    await alice.store.grant(bob.podId, ['read', 'write', 'admin']).catch(() => {})
+    await alice.store.grant('someone', 'read').catch(() => {})
+    await waitFor(() => told.length > 0, 'the event', 40_000)
+    await alice.store.grant('another', 'read').catch(() => {})
+    await sleep(15_000)
+    assert.deepEqual(told, [{ ...(Store === MeshKv ? { storeId: 'photos' } : { bucket: 'photos' }), to: bob.podId, neverAnswered: true }])
+
+    // It gets everything once its store is open.
+    const store = Store === MeshKv
+      ? new MeshKv({ store: 'photos', node: bobsNode, founder: alice.podId })
+      : new CloudStorage({ bucket: 'photos', node: bobsNode, founder: alice.podId, dbName: `revocations-${++db}`, manifestWaitMs: 1000 })
+    t.after(() => store.close())
+    await waitFor(() => store.effectiveGrants().grants.another, 'bob has the log', 20_000)
+  })
+}
+
+for (const Store of [CloudStorage, MeshKv]) {
   it(`${Store.name}: an admin is told when a newer grant arrives that overrides its revocation`, async (t) => {
     const { bus, alice, bob, carol } = await stores(t, ['alice', 'bob', 'carol'], { Store })
     await alice.store.grant(carol.podId, 'admin')
