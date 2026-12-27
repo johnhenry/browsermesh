@@ -63,8 +63,8 @@ describe('WebRTC dials at many timings', () => {
     asBefore(r, about) ?? (!fine(r) && about.both ? 'not connected' : null)
   )))
 
-  // Both dials share one connection, and the second replaces what the first made, here and in 0.36.0.
-  it('dialled twice', { todo: 'https://github.com/johnhenry/browsermesh/issues/697' }, () => run('dialled twice', always))
+  it('dialled twice', () => run('dialled twice', always))
+  it('dialled again when the peer is back, and no server says so', () => run('dialled again', always))
 
   it('0.36.0 does not get there, so the comparison means something', async () => {
     for (const scenario of families.get('reload')) {

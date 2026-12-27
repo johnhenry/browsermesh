@@ -94,6 +94,9 @@ export const OFFER_RETRY_MS = 1000
  */
 export const REPEAT_DELAY_MS = 200
 
+/** How long the connection of a peer's offer, that a dial gave way to, may take before another call for that peer makes a new one. */
+const STALLED_MS = 5000
+
 /** What tells the answer of one RTCPeerConnection from that of another: its DTLS certificate and ICE user name. */
 const answerId = (sdp) => String(sdp).match(/^a=(?:fingerprint|ice-ufrag):.*$/gim)?.join('\n') ?? String(sdp)
 
@@ -276,7 +279,7 @@ export function createWebRTCTransportFactory({
 
   /**
    * Resolve once `conn`'s DataChannel is open (immediately if it already
-   * is), or reject after `timeoutMs`. Shared by the caller-side factory
+   * is), or reject after `timeoutMs` (`null`: whoever waits has a limit of its own). Shared by the caller-side factory
    * (which already awaited this inline) and the callee-side auto-answer
    * path below (which needs the same wait before it can hand back a ready
    * adapter via `onIncomingConnection`).
@@ -285,7 +288,7 @@ export function createWebRTCTransportFactory({
     if (conn.isOpen) return
     if (conn.state === 'closed') throw closedEarly(conn) // before anybody waited: it will not say so again
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = timeoutMs === null ? null : setTimeout(() => {
         reject(new Error('WebRTC DataChannel did not open in time'))
       }, timerMs(timeoutMs))
       conn.onStateChange((state) => {
@@ -484,6 +487,10 @@ export function createWebRTCTransportFactory({
    * Caller-side factory: create an offer, relay it, wait for the answer and
    * for the DataChannel to open, then hand back a MeshTransport.
    *
+   * There is one connection for each peer and `connectionId`, so a second offer would take it from the dial that is under way,
+   * and each dial would take the answer meant for the other (#697). A call that comes meanwhile joins that dial: both get the
+   * same transport. Each keeps its own time limits; the dial goes on until the last one that waits for it has left.
+   *
    * @param {string} endpoint - Remote peer's podId (by convention for 'webrtc').
    * @param {object} [auth]
    * @returns {Promise<import('@johnhenry/browsermesh-transport').WebRTCTransportAdapter>}
@@ -496,15 +503,66 @@ export function createWebRTCTransportFactory({
     const openTimeoutMs = auth?.openTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS
     const connectionId = auth?.connectionId ?? DEFAULT_CONNECTION_ID
 
+    const key = iceKey(remotePodId, connectionId)
+
+    let call = calls.get(key)
+    if (call) {
+      log('webrtc-negotiator:joined-dial', { remotePodId, connectionId })
+      call.joined()
+    } else {
+      call = { waiting: 0, joined: () => {} }
+      call.answered = new Promise((resolve) => { call.isAnswered = resolve })
+      call.ended = new Promise((resolve, reject) => { call.end = reject })
+      call.ended.catch(() => {}) // also when nobody waits any more
+      calls.set(key, call)
+      call.transport = dialPeer(call, remotePodId, connectionId, key)
+      call.transport.catch(() => {}) // each caller hears of it below
+    }
+
+    call.waiting += 1
+    let timer = null
+    let over = false
+    const outOfTime = new Promise((resolve, reject) => {
+      const leave = (error) => {
+        if (call.waiting > 1) { call.waiting -= 1; reject(error); return }
+        if (calls.get(key) === call) calls.delete(key) // a call that comes now begins anew
+        call.end(error)
+      }
+      timer = setTimeout(() => {
+        const why = signaling.refusal
+        leave(new Error(`WebRTC negotiation with ${remotePodId} timed out waiting for an answer${why ? ` (${why.message})` : ''}`, why ? { cause: why } : undefined))
+      }, timerMs(answerTimeoutMs))
+      call.answered.then(() => {
+        if (over) return
+        clearTimeout(timer)
+        timer = setTimeout(() => leave(new Error(`WebRTC DataChannel with ${remotePodId} did not open in time`)), timerMs(openTimeoutMs))
+      })
+    })
+    try {
+      return await Promise.race([call.transport, outOfTime])
+    } finally {
+      over = true
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * The dials under way, for the calls that wait for them.
+   * @type {Map<string, { waiting: number, joined: () => void, answered: Promise<void>, isAnswered: () => void, ended: Promise<never>, end: (error: Error) => void, transport: Promise<object> }>}
+   */
+  const calls = new Map()
+
+  /** One dial. It has no time limit: `call.ended` rejects when the last caller has left. */
+  async function dialPeer(call, remotePodId, connectionId, key) {
     /** Why nothing that is sent now will ever reach the peer, if the signalling transport has given up for good. */
     const givenUp = () => { const refusal = signaling.refusal; return refusal?.final === true ? refusal : null }
-    if (givenUp()) throw givenUp()
+    if (givenUp()) { calls.delete(key); throw givenUp() }
 
-    const conn = await getWiredConnection(remotePodId, connectionId)
+    let conn
+    try { conn = await getWiredConnection(remotePodId, connectionId) } catch (err) { if (calls.get(key) === call) calls.delete(key); throw err }
 
     // From here until the answer is applied this dial is "out": an offer from the same peer that arrives meanwhile is
     // glare (see the standing offer handler), and may make this dial give way.
-    const key = iceKey(remotePodId, connectionId)
     let gaveWay = false
     let giveWay = () => {}
     /** The dial failed with `err`, or because the connection is closed. @returns {Error} What to throw. */
@@ -521,9 +579,12 @@ export function createWebRTCTransportFactory({
     let repeatTimer = null
     let unsent = false
     let gone = false // the peer was not there, since the offer went out
+    let since = Date.now() // when it last went on: an offer or answer, or giving way
+    let joinTimer = null
     /** The offer, and the candidates there are so far. */
     const sendOffer = () => {
       gone = false
+      since = Date.now()
       unsent = signaling.send('webrtc-offer', remotePodId, { ...sentOffer, glare: GLARE_VERSION }, connectionId) === false
       if (!unsent) for (const candidate of dial.candidates) sendCandidate(remotePodId, candidate, connectionId)
     }
@@ -554,7 +615,6 @@ export function createWebRTCTransportFactory({
     })
     const nextAnswer = () => new Promise((resolve) => { onAnswer = (answer) => { answered = true; resolve(answer) } })
 
-    let answerTimer = null
     let failSending = () => {}
     const sendingFailed = new Promise((resolve, reject) => { failSending = reject })
     sendingFailed.catch(() => {}) // also when nobody waits any more
@@ -583,20 +643,28 @@ export function createWebRTCTransportFactory({
       repeatTimer.unref?.()
     })
 
+    // Another call for this peer: whoever makes it may know that the peer is back, where no server says so. If the dial does not get on
+    // for the time that an answer may take, it does what it does when the server says it (see above). If it gave way, there is no offer
+    // to repeat, and a fresh one ends a connection that may only be slow: that waits longer.
+    call.joined = () => {
+      if (joinTimer) return
+      const last = since
+      joinTimer = setTimeout(() => {
+        joinTimer = null
+        if (since !== last || conn.isOpen || !(gaveWay || mayRepeat())) return
+        if (answered && !gaveWay) sendAgain()
+        else offerAnew()
+      }, Math.max(0, (gaveWay ? STALLED_MS : GLARE_RESEND_MS) - (Date.now() - last)))
+      joinTimer.unref?.()
+    }
+
     let opened = null // settles for the whole dial, whatever offer the connection opens on
     try {
-      const unanswered = new Promise((resolve, reject) => {
-        answerTimer = setTimeout(() => {
-          const why = signaling.refusal
-          reject(new Error(`WebRTC negotiation with ${remotePodId} timed out waiting for an answer${why ? ` (${why.message})` : ''}`, why ? { cause: why } : undefined))
-        }, timerMs(answerTimeoutMs))
-      })
-      unanswered.catch(() => {})
       let done = false
       let replace = false
       // The peer's offer came just before this dial: the connection is being made on it, so this dial needs no offer of its own.
       let theirs = false
-      while (!theirs && answering.has(key)) theirs = await Promise.race([answering.get(key).done, unanswered])
+      while (!theirs && answering.has(key)) theirs = await Promise.race([answering.get(key).done, call.ended])
       while (!done) {
         if (!theirs) { dialing.set(key, dial); offering.set(key, dial) }
         answered = false
@@ -604,7 +672,7 @@ export function createWebRTCTransportFactory({
         unsent = false
         dial.candidates = []
         gaveWay = false
-        const gaveWayPromise = new Promise((resolve) => { giveWay = () => { gaveWay = true; resolve('gave-way') } })
+        const gaveWayPromise = new Promise((resolve) => { giveWay = () => { gaveWay = true; since = Date.now(); resolve('gave-way') } })
         if (theirs) giveWay()
         theirs = false
         const answer = nextAnswer()
@@ -625,7 +693,7 @@ export function createWebRTCTransportFactory({
         })
         closed.catch(() => {}) // also after the race
         // The answer to our offer, or the peer's offer taking over: then the connection opens through the answering path.
-        const outcome = gaveWay ? 'gave-way' : await Promise.race([answer.then((sdp) => ({ answer: sdp })), gaveWayPromise, anew, closed, sendingFailed, opened ?? unanswered])
+        const outcome = gaveWay ? 'gave-way' : await Promise.race([answer.then((sdp) => ({ answer: sdp })), gaveWayPromise, anew, closed, sendingFailed, call.ended, ...(opened ? [opened] : [])])
         replace = true
         if (outcome === 'anew' && !gaveWay) continue
         let restarted = new Promise(() => {})
@@ -636,25 +704,24 @@ export function createWebRTCTransportFactory({
           restarted = nextAnswer().then((sdp) => ({ restarted: sdp }))
           try {
             await conn.handleAnswer(outcome.answer)
+            since = Date.now()
           } catch (err) {
             if (!gaveWay) throw err // else the peer's offer replaced the connection this answer was for
           }
         }
         if (dialing.get(key) === dial) dialing.delete(key)
-        clearTimeout(answerTimer)
+        call.isAnswered()
         if (!opened) {
           await adapterFor(conn).catch(() => {}) // listening before the connection can carry a frame (the adapter holds it for the node)
-          opened = waitForOpen(conn, openTimeoutMs).catch((err) => {
-            throw err?.closedEarly ? err : new Error(`WebRTC DataChannel with ${remotePodId} did not open in time`)
-          })
+          opened = Promise.race([waitForOpen(conn, null), call.ended])
           opened.catch(() => {})
         }
-        const next = await Promise.race([opened, restarted])
+        const next = await Promise.race([opened, restarted, anew.then(() => ({ restarted: true }))])
         // The connection may be up in the meantime, or made by a later dial of this side: then there is nothing to do again.
         done = !next?.restarted || conn.isOpen || (offering.get(key) ?? dial) !== dial
         if (done) await opened
         else {
-          used.add(answerId(next.restarted.sdp))
+          if (next.restarted.sdp) used.add(answerId(next.restarted.sdp))
           log('webrtc-negotiator:peer-started-over', { remotePodId, connectionId })
         }
       }
@@ -668,8 +735,9 @@ export function createWebRTCTransportFactory({
       unsubscribeRegistered?.()
       clearInterval(again)
       clearTimeout(repeatTimer)
-      clearTimeout(answerTimer)
+      clearTimeout(joinTimer)
       clearTimeout(resendTimer)
+      if (calls.get(key) === call) calls.delete(key)
       if (dialing.get(key) === dial) dialing.delete(key)
       if (offering.get(key) === dial) offering.delete(key)
     }

@@ -90,6 +90,23 @@ describeIfReal('two peers that dial each other at once', () => {
     await waitFor(() => a.hasActiveSession(b.podId) && b.hasActiveSession(a.podId), WEBRTC_TIMEOUT_MS, 'sessions again')
   })
 
+  it('two calls for the same peer end with one connection, whenever the second comes (#697)', async () => {
+    for (const ms of [0, 5, 20, 60]) {
+      const { a, b } = await pair()
+      let sent = 0
+      b.onIncomingData(() => { sent += 1 })
+      const first = a.connectToPeer(b.podId, { webrtc: b.podId })
+      await new Promise((r) => setTimeout(r, ms))
+      const sessions = await Promise.all([first, a.connectToPeer(b.podId, { webrtc: b.podId })])
+      for (const s of sessions) assert.ok(s.transport, `${ms} ms: a call has a transport`)
+      assert.equal(sessions[0].sessionId, sessions[1].sessionId)
+      assert.equal(a.meshManager.connectionCount, 1)
+      await a.sendTo(b.podId, 'hello')
+      await waitFor(() => sent > 0, WEBRTC_TIMEOUT_MS, 'the message to arrive')
+      assert.equal(sent, 1)
+    }
+  })
+
   it('a dial outlives a reload of the other page, which only listens afterwards (#695)', async () => {
     Object.assign(globalThis, { RTCPeerConnection: ndc.RTCPeerConnection, RTCIceCandidate: ndc.RTCIceCandidate, RTCSessionDescription: ndc.RTCSessionDescription })
     const { createMeshNode } = await import('@johnhenry/browsermesh-apps')

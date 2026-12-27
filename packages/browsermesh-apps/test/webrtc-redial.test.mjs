@@ -12,7 +12,7 @@ import { shareTransport } from '../src/mesh-dht.mjs'
 
 await import('@johnhenry/browsermesh-transport') // the adapter loads it when it first needs it, which the turns below do not wait for
 
-beforeEach(() => mock.timers.enable({ apis: ['setTimeout', 'setInterval'] }))
+beforeEach(() => mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] }))
 afterEach(() => mock.timers.reset())
 
 const turns = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)) }
@@ -253,5 +253,75 @@ describe('a dial while the signalling server does not let this node in', { timeo
     const failed = assert.rejects(v.dial('far'), /timed out waiting for an answer \(the server refused the registration: podId already registered\)/)
     await later(15_000)
     await failed
+  })
+})
+
+describe('two calls for the same peer (#697)', { timeout: 10_000 }, () => {
+  const settled = (promise) => { const s = { is: 'waiting' }; promise.then((v) => { s.is = 'connected'; s.value = v }, (e) => { s.is = e.message }); return s }
+
+  it('the second joins the dial under way, and both get the same transport', async () => {
+    const w = setup()
+    w.page = { name: 'A', connects: false }
+    const calls = [w.dial('far')]
+    calls.push(w.dial('far')) // before the offer
+    await turns()
+    calls.push(w.dial('far')) // after the answer
+    w.page.connects = true
+    w.open()
+    const [first, ...others] = await Promise.all(calls)
+    for (const other of others) assert.equal(other, first)
+    assert.deepEqual(w.sent, ['webrtc-offer offer 1'])
+  })
+
+  it('the one with less time fails alone, whichever came first, and the dial goes on for the other', async () => {
+    for (const limits of [[{ answerTimeoutMs: 3000 }, undefined], [undefined, { answerTimeoutMs: 3000 }]]) {
+      const w = setup()
+      const calls = limits.map((auth) => settled(w.dial('far', auth)))
+      const [short, long] = limits[0] ? calls : [...calls].reverse()
+      await later(3000)
+      assert.match(short.is, /timed out waiting for an answer$/)
+      assert.equal(long.is, 'waiting')
+      w.answer('offer 1', w.page = { name: 'A', connects: true })
+      await turns()
+      assert.equal(long.is, 'connected')
+    }
+  })
+
+  it('the time for the channel is each call\'s own too', async () => {
+    const w = setup()
+    w.page = { name: 'A', connects: false }
+    const long = settled(w.dial('far'))
+    await later(1000)
+    const short = settled(w.dial('far', { openTimeoutMs: 2000 }))
+    await later(2500)
+    assert.match(short.is, /did not open in time$/)
+    assert.equal(long.is, 'waiting')
+    w.page.connects = true
+    w.open()
+    await turns()
+    assert.equal(long.is, 'connected')
+  })
+
+  it('the dial ends with the last call, and the next call begins anew', async () => {
+    const w = setup()
+    const calls = [settled(w.dial('far', { answerTimeoutMs: 2000 })), settled(w.dial('far', { answerTimeoutMs: 3000 }))]
+    await later(3000)
+    for (const call of calls) assert.match(call.is, /timed out waiting for an answer$/)
+    await later(5000)
+    assert.equal(w.offers, 1)
+    w.page = { name: 'A', connects: true }
+    assert.equal((await w.dial('far')).state, 'connected')
+    assert.equal(w.offers, 2)
+  })
+
+  it('a second call when the peer is back makes a fresh offer, also where no server says that it is', async () => {
+    const w = setup()
+    const first = settled(w.dial('far'))
+    await later(4000)
+    w.page = { name: 'A', connects: true }
+    const second = settled(w.dial('far'))
+    await later(500)
+    assert.deepEqual([first.is, second.is], ['connected', 'connected'])
+    assert.deepEqual(w.sent, ['webrtc-offer offer 1', 'webrtc-offer offer 2'])
   })
 })

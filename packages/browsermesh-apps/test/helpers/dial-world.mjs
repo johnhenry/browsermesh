@@ -201,6 +201,7 @@ class Server {
     }, null)
   }
   #say(podId, what) {
+    if (this.world.silent) return
     for (const other of this.#there.values()) if (other.podId !== podId) this.#down(other, () => { for (const cb of [...other[what]]) cb(podId) }, what)
   }
   #left(node) {
@@ -217,7 +218,7 @@ class Server {
     const ms = node.latency + (candidate ? this.world.candidatesLate : 0) + (this.world.delay?.(message.type, 'up', node) ?? 0)
     this.#travel(`up ${node.id}${candidate && this.world.candidatesLate ? ' candidates' : ''}`, ms, () => {
       const to = this.#there.get(message.to)
-      if (!to) this.#down(node, () => { for (const cb of [...node.absent]) cb(message.to) }, 'absent')
+      if (!to && !this.world.silent) this.#down(node, () => { for (const cb of [...node.absent]) cb(message.to) }, 'absent')
       const copies = this.world.copies?.(message.type, node) ?? 1
       for (let i = 0; i < copies; i += 1) if (to) this.#down(to, () => {
         to.log(`gets ${message.type}`)
@@ -300,16 +301,17 @@ const names = ['lower', 'higher']
  * @param {Array<[number, string, string, any?]>} s.events - `[when, what, who, value]`: `dial`, `reload` (gone; back after `value` ms), `start`, `busy` (for `value` ms), `register` (lost the server; back after `value` ms)
  * @param {number} [s.pairMs] - From having all that is needed to connected
  * @param {number} [s.openMs] - From there to the channels being open
+ * @param {boolean} [s.silent] - The server does not say who comes and goes
  * @param {number} [s.seed] - For how long each step of the stack takes
  * @param {{ lower: string, higher: string }} versions - `'new'` or `'old'`, for each node
  * @returns {Promise<object>} What came of it.
  */
-export async function runScenario({ events, latency = 50, candidatesLate = 0, pairMs = 30, openMs = 20, seed = 1, absent = [], delay, copies, until = 40_000 }, versions) {
+export async function runScenario({ events, latency = 50, candidatesLate = 0, pairMs = 30, openMs = 20, seed = 1, silent = false, absent = [], delay, copies, until = 40_000 }, versions) {
   clock = new Clock()
   random = generator(seed)
   const lower = podIdentity('one')
   const world = {
-    shared: 0, pcs: [], lives: [], dials: [], collided: [], log: [], sent: [], candidatesLate, pairMs, openMs, delay, copies,
+    silent, shared: 0, pcs: [], lives: [], dials: [], collided: [], log: [], sent: [], candidatesLate, pairMs, openMs, delay, copies,
     latency: typeof latency === 'number' ? { lower: latency, higher: latency } : latency,
     ids: { lower, higher: podIdentity('two', false, lower.podId) },
     now: {},
