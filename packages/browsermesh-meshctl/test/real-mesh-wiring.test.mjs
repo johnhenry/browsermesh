@@ -255,6 +255,15 @@ describe('real-mesh wiring (fake signaling transport)', () => {
     })
   })
 
+  it('an error of the WebSocket constructor names the server, too: its code is a number', async () => {
+    const { cliIdentity, cleanup } = await buildTestIdentity()
+    cleanups.push(cleanup)
+    const WebSocketCtor = function WebSocketCtor() { throw new DOMException('the address is refused', 'SyntaxError') }
+    await assert.rejects(createRealMeshSession({ cliIdentity, signalingUrl: 'ws://signal.test/?token=secret', WebSocketCtor, timeoutMs: 1000 }), {
+      code: 'ECONNECT', message: 'could not connect to the signalling server at signal.test: the address is refused',
+    })
+  })
+
   it('createRealMeshSession() without --signaling throws a usage error', async () => {
     const { cliIdentity, cleanup } = await buildTestIdentity()
     cleanups.push(cleanup)

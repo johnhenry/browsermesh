@@ -85,7 +85,8 @@ async function openServer(channel, what, url, timeoutMs, waitMs = 0) {
       timer = setTimeout(() => reject(Object.assign(new Error(`the ${what} at ${host} did not answer within ${ms} ms`), { code: 'ETIMEDOUT' })), ms)
     })])
   } catch (cause) {
-    if (cause?.code) throw cause // a refusal by the server, or the timeout: it says what happened
+    // A DOMException has a number for a code.
+    if (typeof cause?.code === 'string') throw cause // a refusal by the server, or the timeout: it says what happened
     throw Object.assign(new Error(`could not connect to the ${what} at ${host}: ${cause?.message || cause}`, { cause }), { code: 'ECONNECT' })
   } finally {
     clearTimeout(timer)

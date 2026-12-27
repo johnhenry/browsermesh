@@ -249,5 +249,20 @@ describe('--wsh-relay: a sealed link through a relay', () => {
     assert.equal(JSON.parse(r.stderr).error.code, 'EUSAGE')
     r = await runCli(['hosts', '--wsh-relay', 'ftp://relay.invalid/', '--host', 'x', '--identity', identityPath, '--quiet'])
     assert.equal(r.code, 2)
+    for (const option of ['--wsh-relay', '--signaling', '--relay']) {
+      const first = option === '--relay' ? ['--signaling', 'ws://signal.invalid/'] : []
+      for (const [url, said] of [
+        ['ftp://me:secret@server.invalid:7/secret?token=secret#secret', '(got ftp://server.invalid:7)'],
+        ['wss://me:secret@server.invalid/secret?token=secret#secret', 'without a # part (got one for wss://server.invalid)'],
+        ['wss://server.invalid/#', 'without a # part'],
+        ['secret', '(this is not a URL)'],
+      ]) {
+        r = await runCli(['hosts', ...first, option, url, '--host', 'x', '--identity', identityPath, '--quiet'])
+        const { error } = JSON.parse(r.stderr)
+        assert.deepEqual([r.code, error.code], [2, 'EUSAGE'], url)
+        assert.ok(error.message.startsWith(`${option} needs a `) && error.message.includes(said), error.message)
+        assert.doesNotMatch(r.stderr + r.stdout, /secret/)
+      }
+    }
   })
 })

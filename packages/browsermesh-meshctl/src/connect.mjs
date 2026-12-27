@@ -64,6 +64,8 @@ export async function connect({ flags, cliIdentity, timeoutMs, onLog, WebSocketC
   }
 
   const relayUrl = typeof flags.relay === 'string' ? flags.relay : undefined
+  if (signalingUrl !== undefined) checkServerUrl('--signaling', signalingUrl, 'signalling server')
+  if (relayUrl !== undefined) checkServerUrl('--relay', relayUrl, 'relay')
   const { createRealMeshSession } = await loadRealMesh()
   return createRealMeshSession({
     cliIdentity, signalingUrl, relayUrl, wshRelays, timeoutMs, onLog, WebSocketCtor,
@@ -87,6 +89,21 @@ async function loadRealMesh() {
 }
 
 /**
+ * Refuse a server address that cannot work, before anything connects. The message has only its scheme and host.
+ * @param {string} option
+ * @param {*} value
+ * @param {string} what
+ */
+function checkServerUrl(option, value, what) {
+  let url = null
+  try { url = typeof value === 'string' ? new URL(value) : null } catch { /* reported below */ }
+  if (!url) throw new UsageError(`${option} needs a ${what} URL (this is not a URL)`)
+  const shown = `${url.protocol}//${url.host}`
+  if (!/^(wss?|https?):$/.test(url.protocol)) throw new UsageError(`${option} needs a ws(s):// or http(s):// ${what} URL (got ${shown})`)
+  if (url.href.includes('#')) throw new UsageError(`${option} needs a ${what} URL without a # part (got one for ${shown})`)
+}
+
+/**
  * `--wsh-relay` (repeatable) as a list of validated URLs.
  * @param {*} value
  * @returns {string[]}
@@ -94,12 +111,6 @@ async function loadRealMesh() {
 function wshRelayUrls(value) {
   if (value === undefined) return []
   const list = Array.isArray(value) ? value : [value]
-  for (const url of list) {
-    let parsed = null
-    try { parsed = typeof url === 'string' ? new URL(url) : null } catch { /* reported below */ }
-    if (!parsed || !/^(wss?|https?):$/.test(parsed.protocol)) {
-      throw new UsageError(`--wsh-relay needs a ws(s):// or http(s):// pipe relay URL (got ${JSON.stringify(url)})`)
-    }
-  }
+  for (const url of list) checkServerUrl('--wsh-relay', url, 'pipe relay')
   return list
 }
