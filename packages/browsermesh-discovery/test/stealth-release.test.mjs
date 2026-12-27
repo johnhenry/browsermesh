@@ -263,3 +263,20 @@ describe('mixed swarm: the release round next to shares dealt up front', () => {
     assert.deepEqual(secret, w.dealt.secret)
   })
 })
+
+describe('a browser that refuses some keys', () => {
+  it('makes a request for a share', async (t) => {
+    let asked = 0
+    const generateKey = crypto.subtle.generateKey
+    t.mock.method(crypto.subtle, 'generateKey', function (...args) {
+      asked += 1
+      return asked % 5 === 0 ? generateKey.apply(this, args) : Promise.reject(new DOMException('refused', 'OperationError'))
+    })
+    const identity = { sign: async () => new Uint8Array(64), rawPublicKey: async () => new Uint8Array(32) }
+    const { request } = await createReleaseRequest({ identity, holder: 'h', agentId: 'a', groupId: 'g' })
+    assert.equal(asked, 5)
+    assert.ok(request.eph)
+    assert.equal((await createReleaseResponse({ request, share: {}, identity, holder: 'h' })).type, 'released')
+    assert.equal(asked, 10)
+  })
+})

@@ -14,6 +14,7 @@
  */
 
 import { padTo, unpad } from '@johnhenry/browsermesh-primitives'
+import { generateKeyPair, isRefusedKey } from './internal/generate-key-pair.mjs'
 
 // ---------------------------------------------------------------------------
 // Wire constants
@@ -60,7 +61,8 @@ let _x25519Probe = null
 
 /**
  * Probe for real X25519 support by asking WebCrypto to generate a key.
- * Resolves true or false; never throws. The result is cached.
+ * Resolves true or false; never throws. The result is cached, but not a false
+ * after the browser only refused to make the keys (`OperationError`, five times).
  *
  * @returns {Promise<boolean>}
  */
@@ -72,14 +74,16 @@ export function probeX25519Support() {
       return false
     }
     try {
-      await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits'])
+      await generateKeyPair({ name: 'X25519' }, false, ['deriveBits'])
       return true
-    } catch {
-      return false
+    } catch (err) {
+      return isRefusedKey(err) ? null : false
     }
   })().then((ok) => {
     _x25519Supported = ok
-    return ok
+    // Only refused keys: that says nothing about the browser, so the next call asks again.
+    if (ok === null) _x25519Probe = null
+    return ok === true
   })
   return _x25519Probe
 }
@@ -114,7 +118,7 @@ function b64ToBytes(b64) {
  * @returns {Promise<CryptoKeyPair>}
  */
 export async function generateEncryptionKeyPair() {
-  return crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveKey', 'deriveBits'])
+  return generateKeyPair({ name: 'X25519' }, true, ['deriveKey', 'deriveBits'])
 }
 
 /**

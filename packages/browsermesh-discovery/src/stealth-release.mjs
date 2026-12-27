@@ -13,6 +13,7 @@
 import { StealthError } from './stealth.mjs'
 import { verifyStealthShare, reconstructStealthSecret } from './stealth-threshold.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
+import { generateKeyPair } from './internal/generate-key-pair.mjs'
 
 const MAX_V = 1
 const REQUEST_DOMAIN = 'browsermesh-stealth-release/1'
@@ -95,7 +96,7 @@ export async function createReleaseRequest({ identity, holder, holderKey, agentI
   if (!identity || typeof identity.sign !== 'function' || typeof identity.rawPublicKey !== 'function') throw bad('identity (sign, rawPublicKey) is required')
   if (typeof holder !== 'string' || holder === '') throw bad('holder must be a non-empty string')
   if (!Number.isSafeInteger(minEpoch) || minEpoch < 0) throw bad('minEpoch must be a non-negative integer')
-  const pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits'])
+  const pair = await generateKeyPair({ name: 'X25519' }, true, ['deriveBits'])
   const request = {
     v: MAX_V, type: 'release', tag: await stealthReleaseTag({ groupId, agentId }), holder,
     requester: toB64(new Uint8Array(await identity.rawPublicKey())),
@@ -133,7 +134,7 @@ export async function createReleaseRequest({ identity, holder, holderKey, agentI
  */
 export async function createReleaseResponse({ request, share, identity, holder }) {
   const id = toB64(await sha256(requestSigningBytes(request)))
-  const pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits'])
+  const pair = await generateKeyPair({ name: 'X25519' }, true, ['deriveBits'])
   const epk = toB64(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)))
   const theirs = await crypto.subtle.importKey('raw', fromB64(request.eph), { name: 'X25519' }, false, [])
   const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'X25519', public: theirs }, pair.privateKey, 256))

@@ -583,6 +583,23 @@ function stubGlobalCrypto(replacement) {
   return () => Object.defineProperty(globalThis, 'crypto', original)
 }
 
+/** WebCrypto that refuses the first `refused` keys with an error of this name. */
+function refusing(refused, name = 'OperationError') {
+  const fake = { asked: 0 }
+  const subtle = new Proxy(crypto.subtle, {
+    get(target, key) {
+      if (key !== 'generateKey') return target[key].bind(target)
+      return async (...args) => {
+        fake.asked += 1
+        if (fake.asked <= refused) throw new DOMException('refused', name)
+        return target.generateKey(...args)
+      }
+    },
+  })
+  fake.restore = stubGlobalCrypto({ subtle, getRandomValues: crypto.getRandomValues.bind(crypto) })
+  return fake
+}
+
 describe('supportsX25519 / probeX25519Support', () => {
   it('probe returns true in Node (WebCrypto X25519 support)', async () => {
     _resetX25519Probe()
@@ -627,6 +644,42 @@ describe('supportsX25519 / probeX25519Support', () => {
     const b = probeX25519Support()
     assert.equal(a, b, 'the in-flight probe should be shared, not re-run')
     await a
+  })
+
+  it('tries again when a key is refused', async (t) => {
+    _resetX25519Probe()
+    const fake = refusing(4)
+    t.after(() => { fake.restore(); _resetX25519Probe() })
+    assert.equal(await probeX25519Support(), true)
+    assert.equal(supportsX25519(), true)
+    assert.equal(fake.asked, 5)
+  })
+
+  it('does not keep a false that comes only from refused keys', async (t) => {
+    _resetX25519Probe()
+    const fake = refusing(5)
+    t.after(() => { fake.restore(); _resetX25519Probe() })
+    assert.equal(await probeX25519Support(), false)
+    assert.equal(fake.asked, 5)
+    assert.equal(await probeX25519Support(), true)
+    assert.equal(supportsX25519(), true)
+  })
+
+  it('asks once when the algorithm is not supported, and keeps the answer', async (t) => {
+    _resetX25519Probe()
+    const fake = refusing(1, 'NotSupportedError')
+    t.after(() => { fake.restore(); _resetX25519Probe() })
+    assert.equal(await probeX25519Support(), false)
+    assert.equal(await probeX25519Support(), false)
+    assert.equal(supportsX25519(), false)
+    assert.equal(fake.asked, 1)
+  })
+
+  it('generateEncryptionKeyPair tries again when a key is refused', async (t) => {
+    const fake = refusing(4)
+    t.after(() => fake.restore())
+    assert.equal((await generateEncryptionKeyPair()).publicKey.algorithm.name, 'X25519')
+    assert.equal(fake.asked, 5)
   })
 })
 
