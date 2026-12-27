@@ -213,8 +213,8 @@ export class WshServices {
     const relays = opts.relays === undefined ? [] : Array.isArray(opts.relays) ? opts.relays : [opts.relays];
     for (const r of relays) {
       let u;
-      try { u = new URL(r); } catch { throw new TypeError(`relay is not a URL: ${r}`); }
-      if (!/^(wss?|https?):$/.test(u.protocol)) throw new TypeError(`relay must be a ws(s) or http(s) URL: ${r}`);
+      try { u = new URL(r); } catch { throw new TypeError('relay is not a URL'); }
+      if (!/^(wss?|https?):$/.test(u.protocol)) throw new TypeError(`relay must be a ws(s) or http(s) URL (got ${u.protocol}//${u.host})`);
     }
     this.#relays = relays;
     this.#WebSocketCtor = opts.WebSocket ?? globalThis.WebSocket ?? null;
