@@ -1806,6 +1806,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           log('grant-log-service:merge-error', { from: fromPubKey, resource, error: err?.message || String(err) })
           if (knownPeers().has(fromPubKey)) answer(fromPubKey, page, false)
         }).then(() => {
+          if (page !== null) admins.checked(fromPubKey)
           const own = merging.get(fromPubKey)
           own.delete(merge)
           if (own.size === 0) merging.delete(fromPubKey)
@@ -1908,11 +1909,13 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
        * @param {number} [since] - See `GrantLog.outgoing()`.
        * @param {object} [opts]
        * @param {string[]} [opts.elements] - Send these: a part of the log, which says nothing about the revocations that the peer has.
+       * @param {Promise<void>} [opts.stopped] - The peer has asked for them: it answers pages, though it may take long to check one. It resolves when the peer does not want them any more.
        * @param {() => boolean} [opts.may] - Asked before each page: `false` ends the transfer with an error, `code: 'GRANT_LOG_NO_ACCESS'`.
        * @returns {Promise<{store: string}|false>} The transfer, if the peer has confirmed that it has all pages; `false` if it does not answer.
        */
-      async function sendPages(pubKey, since, { elements, may } = {}) {
+      async function sendPages(pubKey, since, { elements, may, stopped } = {}) {
         const peer = peerFor(pubKey)
+        if (stopped) peer.answers = true
         const speaksFor = await grantLog.speaksFor()
         const id = randomRequestId()
         const pages = elements ? paginate(elements) : pagesFor(since)
@@ -1926,7 +1929,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
           const key = `${id}/${i}`
           const answered = new Promise((resolve) => {
             const start = Date.now()
-            let timer = setTimeout(late, peer.answers === null ? FIRST_ANSWER_MS : peer.answers ? ANSWER_MS : NO_ANSWER_MS)
+            let timer = setTimeout(late, stopped ? MAX_ANSWER_MS : peer.answers === null ? FIRST_ANSWER_MS : peer.answers ? ANSWER_MS : NO_ANSWER_MS)
             // While it answers other pages it is only busy, for example with those of other stores of this pod.
             function late() {
               const end = Math.min(Math.max(start, peer.answeredAt) + ANSWER_MS, start + MAX_ANSWER_MS)
@@ -1939,6 +1942,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
               resolve(answer)
             }
             peer.waiting.set(key, done)
+            stopped?.then(() => done(null))
           })
           const message = { resource, orSet: { elements: some.map(asElement), tombstones: [] }, page: { id, i, n: pages.length } }
           if (speaksFor.length > 0) message.speaksFor = speaksFor
@@ -2136,7 +2140,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         adminNodes,
         sources: whomToAsk,
         send: (to, message) => sendWithin(to, { resource, ...message }),
-        sendElements: (to, elements, may) => sendPages(to, undefined, { elements, may }),
+        sendElements: (to, elements, may, stopped) => sendPages(to, undefined, { elements, may, stopped }),
         onGivenUp: (to) => {
           log('grant-log-service:admin-not-told', { to, resource })
           ctx.emit('grant-log:admin-not-told', { resource, to })
@@ -2193,12 +2197,12 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
       function handleAsk(pubKey, { compares }) {
         if (closed || !grantLog.tellsOthers() || !knownPeers().has(pubKey)) return
         const peer = peerFor(pubKey)
+        startOver(peer) // now: what it asks for from here on is for the store that is open there
         if (peer.askTimer) return
         peer.askTimer = setTimeout(() => {
           peer.askTimer = null
           peer.askedAt = Date.now()
           if (closed) return
-          startOver(peer)
           if (compares === true && adminNodes().has(pubKey)) {
             tell(pubKey)
             admins.tell(pubKey, { connected: true })

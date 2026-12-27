@@ -17,7 +17,8 @@
  * is asked in any case: the first may be no admin any more. Of two that each
  * lack something, the one with fewer records fetches first.
  * Each node has one fetch at a time, and the one that had its turn longest ago
- * is next. When what is fetched has come from another node, the rest is not
+ * is next. The time that this node needs to check a page is not the other one's:
+ * it does not make a fetch slow. When what is fetched has come from another node, the rest is not
  * wanted any more: `{want: {id, stop: true}}`.
  *
  * A log that was just opened does not show who is an admin. It fetches from the
@@ -57,6 +58,8 @@ const TURN_MS = 5_000
 const NEW_MS = 1_500
 const MIN_TURN_BYTES = 64 * 1024
 const MAX_TURN_MS = 30_000
+/** After this many pages in a row without anything new, the time to check them counts too. */
+const MAX_EMPTY_PAGES = 2
 /** One that has fewer records fetches first, and then says so if it has something that others lack. If it does not, it is asked after this time. */
 const FEWER_MS = 30_000
 /** A log that was just opened tries nodes that are not known when nothing has come for this long. As many are remembered. */
@@ -144,8 +147,8 @@ export function decodeTable(text) {
  * @param {() => Set<string>} opts.sources - The nodes to fetch from first while the log does not show its admins.
  * @param {(to: string, message: object) => Promise<void>} opts.send - Rejects if `to` is not connected, and with
  *   `code: 'GRANT_LOG_NOT_CONFIRMED'` if the message does not go out in time.
- * @param {(to: string, elements: string[], may: () => boolean) => Promise<{store: string}|false>} opts.sendElements - In pages, while
- *   `may()`. `store`: the open store that confirmed them. `false`: it does not answer pages. Rejects with
+ * @param {(to: string, elements: string[], may: () => boolean, stopped?: Promise<void>) => Promise<{store: string}|false>} opts.sendElements - In pages, while
+ *   `may()`. `stopped`: it has asked for them, so it answers pages, until this resolves. `store`: the open store that confirmed them. `false`: it does not answer pages. Rejects with
  *   `code: 'GRANT_LOG_NOT_CONFIRMED'` if they were not taken, with another error if it is not connected.
  * @param {(to: string) => void} opts.onGivenUp
  * @param {string} opts.store - The id of this one.
@@ -160,7 +163,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
    * the last round of tries began. `base`: what an earlier release has confirmed, as a `seq` of the log, with its open `store`;
    * `check`: it may be another one now. `wanted`: the transfers to be made, `stopped`: the one among them that is not wanted any more. `tellBy`: when it is told at the latest. `sent`: the bytes that count against its budget, at `sentAt`.
    * @type {Map<string, {knows: boolean|null, acked: boolean, base: number, store: string|undefined, check: boolean, connected: boolean,
-   *   running: boolean, again: boolean, busy: boolean, told: string|null, wake: (() => void)|null, serving: boolean, wanted: Map<string, object>, stopped: string|null, tellBy: number, sent: number, sentAt: number}>}
+   *   running: boolean, again: boolean, busy: boolean, told: string|null, wake: (() => void)|null, serving: boolean, wanted: Map<string, object>, stopped: string|null, stop: ((id: string) => void)|null, tellBy: number, sent: number, sentAt: number}>}
    */
   const others = new Map()
 
@@ -169,7 +172,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     if (!one) {
       one = {
         knows: null, acked: false, base: 0, store: undefined, check: false, connected: false,
-        running: false, again: false, busy: false, told: null, wake: null, serving: false, wanted: new Map(), stopped: null, tellBy: Infinity, sent: 0, sentAt: 0,
+        running: false, again: false, busy: false, told: null, wake: null, serving: false, wanted: new Map(), stopped: null, stop: null, tellBy: Infinity, sent: 0, sentAt: 0,
       }
       others.set(id, one)
     }
@@ -312,8 +315,9 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
    * The nodes to fetch from. `turn`: when it had its last one. `notBefore`: it has to wait until then. `fetch`: the one that is under way. `answered`: when its last `have` was.
    * In `stores`, `theirs` is the digest that the store told last, `fetched` the last one of which everything was fetched.
    * @typedef {{id: string, theirs: string|null, fetched: string|null, tries: number, notBefore: number}} Store
-   * `start`: of the fetch, `last`: when something new came, `bytes`: how much since `since`.
-   * @typedef {{id: string, store: Store, backwards: boolean, start: number, last: number, since: number, bytes: number, isSlow: boolean,
+   * `start`: of the fetch, `last`: when something new came, `bytes`: how much since `since`. `checking`: since when a page from there is
+   * being checked, `null` if none is, `pages`: how many; `last` and `since` stand still meanwhile. `empty`: pages in a row that had nothing new, `hasNew`: whether the last one has.
+   * @typedef {{id: string, store: Store, backwards: boolean, start: number, last: number, since: number, bytes: number, isSlow: boolean, checking: number|null, pages: number, empty: number, hasNew: boolean,
    *   timer: any, settle: (ok: boolean, stop?: boolean) => void}} Fetch
    * @type {Map<string, {node: string, stores: Map<string, Store>, turn: number, fruitless: number, notBefore: number, fetch: Fetch|null, answered: number}>}
    */
@@ -439,7 +443,9 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       return true
     }
     while (start(true));
-    if (isNew() && quietSince !== null) {
+    // What a known one sent is being checked: whether that is anything is known soon.
+    const isChecking = () => [...nodes.values()].some(({ node, fetch }) => fetch && isPaused(fetch) && isKnown(node))
+    if (isNew() && quietSince !== null && !isChecking()) {
       const left = quietSince + UNKNOWN_MS - now
       if (left > 0) wait = Math.min(wait, left)
       else while (start(false));
@@ -498,27 +504,31 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
         resolve(ok)
       }
       /** @type {Fetch} */
-      const fetch = { id, store, backwards, start, last: start, since: start, bytes: 0, isSlow: false, timer: null, settle }
+      const fetch = { id, store, backwards, start, last: start, since: start, bytes: 0, isSlow: false, checking: null, pages: 0, empty: 0, hasNew: false, timer: null, settle }
       node.fetch = fetch
       watch(fetch)
       send(node.node, { want: { id, store: store.id, have: encodeTable(grantLog.table()), ...(backwards ? { backwards } : {}) } }).catch((err) => { reject(err); settle(false) })
     })
   }
 
+  /** Whether it waits for this node, which is checking what came. */
+  const isPaused = ({ checking, empty }) => checking !== null && empty < MAX_EMPTY_PAGES
+
   /** Look whether something new comes, now and when that can change. */
   function watch(fetch) {
     clearTimeout(fetch.timer)
     const now = performance.now()
-    if (now - fetch.last >= IDLE_MS || now - fetch.start >= MAX_FETCH_MS) return fetch.settle(false, true)
+    const at = isPaused(fetch) ? fetch.checking : now
+    if (at - fetch.last >= IDLE_MS || now - fetch.start >= MAX_FETCH_MS) return fetch.settle(false, true)
     const wasSlow = fetch.isSlow
-    if (now - fetch.since >= TURN_MS) {
+    if (at - fetch.since >= TURN_MS) {
       fetch.isSlow = fetch.bytes < MIN_TURN_BYTES
-      fetch.since = now
+      fetch.since = at
       fetch.bytes = 0
     }
     const slowAt = fetch.last + (fetch.last === fetch.start ? FIRST_MS : SLOW_MS)
-    if (now >= slowAt || now - fetch.start >= MAX_TURN_MS) fetch.isSlow = true
-    const next = [slowAt, fetch.since + TURN_MS, fetch.start + MAX_TURN_MS, fetch.last + IDLE_MS, fetch.start + MAX_FETCH_MS].filter((at) => at > now)
+    if (at >= slowAt || now - fetch.start >= MAX_TURN_MS) fetch.isSlow = true
+    const next = [fetch.start + MAX_TURN_MS, fetch.start + MAX_FETCH_MS, ...(at === now ? [slowAt, fetch.since + TURN_MS, fetch.last + IDLE_MS] : [])].filter((time) => time > now)
     fetch.timer = setTimeout(watch, Math.min(...next) - now + 1, fetch)
     fetch.timer.unref?.()
     if (fetch.isSlow && !wasSlow) queueMicrotask(fetchNext)
@@ -537,6 +547,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     heard(one)
     if (stop === true) {
       if (!one.wanted.delete(newest)) one.stopped = newest
+      one.stop?.(newest)
       return
     }
     if (one.wanted.size < MAX_WANTED) one.wanted.set(newest, { have: theirs, backwards: backwards === true })
@@ -546,7 +557,8 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       const [[id, { have, backwards: isBackwards }]] = one.wanted
       one.wanted.delete(id)
       const table = decodeTable(have)
-      const ok = table !== null && await serve(from, one, table, { isBackwards, may: () => isAdmin(from) && one.stopped !== id }).catch(() => false) // it asks again
+      const stopped = new Promise((resolve) => { one.stop = (which) => { if (which === id) resolve() } })
+      const ok = table !== null && await serve(from, one, table, { isBackwards, may: () => isAdmin(from) && one.stopped !== id, stopped }).catch(() => false) // it asks again
       if (one.stopped === id) continue
       if (!ok) await sleep(REFUSE_MS)
       if (isAdmin(from)) await send(from, { gave: { id, ok } }).catch(() => {})
@@ -556,7 +568,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   }
 
   /** @returns {Promise<boolean>} Whether it has got everything. */
-  async function serve(to, one, table, { isBackwards, may }) {
+  async function serve(to, one, table, { isBackwards, may, stopped }) {
     for (const elements of grantLog.lackedBy(table, { backwards: isBackwards })) {
       const missing = missingBudget(one, elements)
       if (missing > MAX_BUDGET_WAIT_MS) return false
@@ -564,7 +576,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
         await sleep(missing + 1)
         if (missingBudget(one, elements) > 0) return false
       }
-      if (!may() || await sendElements(to, elements, may) === false) return false
+      if (!may() || await sendElements(to, elements, may, stopped) === false) return false
     }
     return true
   }
@@ -583,6 +595,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       if (!fetch) return
       const now = performance.now()
       if (isNew() && quietSince !== null) quietSince = now
+      fetch.hasNew = true
       fetch.last = now
       fetch.bytes += bytes
       if (now - fetch.start < MAX_TURN_MS && fetch.bytes >= MIN_TURN_BYTES) fetch.isSlow = false
@@ -590,10 +603,25 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     },
     /** A page came from `from`. What it is about to send in any case is not fetched too. */
     pageCame(from) {
-      if (closed || !isKnown(from) || barren.has(from) || nodes.get(from)?.fetch) return
       const now = performance.now()
+      const fetch = nodes.get(from)?.fetch
+      if (fetch && fetch.pages++ === 0) Object.assign(fetch, { checking: now, hasNew: false })
+      if (closed || !isKnown(from) || barren.has(from) || fetch) return
       if (arriving?.from === from) arriving.last = now
       else arriving = { from, since: now, last: now, hasNew: false }
+    },
+    /** The page that came from `from` was checked, and merged or refused. */
+    checked(from) {
+      const fetch = nodes.get(from)?.fetch
+      if (!fetch || fetch.checking === null) return
+      const now = performance.now()
+      if (isPaused(fetch)) for (const key of ['last', 'since']) fetch[key] = Math.min(now, fetch[key] + now - fetch.checking)
+      fetch.pages -= 1
+      fetch.checking = fetch.pages > 0 ? now : null
+      fetch.empty = fetch.hasNew ? 0 : fetch.empty + 1
+      fetch.hasNew = false
+      watch(fetch)
+      if (!closed && isNew()) fetchNext()
     },
     /** A page was merged, or a log without pages: then it `isLast` too. */
     merged(from, isLast) {

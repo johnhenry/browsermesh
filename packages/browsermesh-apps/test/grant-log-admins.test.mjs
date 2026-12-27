@@ -239,6 +239,21 @@ describe('many admins', { concurrency: true }, () => {
     assert.ok(links.bytes < 4 * logBytes, `${links.bytes} bytes, the log has ${logBytes}`)
   })
 
+  it('also when it takes long to check what it gets', { timeout: 120_000 }, async (t) => {
+    const { links, admins, logBytes } = await createAdmins(t, 8, { records: 600 })
+    const again = admins[7]
+    await again.handle.teardown()
+    const { wallet } = again.node
+    const verify = wallet.verify.bind(wallet)
+    wallet.verify = async (...args) => { await sleep(16); return verify(...args) } // some 6 s for the first page
+    links.bytes = 0
+    again.open()
+    for (const { podId } of admins.slice(0, 7)) { links.disconnect(podId, again.podId); links.connect(podId, again.podId) }
+    await waitFor(() => knows('someone', 'extra-599')(again), 'it has the log', 100_000)
+    await sleep(1500)
+    assert.ok(links.bytes < 2.5 * logBytes, `${links.bytes} bytes, the log has ${logBytes}`)
+  })
+
   it('what is over the limit of one transfer comes in several', { timeout: 120_000 }, async (t) => {
     const { links, admins: [alice, bob] } = await createAdmins(t, 2)
     links.disconnect(alice.podId, bob.podId)
