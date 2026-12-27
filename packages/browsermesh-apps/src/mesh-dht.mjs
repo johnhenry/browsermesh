@@ -108,6 +108,7 @@ export function shareTransport(rawTransport) {
     })
   }
   return {
+    get refusal() { return rawTransport.refusal ?? null },
     send: (msg) => rawTransport.send(msg),
     onMessage: (cb) => {
       ensureSubscribed()

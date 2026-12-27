@@ -106,6 +106,15 @@ export class MeshSignalingChannel {
   }
 
   /**
+   * Why the transport cannot send now, if it says so (`WebSocketTransport` of browsermesh-pod does): an Error whose `final` is
+   * true when it has given up. Null otherwise.
+   * @returns {(Error & { final?: boolean })|null}
+   */
+  get refusal() {
+    return this.#transport.refusal ?? null
+  }
+
+  /**
    * Open the underlying transport (no-op if it has no `open()`).
    * @returns {Promise<void>}
    */

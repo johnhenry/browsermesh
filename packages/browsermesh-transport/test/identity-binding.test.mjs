@@ -1018,7 +1018,7 @@ describe('identity binding: a connection that changes', () => {
     await turns()
     await b.handleAnswer(await a.handleOffer(await b.createOffer()))
     await until(() => a.bound && b.bound)
-    x.channel.send(JSON.stringify({ from: 'another' }))
+    assert.throws(() => x.channel.send(JSON.stringify({ from: 'another' })), /not open/) // that connection never opened for the node, and is closed
     a.send({ from: 'a' })
     await turns()
     assert.deepEqual(got, [{ from: 'a' }])

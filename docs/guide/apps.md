@@ -98,6 +98,8 @@ const session = await node.connectToPeer(otherPodId, { webrtc: otherPodId })
 if (!session.transport) throw new Error('no transport to ' + otherPodId)
 ```
 
+A dial sends its offer again every 3 s until the connection is open, 15 s for the answer and 15 s for the channel by default (`answerTimeoutMs` and `openTimeoutMs` in the third argument). So it also reaches a page that comes up, or is reloaded, in the meantime and only listens. When the signalling server refuses this node, the dial goes on while the transport keeps trying; a transport that has given up for good (`refusal.final` of `browsermesh-pod`'s `WebSocketTransport`) ends it at once, with `code: 'REGISTRATION_REFUSED'` in the rejection of a lean node.
+
 It does reject when the connection was made and closed again before it was open, with `code: 'CONNECTION_CLOSED_EARLY'`: the other node refused it (its link admission is full, for example), or a side did not prove its identity (`error.bindingFailure` then says why, else it is `null`). No session stays, so `hasActiveSession()` is `false`. An answer that is refused because its signature does not verify makes no connection, so it still resolves with `transport: null`.
 
 - **A fresh identity on every call**, unless you pass `identityManager` (one that already holds the identity, for example backed by `core`'s `IndexedDBIdentityStorage`) and `identity: { podId }`.

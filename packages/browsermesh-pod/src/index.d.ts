@@ -230,6 +230,8 @@ export declare class WebSocketTransport implements TransportAdapter {
   get serverVerifiedPeers(): Set<string>;
   /** What the signalling server said on registration; null before, and for the relay dialect. */
   get registration(): { mode: string; verified: boolean } | null;
+  /** Why the server does not let this pod in on the primary connection, else null. `final`: the transport has stopped trying (until `open()`). */
+  get refusal(): (Error & { code: 'REGISTRATION_REFUSED'; final: boolean }) | null;
   /** Pod ids the server named (hints of whom to greet) plus the confirmed ones. */
   get knownPeers(): Set<string>;
   /** Pod ids whose signed hello or ack verified: the recipients of broadcasts. */

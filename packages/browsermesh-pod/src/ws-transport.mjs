@@ -129,6 +129,7 @@ export class WebSocketTransport {
   #challengeWaitMs
   #registration = null
   #replaced = null
+  #refusal = null
   #replacedHandlers = new Set()
 
   #primaryReconnect = { attempts: 0, timer: null, halted: false }
@@ -240,6 +241,23 @@ export class WebSocketTransport {
   get replaced() { return this.#replaced }
 
   /**
+   * Why the server does not let this pod in on the primary connection, else null: an Error with `code: 'REGISTRATION_REFUSED'`,
+   * the server's own error as `cause`, and `final`. While `final` is false the transport goes on trying by itself; when it is true
+   * (a refusal that trying again cannot change, no attempts left, or the connection was displaced, see `replaced`) nothing is sent until `open()`.
+   * Cleared by `open()` and by a registration.
+   * @returns {(Error & { code: string, final: boolean })|null}
+   */
+  get refusal() { return this.#refusal }
+
+  #refused(kind, cause) {
+    if (kind !== 'primary') return
+    this.#refusal = Object.assign(new Error(`the server refused the registration: ${cause.message}`, { cause }), {
+      code: 'REGISTRATION_REFUSED',
+      final: this.#primaryReconnect.halted || this.#primaryReconnect.attempts >= this.#reconnect.maxAttempts,
+    })
+  }
+
+  /**
    * Be told when a connection is displaced (`replaced`). The application decides what to do.
    * @param {(info: { kind: 'primary'|'signaling', message: string }) => void} handler
    * @returns {() => void} unsubscribe
@@ -305,6 +323,7 @@ export class WebSocketTransport {
     this.#primaryReconnect.halted = false
     this.#sigReconnect.halted = false
     this.#replaced = null
+    this.#refusal = null
 
     const tasks = [this.#connectAndRegister('primary')]
     if (this.#peersFromSignaling && this.#signalingUrl) {
@@ -386,6 +405,7 @@ export class WebSocketTransport {
 
     return new Promise((resolve, reject) => {
       let settled = false
+      let registered = false
       let ws
 
       try {
@@ -404,6 +424,7 @@ export class WebSocketTransport {
         settled = true
         if (isPrimary) {
           this.#ready = true
+          this.#refusal = null
           this.#primaryReconnect.attempts = 0
         } else {
           this.#sigReconnect.attempts = 0
@@ -430,6 +451,7 @@ export class WebSocketTransport {
       const refuse = (err) => {
         if (err instanceof SignalingAuthError && PERMANENT_AUTH_CODES.has(err.code)) state.halted = true
         this.#onLog(`[ws-transport] ${kind} registration refused: ${err.code ?? err.message}`)
+        this.#refused(kind, err)
         finishReject(err)
         try { ws.close() } catch { /* already closed */ }
       }
@@ -498,6 +520,7 @@ export class WebSocketTransport {
         if (replacedNotified) return
         replacedNotified = true
         this.#replaced = { kind, message }
+        this.#refused(kind, new Error(message))
         this.#onLog(`[ws-transport] ${kind} connection replaced by a newer connection of this pod; not reconnecting`)
         for (const handler of [...this.#replacedHandlers]) {
           try { handler({ kind, message }) } catch { /* a handler error must not break frame handling */ }
@@ -520,6 +543,7 @@ export class WebSocketTransport {
           if (speaksSignaling) {
             this.#registration = { mode: data.mode === 'authenticated' ? 'authenticated' : 'open', verified: data.verified === true }
           }
+          registered = true
           finishResolve()
         } else if (data.type === 'error') {
           if (speaksSignaling && !settled && typeof data.code === 'string') {
@@ -528,7 +552,9 @@ export class WebSocketTransport {
               ? new SignalingAuthRequiredError()
               : new SignalingAuthError(data.code, data.message || 'registration refused'))
           } else {
-            finishReject(new Error(data.message || `WebSocketTransport: ${kind} registration error`))
+            const err = new Error(data.message || `WebSocketTransport: ${kind} registration error`)
+            if (!registered) this.#refused(kind, err)
+            finishReject(err)
           }
         }
       }
@@ -603,6 +629,7 @@ export class WebSocketTransport {
       return
     }
     if (state.attempts >=this.#reconnect.maxAttempts) {
+      if (kind === 'primary' && this.#refusal) this.#refusal.final = true
       this.#onLog(`[ws-transport] giving up reconnect for ${kind} after ${state.attempts} attempts`)
       return
     }

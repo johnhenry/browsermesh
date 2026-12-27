@@ -90,5 +90,40 @@ describeIfReal('two peers that dial each other at once', () => {
     await waitFor(() => a.hasActiveSession(b.podId) && b.hasActiveSession(a.podId), WEBRTC_TIMEOUT_MS, 'sessions again')
   })
 
+  it('a dial outlives a reload of the other page, which only listens afterwards (#695)', async () => {
+    Object.assign(globalThis, { RTCPeerConnection: ndc.RTCPeerConnection, RTCIceCandidate: ndc.RTCIceCandidate, RTCSessionDescription: ndc.RTCSessionDescription })
+    const { createMeshNode } = await import('@johnhenry/browsermesh-apps')
+    const { MeshIdentityManager } = await import('@johnhenry/browsermesh-core')
+    const bus = new Map()
+    const make = async (name, onSend = () => {}, known = {}) => {
+      let handler = null
+      bus.set(name, (m) => handler?.(m))
+      const signalingTransport = { send(m) { if (onSend(m) !== false) for (const [to, fn] of [...bus]) if (to !== name) fn(m) }, onMessage(cb) { handler = cb } }
+      const node = await createMeshNode({ label: name, discoveryStrategies: [], skipDiscovery: true, signalingTransport, iceServers: [], ...known })
+      open.push(node)
+      return node
+    }
+    const identityManager = new MeshIdentityManager({})
+    const { podId } = await identityManager.create('page')
+    const known = { identityManager, identity: { podId } }
+    const a = await make('a')
+    let answered
+    const gone = new Promise((resolve) => { answered = resolve })
+    // The page answers and is gone: nothing of it arrives after the answer.
+    let over = false
+    await make('page', (m) => { if (over) return false; if (m.type === 'webrtc-answer') { over = true; bus.get('a')(m); answered() } return false }, known)
+    const dialled = a.connectToPeer(podId, { webrtc: podId })
+    await gone
+    bus.delete('page')
+    open.pop().meshManager.closeAll()
+    const page = await make('page again', undefined, known)
+    const session = await dialled
+    assert.ok(session.transport, 'the dial has a transport')
+    const got = []
+    page.onIncomingData((from, data) => got.push(data))
+    await a.sendTo(podId, 'hello')
+    await waitFor(() => got.length >= 1, WEBRTC_TIMEOUT_MS, 'the message to arrive')
+  })
+
   after(() => { try { ndcMain?.cleanup() } catch { /* nothing to clean up */ } })
 })

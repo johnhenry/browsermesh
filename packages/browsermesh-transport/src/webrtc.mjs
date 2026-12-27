@@ -577,6 +577,8 @@ export class WebRTCPeerConnection {
    */
   async createOffer() {
     this.#ensureNotClosed()
+    // An attempt that came to nothing is over with this one. (An open connection goes on until the peer has the offer.)
+    if (this.#pc && !this.isOpen) this.#releasePeerConnection()
     this.#dropOwnOffer()
     this.#forgetPeerOffers()
     const pc = this.#pc = new RTCPeerConnection(this.#rtcConfig())
