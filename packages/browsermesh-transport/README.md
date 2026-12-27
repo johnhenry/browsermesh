@@ -109,6 +109,10 @@ also in the `close` handler.
 each other at the same time (glare), choosing one of the offers is not the transport's job: `HandshakeCoordinator` in
 `@johnhenry/browsermesh-core` does it, and gives each negotiation its own transport.
 
+An answer goes to `sendAnswer()` as `{ type, sdp, answers }`: `answers` is the `ice-ufrag` of the offer it is for. Pass it on with the
+rest. `connect()` ignores an answer that names another offer, for example one from before the page was reloaded. An answer without
+`answers`, from an older release, is taken as before.
+
 ### Restarting ICE, and what the signalling must pass on
 
 `reconnect()` gives an offer for the connection that exists. Send it to the peer, give it to `handleOffer()` there, and the answer to
