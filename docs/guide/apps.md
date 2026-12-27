@@ -187,20 +187,18 @@ These events tell an admin that something did not work out:
 
 | Event | When | What to do |
 | --- | --- | --- |
-| `grant-log:admin-not-told` (`{ resource, to }`) | The logs of this admin and the connected admin `to` could not be made the same after six tries, which takes about two minutes. It does not come for an admin whose store has not been open since you opened yours. The next try is when `to` connects or sends a message, or when something is granted | Check that `to` has the store open. No event does not mean that every admin has the grants |
+| `cloud-storage:admin-not-told` (`{ bucket, to, neverAnswered }`), `mesh-kv:admin-not-told` (`{ storeId, to, neverAnswered }`) | The logs of this admin and the connected admin `to` could not be made the same after several tries. It comes once for each connection. The next try is when `to` connects or sends a message, or when something is granted | With `neverAnswered: true` nothing has ever come back from `to`: check that it has opened the store, with `founder`, and that it runs `apps` 0.32.0 or later. Else check that it still has the store open |
 | `cloud-storage:revocation-overridden`, `mesh-kv:revocation-overridden` | A grant by another admin arrived that is newer than your revocation, for example because its clock is ahead. The peer has access again | Call `revoke()` again if the revocation should hold |
 | `cloud-storage:revocation-ignored`, `mesh-kv:revocation-ignored` | You had been removed as an admin and did not know it yet, so your revocation does not count | Ask an admin to revoke |
 
 The revocation events cover only what was revoked since the store was opened. After a reload nobody is told, so if the clocks may differ, call `revoke()` again when the admins are connected. With `createGrantLogService()` directly, their names start with `grant-log:`.
 
-`store.on()` gives you the revocation events. `grant-log:admin-not-told` comes only from the handle that `attachService(node, network, createGrantLogService(...))` returns; `CloudStorage` and `MeshKv` report it to `onLog`, as `grant-log-service:admin-not-told`:
+No event does not mean that every admin has the grants. Before `apps` 0.36.0 a store reported an admin that was not told only to `onLog`, and said nothing of one that had never answered.
 
 ```js
-const store = new CloudStorage({
-  bucket, founder, node,
-  onLog: (event, detail) => {
-    if (event === 'grant-log-service:admin-not-told') console.warn('not told:', detail.to)
-  },
+const store = new CloudStorage({ bucket, founder, node })
+store.on('cloud-storage:admin-not-told', ({ to, neverAnswered }) => {
+  console.warn('not told:', to, neverAnswered ? '(has never answered)' : '')
 })
 store.on('cloud-storage:revocation-overridden', ({ pubKey, scopes, by }) => {
   console.warn(pubKey, 'has', scopes, 'again, granted by', by)
