@@ -1829,6 +1829,12 @@ export class WebRTCPeerConnection {
   #setupDataChannel(dc, kind, name = kind) {
     const pc = this.#pc
     dc.onopen = () => {
+      if (this.#pc !== pc) {
+        // An attempt that was left opens after all. The peer is on it, and counts itself as closed for good if it is closed here,
+        // so it stays until the newer one is open, as any open one does; and that one is not up yet.
+        if (kind === 'control' && this.#left?.pc === pc) this.#left.open = true
+        return
+      }
       if (kind === 'control') {
         // With identity binding required the connection is not usable until
         // the peer's proof has verified (see #onBindingFrame).

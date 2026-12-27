@@ -2252,6 +2252,24 @@ describe('an offer after an attempt that came to nothing', () => {
     })
   })
 
+  it('an attempt that opens after a newer offer was made stays until that one is open, and does not count as it (#701)', async () => {
+    await track(async (conn, made, got, closed) => {
+      const states = []
+      conn.onStateChange((state) => states.push(state))
+      await conn.createOffer()
+      const late = _lastMockDC
+      await conn.createOffer()
+      late.onopen()
+      assert.deepEqual(closed(), [false, false], 'the peer would count itself as closed for good')
+      assert.deepEqual([conn.state, conn.isOpen, states], ['connecting', false, ['connecting']])
+      await conn.createOffer()
+      assert.deepEqual(closed(), [false, true, false], 'it is the open one from here on')
+      _lastMockDC.onopen()
+      assert.deepEqual(closed(), [true, true, false])
+      assert.deepEqual([conn.state, conn.isOpen], ['connected', true])
+    })
+  })
+
   it('an offer that a newer one overtakes rejects and says so, also when its connection is closed for it (#701)', async () => {
     await track(async (conn, made) => {
       await conn.createOffer()
