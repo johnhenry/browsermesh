@@ -5,7 +5,7 @@
 import { describe, it, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { WshLinkError, rendezvousId, usernameForPodId } from '../src/wsh.mjs';
+import { WshLinkError, WshPeerLinks, rendezvousId, usernameForPodId } from '../src/wsh.mjs';
 import { waitFor, settle } from './_wait.mjs';
 import { RELAY, makeEnv, makeIdentities, makeHub, bytesContain, concatRecorded } from './helpers/wsh-rig.mjs';
 
@@ -584,5 +584,39 @@ describe('wsh link: reconnect', () => {
     await assert.rejects(p, (e) => e.code === 'WSH_UNREACHABLE');
     await B.listen();
     await waitFor(() => A.isConnected(ids[1].podId), { label: 'redial found B', timeout: 8000 });
+  });
+});
+
+describe('wsh link: a dial that fails says what became of the relay (#548)', () => {
+  /** A relay as the dialler sees it: `act(socket)` runs once it was opened. */
+  const dial = async (act) => {
+    class Socket extends EventTarget {
+      constructor() { super(); this.readyState = 0; setTimeout(() => act(this), 0); }
+      tell(type, more = {}) {
+        this.readyState = type === 'open' ? 1 : 3;
+        const ev = Object.assign(new Event(type), more);
+        this.dispatchEvent(ev);
+        this[`on${type}`]?.(ev);
+      }
+      send() {}
+      close() { if (this.readyState < 3) this.tell('close', { code: 1005, reason: '' }); }
+    }
+    const [me, other] = await makeIdentities(2);
+    const hub = new WshPeerLinks({ identity: me, relays: ['wss://relay.test:7000/pipe?key=secret'], WebSocket: Socket, authorize: () => false, connectTimeoutMs: 200 });
+    cleanups.push(() => hub.close());
+    return hub.connect(other.podId).then(() => assert.fail('it connected'), (e) => e);
+  };
+
+  it('not reached, closed with a reason, and connected but nobody there', async () => {
+    for (const [act, said] of [
+      [(s) => { s.tell('error'); s.tell('close', { code: 1006, reason: '' }); }, 'no connection to it'],
+      [(s) => { s.tell('open'); s.tell('close', { code: 1013, reason: 'try "later"' }); }, 'it closed the connection: 1013 "try \\"later\\""'],
+      [(s) => { s.tell('open'); }, 'connected'],
+    ]) {
+      const e = await dial(act);
+      assert.equal(e.code, 'WSH_UNREACHABLE');
+      assert.ok(e.message.includes(`through the relay relay.test:7000 (${said})`), e.message);
+      assert.doesNotMatch(e.message, /secret/);
+    }
   });
 });

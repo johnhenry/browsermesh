@@ -17,7 +17,7 @@
  */
 
 import { readFile } from 'node:fs/promises'
-import { UsageError } from './output.mjs'
+import { UsageError, errorEnvelope } from './output.mjs'
 import { validatePodSpec } from '@johnhenry/browsermesh-pod'
 import { PLACEMENT_BOUNDARY } from '@johnhenry/browsermesh-apps'
 import { selectAutoHost, selectPlannedHost } from './auto-placement.mjs'
@@ -132,7 +132,7 @@ export async function cmdHosts(session, { flags }) {
         deploymentSupport: description.deploymentSupport,
       })
     } catch (err) {
-      results.push({ host: podId || ref, error: { code: err.code || 'EUNKNOWN', message: err.message } })
+      results.push({ host: podId || ref, error: errorEnvelope(err).error })
     }
   }
   return results

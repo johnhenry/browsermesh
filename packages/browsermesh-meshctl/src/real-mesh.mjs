@@ -63,6 +63,35 @@ import { WebSocketTransport } from '@johnhenry/browsermesh-pod'
 import { UsageError } from './output.mjs'
 import { withSupervisor } from './session-supervisor.mjs'
 
+/** How long a server may take to accept this pod, when `--timeout` does not say it. The same as for a request. */
+const OPEN_TIMEOUT_MS = 10_000
+
+/**
+ * Open the connection to a server. An error says which server it was: the one that comes from a WebSocket has no reason in it.
+ * @param {{ open: () => Promise<void> }} channel
+ * @param {string} what
+ * @param {string} url
+ * @param {number} [timeoutMs]
+ * @param {number} [waitMs] - What `open()` itself waits for before it registers.
+ */
+async function openServer(channel, what, url, timeoutMs, waitMs = 0) {
+  const ms = (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : OPEN_TIMEOUT_MS) + waitMs
+  // The host only: the rest of the URL may hold a secret.
+  let host
+  try { host = new URL(url).host } catch { throw new UsageError(`the address of the ${what} is not a URL`) }
+  let timer
+  try {
+    await Promise.race([channel.open(), new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error(`the ${what} at ${host} did not answer within ${ms} ms`), { code: 'ETIMEDOUT' })), ms)
+    })])
+  } catch (cause) {
+    if (cause?.code) throw cause // a refusal by the server, or the timeout: it says what happened
+    throw Object.assign(new Error(`could not connect to the ${what} at ${host}: ${cause?.message || cause}`, { cause }), { code: 'ECONNECT' })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * @param {object} opts
  * @param {import('./identity.mjs').MeshctlIdentity} opts.cliIdentity
@@ -76,11 +105,23 @@ import { withSupervisor } from './session-supervisor.mjs'
  * @param {Function} [opts.onLog]
  * @returns {Promise<import('./connect.mjs').MeshctlSession>}
  */
-export async function createRealMeshSession({
+export async function createRealMeshSession(opts = {}) {
+  const opened = []
+  try {
+    return await openSession(opts, opened)
+  } catch (err) {
+    // A transport that is left open connects again and again, and the process would not end.
+    for (const transport of opened) await transport.close().catch(() => {})
+    throw err
+  }
+}
+
+/** `opened` gets what has to be closed when this throws. */
+async function openSession({
   cliIdentity, signalingUrl, relayUrl, iceServers = [], WebSocketCtor, timeoutMs, onLog = () => {},
   signalingAuthentication = 'auto', signalingChallengeWaitMs = 1000,
   wshRelays = [], wsh = {},
-} = {}) {
+}, opened) {
   if (!signalingUrl && wshRelays.length === 0) {
     throw new UsageError('--signaling <ws://...> or --wsh-relay <wss://...> is required for the real mesh path (or pass --loopback instead)')
   }
@@ -128,7 +169,8 @@ export async function createRealMeshSession({
       WebSocket: WebSocketCtor,
       onLog,
     })
-    await relayTransport.open()
+    opened.push(relayTransport)
+    await openServer(relayTransport, 'relay', relayUrl, timeoutMs)
   }
 
   let meshManager = null
@@ -136,7 +178,8 @@ export async function createRealMeshSession({
   if (useSignaling) {
     meshManager = new WebRTCMeshManager({ localPodId: podId, iceServers: mergeIceServers(iceServers), onLog })
     signaling = new MeshSignalingChannel({ localPodId: podId, transport: signalingTransport, onLog })
-    await signaling.open()
+    opened.push(signalingTransport)
+    await openServer(signaling, 'signalling server', signalingUrl, timeoutMs, signalingChallengeWaitMs)
   }
 
   // With `--wsh-relay` the sealed wsh link is the first choice and, with no
@@ -191,6 +234,7 @@ export async function createRealMeshSession({
       onLog: (line) => onLog(`[meshctl] wsh: ${line}`),
       ...wsh,
     })
+    opened.push(wshLinks)
     attachWshLinks({ node, links: wshLinks, negotiator: transportNegotiator, onLog })
   }
 

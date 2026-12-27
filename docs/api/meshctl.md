@@ -23,7 +23,7 @@ Every runtime export of `@johnhenry/browsermesh-meshctl`, one entry point, 22 na
 | `connect` | function | `async connect({ flags, cliIdentity, timeoutMs, onLog, WebSocketCtor } = {})` | _No doc comment._ | `src/connect.mjs` |
 | `createLogger` | function | `createLogger({ quiet, stream } = {})` | A quiet-aware stderr logger (diagnostics only -- never part of the one stdout JSON document). | `src/output.mjs` |
 | `createLoopbackSession` | function | `async createLoopbackSession({ cliIdentity, hosts = DEFAULT_LOOPBACK_HOSTS, timeoutMs } = {})` | Boot `meshctl`'s own `PeerNode` plus `hosts.length` in-process hosts, all linked to it (not to each other -- `meshctl` is the only peer that needs to reach every host). | `src/loopback.mjs` |
-| `createRealMeshSession` | function | `async createRealMeshSession({ cliIdentity, signalingUrl, relayUrl, iceServers = [], WebSocketCtor, timeoutMs…` | _No doc comment._ | `src/real-mesh.mjs` |
+| `createRealMeshSession` | function | `async createRealMeshSession(opts = {})` | _No doc comment._ | `src/real-mesh.mjs` |
 | `errorEnvelope` | function | `errorEnvelope(err)` | _No doc comment._ | `src/output.mjs` |
 | `exitCodeForError` | function | `exitCodeForError(code)` | _No doc comment._ | `src/output.mjs` |
 | `formatDocument` | function | `formatDocument(doc, format)` | Serialize one JSON document per the resolved format. | `src/output.mjs` |

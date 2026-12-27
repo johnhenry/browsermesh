@@ -1,7 +1,7 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { runCli, buildLoopbackFixture } from './helpers.mjs'
-import { hostsError } from '../src/output.mjs'
+import { errorEnvelope, hostsError } from '../src/output.mjs'
 
 describe('exit code mapping', () => {
   /** @type {Array<() => Promise<void>>} */
@@ -120,6 +120,21 @@ describe('exit code mapping', () => {
       assert.equal(err.message, 'no host answered: a: ETIMEDOUT late; b: EACCES no')
       assert.equal(hostsError([{ host: 'a', lane: 'node' }]), null)
     })
+  })
+
+  it('an error without a message still says something (#548)', async () => {
+    const message = (err) => errorEnvelope(err).error.message
+    assert.equal(message(new AggregateError([new Error('connect ECONNREFUSED 127.0.0.1:1'), new Error('connect ECONNREFUSED ::1:1')])), 'connect ECONNREFUSED 127.0.0.1:1; connect ECONNREFUSED ::1:1')
+    assert.equal(message(new Error('', { cause: new Error('the reason') })), 'the reason')
+    assert.equal(message(new TypeError()), 'TypeError without a message')
+    assert.equal(message(undefined), 'undefined')
+
+    const fixture = await buildLoopbackFixture({ hosts: [{ label: 'a', lane: 'node' }] })
+    cleanups.push(fixture.cleanup)
+    const session = { ...fixture.session, ensureConnected: async () => { throw new Error('', { cause: new Error('the reason') }) } }
+    const { code, stderr } = await runCli(['hosts', '--quiet'], { session })
+    assert.equal(code, 1)
+    assert.match(JSON.parse(stderr).error.message, /EUNKNOWN the reason$/)
   })
 
   it('a generic/unknown error code maps to exit 1', async () => {
