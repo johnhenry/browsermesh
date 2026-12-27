@@ -365,6 +365,9 @@ export class WebRTCPeerConnection {
   /** The peer's stack makes a new generation for a restart (libdatachannel does not). */
   #peerRestarts = false
   #resendOfferCbs = []
+  /** How many offers came, and which of them the connection was made on last (counted from 1). */
+  #offersSeen = 0
+  #offerTaken = 0
   #verifyingOffer = false       // a first offer is being verified (no RTCPeerConnection exists yet)
   #closing = false // reentrancy guard for close(); see close()
   #iceCandidateCbs = []
@@ -668,6 +671,7 @@ export class WebRTCPeerConnection {
     // again if the offer does not verify.
     const holding = !this.#pc
     if (holding) this.#verifyingOffer = true
+    const turn = this.#offersSeen += 1
     try {
       await this.#checkIncoming('offer', offer)
     } catch (err) {
@@ -723,6 +727,10 @@ export class WebRTCPeerConnection {
         throw err
       }
     }
+
+    // Two that came together are checked side by side: the one that came first must not take the place of the later one.
+    if (turn < this.#offerTaken) throw Object.assign(new Error('Superseded: another offer replaced this connection'), { superseded: true })
+    this.#offerTaken = turn
 
     // A fresh offer supersedes anything we were holding. Release it rather
     // than overwriting the field: the old RTCPeerConnection is otherwise

@@ -73,6 +73,7 @@ class PC {
   #candidates = 0
   #early = []
   #version = 0
+  taken = new Set() // the lives of the peer that have begun to connect to it
   constructor() {
     this.node = owner.getStore()
     this.world = this.node.world
@@ -128,6 +129,10 @@ class PC {
     this.#alive()
     if (description.type === 'answer' && this.signalingState !== 'have-local-offer') throw new Error(`InvalidState: ${this.signalingState}`)
     this.remoteDescription = description
+    if (description.type === 'offer') {
+      const offerer = this.world.pcs.find((pc) => description.sdp.includes(`a=ice-ufrag:u${pc.id}\r`))
+      if (offerer) offerer.taken.add(this.node)
+    }
     this.signalingState = description.type === 'offer' ? 'have-remote-offer' : 'stable'
     this.#fire(ICE_GIVES_UP_MS, () => { if (this.connectionState !== 'connected') this.#become('failed') })
     this.#pair()
@@ -151,6 +156,7 @@ class PC {
   }
   #connect(partner) {
     this.partner = partner
+    if (this.taken.size > 1) this.world.shared += 1
     this.connectionState = 'connected'
     this.#fire(0, () => {
       this.onconnectionstatechange?.()
@@ -303,7 +309,7 @@ export async function runScenario({ events, latency = 50, candidatesLate = 0, pa
   random = generator(seed)
   const lower = podIdentity('one')
   const world = {
-    pcs: [], lives: [], dials: [], collided: [], log: [], sent: [], candidatesLate, pairMs, openMs, delay, copies,
+    shared: 0, pcs: [], lives: [], dials: [], collided: [], log: [], sent: [], candidatesLate, pairMs, openMs, delay, copies,
     latency: typeof latency === 'number' ? { lower: latency, higher: latency } : latency,
     ids: { lower, higher: podIdentity('two', false, lower.podId) },
     now: {},
@@ -335,6 +341,8 @@ export async function runScenario({ events, latency = 50, candidatesLate = 0, pa
     known: live.map((node) => node.connection?.isOpen === true),
     // Connections of a live node that work and that its manager does not have.
     unknown: world.pcs.filter((pc) => pc.connectionState === 'connected' && !pc.node.dead && pc.partner.connectionState === 'connected' && !pc.partner.node.dead).length / 2 - (live.every((node) => node.connection?.isOpen) ? 1 : 0),
+    // Connections made on an offer that two lives of the peer have taken: the real stack closes some of them (#570).
+    shared: world.shared,
     // The releases of the nodes that began a dial while they were answering an offer of the peer.
     collided: world.collided,
     offers: world.sent.filter((m) => m.type === 'webrtc-offer').length,

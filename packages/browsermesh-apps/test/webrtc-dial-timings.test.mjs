@@ -44,6 +44,7 @@ describe('WebRTC dials at many timings', () => {
     if (before && !r.connected) return 'not connected, and 0.36.0 is'
     if (before && !live(r).every((d) => d.ok)) return 'a dial failed that does not with 0.36.0'
     if (both && r.connected && !live(r).every((d) => d.ok)) return 'a dial failed, and the pair is connected'
+    if (both && r.shared !== 0) return 'a connection was made on an offer that an earlier life of the page had taken'
     if (both && r.unknown !== 0) return 'a connection that the manager does not know'
     return null
   }
@@ -54,6 +55,7 @@ describe('WebRTC dials at many timings', () => {
     it(family, () => run(family, always))
   }
   // Two offers that arrive together are what 0.36.0 cannot take, so nothing is asked of a pair with it.
+  it('offers together', () => run('offers together', (r, about) => (about.both ? always(r, about) : null)))
   it('offers twice', () => run('offers twice', (r, about) => (about.both ? always(r, about) : null)))
   it('registers again', () => run('registers again', asBefore))
 

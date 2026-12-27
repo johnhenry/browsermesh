@@ -76,7 +76,7 @@ function setup(me = 'me') {
 }
 
 describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, () => {
-  it('a peer that comes later and only listens gets the offer, and the dial comes back with the connection', async () => {
+  it('a peer that comes later and only listens gets a fresh offer, and the dial comes back with the connection', async () => {
     const w = setup()
     const dial = w.dial('far')
     await turns()
@@ -90,11 +90,10 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
     w.register({ name: 'A', connects: true })
     await later(REPEAT_DELAY_MS)
     assert.equal((await dial).state, 'connected')
-    const once = ['webrtc-offer offer 1', 'webrtc-ice candidate 1']
-    assert.deepEqual(w.sent, [...once, ...once])
+    assert.deepEqual(w.sent, ['webrtc-offer offer 1', 'webrtc-ice candidate 1', 'webrtc-offer offer 2'])
     w.register({ name: 'B', connects: true })
     await later(5000)
-    assert.equal(w.sent.length, 4, 'nothing is sent after the dial')
+    assert.equal(w.sent.length, 3, 'nothing is sent after the dial')
   })
 
   it('an offer that crossed the message that the page is there is not sent twice', async () => {

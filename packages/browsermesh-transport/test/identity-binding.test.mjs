@@ -584,6 +584,26 @@ describe('signed session descriptions: WebRTCPeerConnection', () => {
     a1.close(); b1.close(); a2.close(); b2.close()
   })
 
+  it('of two offers that come together the later one is used, also when the first takes longer to check', async (t) => {
+    const ida = await PodIdentity.generate()
+    const idb = await PodIdentity.generate()
+    const a = new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+    const b = new WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+    const first = await a.createOffer()
+    const second = await a.createOffer({ replace: true })
+    const verify = crypto.subtle.verify.bind(crypto.subtle)
+    let slow = true
+    t.mock.method(crypto.subtle, 'verify', async (...args) => {
+      if (slow) { slow = false; await new Promise((resolve) => setTimeout(resolve, 100)) }
+      return verify(...args)
+    })
+    const early = assert.rejects(b.handleOffer(first), { superseded: true })
+    const answer = await b.handleOffer(second)
+    await early
+    await a.handleAnswer(answer) // it is signed for the second offer
+    a.close(); b.close()
+  })
+
   it('an unsigned description (an older peer) is accepted by default, and reported unverified', async () => {
     const strip = (d) => ({ type: d.type, sdp: d.sdp })
     const { a, b, when } = await pair({ tamperOffer: strip, tamperAnswer: strip })

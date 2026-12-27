@@ -41,6 +41,12 @@ export function* scenarios() {
       yield { family: 'asleep', name: `${a} dials and sleeps 3700 ms, ${b} ${what} at ${at} ms for ${gap} ms and dials ${own} ms after`, latency: { [a]: 20, [b]: 5 }, pairMs: 100, openMs: 100, events: [[0, 'dial', a], [240, 'busy', a, 3700], [at, what, b, gap], [at + gap + own + 1, 'dial', b]] }
     }
 
+    // The offer gets to the peer just before that loses the server, and is read when the next one is there too.
+    for (const after of [8, 11, 13, 14, 15]) for (const busy of [1700, 4000]) {
+      const latency = 300
+      yield { family: 'offers together', name: `${a} dials, ${b} away from ${latency + after} ms, and then busy ${busy} ms, ${latency} ms`, latency, pairMs: 1000, openMs: 100, events: [[0, 'dial', a], [latency + after, 'register', b, 280], [latency * 2 - 5, 'busy', b, busy]] }
+    }
+
     // The peer loses its connection to the server, and is back some time later: the same page.
     for (const gap of [250, 1000]) for (const at of [-60, 5, 40, 150, 310].flatMap((x) => [x, x - gap])) {
       for (const latency of [5, 50, 100]) {

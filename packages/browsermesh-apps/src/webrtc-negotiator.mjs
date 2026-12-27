@@ -89,8 +89,8 @@ export const GLARE_RESEND_MS = 1500
 export const OFFER_RETRY_MS = 1000
 
 /**
- * How long a dial waits, after a page has registered that cannot have its offer, before it sends the offer again. A page that dials by
- * itself when it is back needs no copy: its own offer is here by then, also where this side was asleep and both come at once.
+ * How long a dial waits, after a page has registered that cannot have its offer, before it offers again. A page that dials by itself
+ * when it is back needs no offer: its own is here by then, also where this side was asleep and both come at once.
  */
 export const REPEAT_DELAY_MS = 200
 
@@ -549,6 +549,7 @@ export function createWebRTCTransportFactory({
     let onAnswer = () => {}
     const unsubscribe = signaling.onAnswer((fromPodId, answer, answerConnectionId = DEFAULT_CONNECTION_ID) => {
       if (fromPodId !== remotePodId || answerConnectionId !== connectionId || used.has(answerId(answer?.sdp))) return
+      if (!sentOffer || (typeof answer?.answers === 'string' && !sentOffer.sdp.includes(`a=ice-ufrag:${answer.answers}`))) return // to an offer before this one
       onAnswer(answer)
     })
     const nextAnswer = () => new Promise((resolve) => { onAnswer = (answer) => { answered = true; resolve(answer) } })
@@ -563,16 +564,22 @@ export function createWebRTCTransportFactory({
     }, OFFER_RETRY_MS)
     again.unref?.()
     const mayRepeat = () => sentOffer && !gaveWay && offering.get(key) === dial
-    // The peer was not there when the offer was sent, or it was reloaded since, perhaps after it answered. A page that only lost its
-    // connection to the server gives the same answer again, and nothing changes; one that started over answers anew.
-    // Only then: an offer that merely crossed the registration is there already, and a second one that arrives with it, at a page
-    // that is busy or asleep, makes an older release drop both.
+    // The peer was not there when the offer was sent, or it was reloaded since. If it had answered, the same offer goes out again: a
+    // page that only lost its connection to the server gives the same answer, and nothing changes; one that started over answers anew.
+    // If it had not, it gets a fresh offer: the page before it may have begun to connect to this one, and a connection that two have
+    // begun fails now and then. Only then: an offer that merely crossed the registration is there already, and a copy that arrives
+    // with it, at a page that is busy or asleep, makes an older release drop both.
+    let offerAnew = () => {}
     const unsubscribeAbsent = signaling.onPeerAbsent?.((podId) => { if (podId === remotePodId) gone = true })
     const unsubscribeRegistered = signaling.onPeerRegistered?.((podId) => {
       if (podId !== remotePodId || !mayRepeat() || !(answered || gone)) return
       clearTimeout(repeatTimer)
       const had = answered
-      repeatTimer = setTimeout(() => { if (mayRepeat() && answered === had) sendAgain() }, REPEAT_DELAY_MS)
+      repeatTimer = setTimeout(() => {
+        if (!mayRepeat() || answered !== had) return
+        if (answered) sendAgain()
+        else offerAnew()
+      }, REPEAT_DELAY_MS)
       repeatTimer.unref?.()
     })
 
@@ -586,6 +593,7 @@ export function createWebRTCTransportFactory({
       })
       unanswered.catch(() => {})
       let done = false
+      let replace = false
       // The peer's offer came just before this dial: the connection is being made on it, so this dial needs no offer of its own.
       let theirs = false
       while (!theirs && answering.has(key)) theirs = await Promise.race([answering.get(key).done, unanswered])
@@ -600,9 +608,10 @@ export function createWebRTCTransportFactory({
         if (theirs) giveWay()
         theirs = false
         const answer = nextAnswer()
+        const anew = new Promise((resolve) => { offerAnew = () => resolve('anew') })
         let offer = null
         try {
-          if (!gaveWay) offer = await conn.createOffer({ replace: opened !== null })
+          if (!gaveWay) offer = await conn.createOffer({ replace })
         } catch (err) {
           if (gaveWay) offer = null // the peer's offer replaced the connection this one was being made on
           else throw err
@@ -616,7 +625,9 @@ export function createWebRTCTransportFactory({
         })
         closed.catch(() => {}) // also after the race
         // The answer to our offer, or the peer's offer taking over: then the connection opens through the answering path.
-        const outcome = gaveWay ? 'gave-way' : await Promise.race([answer.then((sdp) => ({ answer: sdp })), gaveWayPromise, closed, sendingFailed, opened ?? unanswered])
+        const outcome = gaveWay ? 'gave-way' : await Promise.race([answer.then((sdp) => ({ answer: sdp })), gaveWayPromise, anew, closed, sendingFailed, opened ?? unanswered])
+        replace = true
+        if (outcome === 'anew' && !gaveWay) continue
         let restarted = new Promise(() => {})
         if (outcome?.answer) {
           used.add(answerId(outcome.answer.sdp))
