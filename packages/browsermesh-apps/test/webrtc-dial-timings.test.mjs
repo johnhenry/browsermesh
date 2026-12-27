@@ -63,6 +63,8 @@ describe('WebRTC dials at many timings', () => {
     asBefore(r, about) ?? (!fine(r) && about.both ? 'not connected' : null)
   )))
 
+  it('both dial, and one is off the server', () => run('both dial, and one is off the server', always))
+
   it('dialled twice', () => run('dialled twice', always))
   // Also with 0.36.0 on one side: this version closes the connection before the new one, and the other side sees it closed.
   it('connected, and both dial again: one connection is left (#701)', () => run('connected, and both dial again', (r, about) => (
