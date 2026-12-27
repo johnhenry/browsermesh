@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.6
+
+### Patch Changes
+
+- b1fa24e: A dial fails at once when the signalling server refuses the registration, for example with `podId already registered`: `connectToPeer()` rejects with `code: 'REGISTRATION_REFUSED'`, and `cause` is what the server said. Before, it waited for its whole timeout. `SignalingClient` has `refusal` and `onRegistrationRefused()` for the same. A connection that is already being made goes on.
+- 9b09eeb: A dial no longer waits in vain for the answer to an offer whose sender is gone. When a page is reloaded during the handshake and only listens afterwards, `connectToPeer()` on the other side joined the answer to the old page's offer and ended at its timeout. It now asks for a new offer (`request-offer`, as before) once that answer has led to nothing for 5 s.
+- da61f3f: README: what a slow handshake costs when the side that waits for the offer dials.
+
 ## 0.16.5
 
 ### Patch Changes
