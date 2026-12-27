@@ -467,7 +467,7 @@ Every runtime export of `@johnhenry/browsermesh-apps`, 14 entry points, 500 name
 | `rootScope` | function | `rootScope(protocol, root, action)` | The scope a peer needs for `action` on `root` of `protocol`: `<protocol>:<root>:<action>`. | `src/protocol-roots.mjs` |
 | `selectPeer` | function | `selectPeer(candidates, policy = 'round-robin', state = {})` | _No doc comment._ | `src/serverless-peer-select.mjs` |
 | `serveNodeGateway` | function | `async serveNodeGateway({ handler, port = 0, host = '127.0.0.1' } = {})` | Serve a Web-standard `(req: Request) => Promise<Response>` handler (e.g. | `src/pod-host-gateway.mjs` |
-| `shareTransport` | function | `shareTransport(rawTransport)` | Wrap a raw `{send(msg), onMessage(cb), open?, close?}` transport so more than one independent listener can subscribe to it. | `src/mesh-dht.mjs` |
+| `shareTransport` | function | `shareTransport(rawTransport, { hold = false } = {})` | Wrap a raw `{send(msg), onMessage(cb), open?, close?}` transport so more than one independent listener can subscribe to it. | `src/mesh-dht.mjs` |
 | `statusForError` | function | `statusForError(code)` | Map a `POD_HOST_ERROR` code to an HTTP status. | `src/pod-host-routes.mjs` |
 | `successStatusForVerb` | function | `successStatusForVerb(verb)` | The success status for a verb: 201 for `spawn` (a new pod was created), 204 for `drain` (no body -- see module doc comment), 200 for everything else including `describe`. | `src/pod-host-routes.mjs` |
 | `verifyMerkleProof` | function | `async verifyMerkleProof(entryHash, proof, index, root)` | Verify a Merkle inclusion proof. | `src/audit.mjs` |
