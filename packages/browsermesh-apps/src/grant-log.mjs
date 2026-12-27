@@ -300,9 +300,13 @@
  *     revoke them. With the same limits.
  *   - `grant-log:revocations-confirmed` `{resource, by}` -- the peer `by` has
  *     confirmed every revocation held here.
- *   - `grant-log:admin-not-told` `{resource, to}` -- the logs of this admin and
- *     the admin `to` could not be made the same, after several tries. The next
- *     one is made when it connects or when something is granted.
+ *   - `grant-log:admin-not-told` `{resource, to, neverAnswered}` -- the logs of
+ *     this admin and the admin `to` could not be made the same, after several
+ *     tries. The next one is made when it connects or when something is
+ *     granted. `neverAnswered: true`: it was sent the log, and nothing has ever
+ *     come back. It has no store open for this resource, or runs 0.31.0 or
+ *     earlier, which does not answer and may have the log. This comes about 10
+ *     seconds after the last page, once for each connection.
  *
  * These are a deliberately small, curated set -- not a mechanical
  * conversion of this file's `onLog` calls (which stay exactly what they are:
@@ -1488,6 +1492,11 @@ export class GrantLog {
     return [...this.#effective.admins]
   }
 
+  /** @returns {boolean} Whether there is an admin, or was one. */
+  hasHadAdmins() {
+    return this.#effective.everAdmins.size > 0
+  }
+
   /** @param {string} pubKey @returns {boolean} Whether it has any access. */
   hasAccess(pubKey) {
     return this.#effective.grants.has(pubKey)
@@ -2137,9 +2146,10 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         sources: whomToAsk,
         send: (to, message) => sendWithin(to, { resource, ...message }),
         sendElements: (to, elements, may) => sendPages(to, undefined, { elements, may }),
-        onGivenUp: (to) => {
-          log('grant-log-service:admin-not-told', { to, resource })
-          ctx.emit('grant-log:admin-not-told', { resource, to })
+        answersPages: (to) => peerFor(to).answers === true,
+        onGivenUp: (to, { neverAnswered }) => {
+          log('grant-log-service:admin-not-told', { to, resource, neverAnswered })
+          ctx.emit('grant-log:admin-not-told', { resource, to, neverAnswered })
         },
         store: epoch,
         newId: randomRequestId,
