@@ -20,7 +20,7 @@ const later = async (ms) => { await turns(); for (let t = 0; t < ms; t += 500) {
 
 /** The dialling side `me` and a peer `far` that answers as `page` does; `page` is null while nobody is there. */
 function setup(me = 'me') {
-  const w = { page: null, sent: [], offers: 0, transport: null }
+  const w = { page: null, sent: [], added: [], offers: 0, transport: null }
   const states = []
   const conn = {
     remotePodId: 'far', isOpen: false, state: 'new', bindingFailure: null, offer: null, certificate: null,
@@ -36,6 +36,7 @@ function setup(me = 'me') {
       if (w.page?.connects !== false) setImmediate(() => { conn.isOpen = true; conn.state = 'connected'; for (const cb of states) cb('connected') })
       return { type: 'answer', sdp: `to ${sdp}` }
     },
+    async addIceCandidate(candidate) { w.added.push(candidate) },
     async handleAnswer({ sdp }) {
       const [first, certificate] = sdp.split('\r\n')
       if (first !== `to ${conn.offer}` || conn.certificate) throw new Error(`answer "${first}" does not fit ${conn.offer}`)
@@ -54,6 +55,8 @@ function setup(me = 'me') {
   let receive
   w.answer = (offer, page = w.page) => receive({ type: 'webrtc-answer', from: 'far', to: me, payload: { type: 'answer', sdp: `to ${offer}\r\na=fingerprint:sha-256 ${page.name} ${offer}` } })
   w.offerFrom = (sdp = 'theirs', marks = {}) => receive({ type: 'webrtc-offer', from: 'far', to: me, payload: { type: 'offer', sdp, glare: 1, ...marks } })
+  w.reply = (offer, goesOn) => receive({ type: 'webrtc-ice', from: 'far', to: me, payload: { candidate: '', offer, goesOn } })
+  w.ask = (answers, asks = true) => receive({ type: 'webrtc-answer', from: 'far', to: me, payload: { type: 'answer', sdp: 'an answer that is used', answers, asks } })
   const registered = new Set()
   const absent = new Set()
   w.absent = (id = 'far') => { for (const cb of absent) cb(id) }
@@ -64,7 +67,8 @@ function setup(me = 'me') {
     onPeerAbsent(cb) { absent.add(cb); return () => absent.delete(cb) },
     send(m) {
       if (w.transport.refusal) return false
-      if (m.type === 'webrtc-ice') { w.sent.push(`${m.type} ${m.payload}`); return true }
+      if (m.type === 'webrtc-ice') { w.sent.push(`${m.type} ${m.payload?.offer ? `${m.payload.offer} goes on: ${m.payload.goesOn}` : m.payload}`); return true }
+      if (m.payload.asks) w.sent.push('asks')
       w.sent.push(`${m.type} ${m.payload.sdp.replace(/\r\n.*/s, '')}`)
       if (m.type === 'webrtc-offer') w.lastOffer = m.payload
       const page = w.page
@@ -226,7 +230,7 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
     it('makes its offer at once, and says in it which offer it had answered', async () => {
       const { w } = await crossed()
       assert.equal(w.lastOffer.answered, 'T1')
-      assert.equal(w.lastOffer.glare, 2)
+      assert.equal(w.lastOffer.glare, 3)
     })
 
     it('says nothing of the kind when there was no such offer, or its connection is open', async () => {
@@ -450,5 +454,88 @@ describe('two calls for the same peer (#697)', { timeout: 10_000 }, () => {
     await later(500)
     assert.deepEqual([first.is, second.is], ['connected', 'connected'])
     assert.deepEqual(w.sent, ['webrtc-offer offer 1', 'webrtc-offer offer 2'])
+  })
+
+  describe('when the dial gave way to an offer of the peer, and its connection takes long (#706)', () => {
+    const OFFER = 'theirs\r\na=ice-ufrag:T1'
+    const gaveWay = async (glare = 3) => {
+      const w = setup()
+      w.page = { name: 'A', connects: false }
+      const { handleOffer } = w.conn
+      w.conn.handleOffer = async (offer) => ({ ...await handleOffer(offer), answers: 'T1' })
+      w.offerFrom(OFFER, { glare })
+      const calls = [settled(w.dial('far'))]
+      await later(500)
+      assert.deepEqual(w.sent.splice(0), ['webrtc-answer to theirs'])
+      calls.push(settled(w.dial('far')))
+      return { w, calls }
+    }
+
+    it('another call asks the peer, and leaves the connection alone if it goes on', async () => {
+      const { w, calls } = await gaveWay()
+      await later(500)
+      assert.deepEqual(w.sent, [])
+      await later(500)
+      assert.deepEqual(w.sent, ['asks', 'webrtc-answer to theirs'])
+      w.reply('T1', true)
+      await later(8000)
+      assert.deepEqual([w.sent.length, w.offers, w.added], [2, 0, []])
+      w.connect()
+      await turns()
+      assert.deepEqual(calls.map((c) => c.is), ['connected', 'connected'])
+    })
+
+    it('a later call asks again', async () => {
+      const { w } = await gaveWay()
+      await later(1000)
+      w.reply('T1', true)
+      await later(4500)
+      w.dial('far').catch(() => {})
+      await later(500)
+      assert.deepEqual(w.sent, ['asks', 'webrtc-answer to theirs', 'asks', 'webrtc-answer to theirs'])
+    })
+
+    it('it makes a fresh offer at once when the peer knows nothing of the connection', async () => {
+      const { w, calls } = await gaveWay()
+      await later(1000)
+      w.page = { name: 'B', connects: true }
+      w.reply('another', false)
+      await turns()
+      assert.equal(w.offers, 0, 'said of another offer')
+      w.reply('T1', false)
+      await turns()
+      assert.deepEqual(w.sent.slice(2), ['webrtc-offer offer 1'])
+      assert.deepEqual(calls.map((c) => c.is), ['connected', 'connected'])
+    })
+
+    it('it makes one after 5 s when there is no reply, and does not ask a release that cannot', async () => {
+      for (const glare of [2, 3]) {
+        const { w } = await gaveWay(glare)
+        await later(4000)
+        assert.equal(w.offers, 0)
+        await later(500)
+        assert.equal(w.offers, 1)
+        assert.equal(w.sent.includes('asks'), glare === 3)
+      }
+    })
+  })
+
+  it('a peer that asks hears whether the dial of the offer goes on (#706)', async () => {
+    const w = setup()
+    const { createOffer } = w.conn
+    w.conn.createOffer = async () => ({ ...await createOffer(), sdp: 'offer 1\r\na=ice-ufrag:M1' })
+    w.ask('M1')
+    w.dial('far').catch(() => {})
+    await turns()
+    w.page = { name: 'A', connects: false }
+    w.answer('offer 1')
+    await turns()
+    w.ask('M1')
+    w.ask('M0')
+    w.ask('M1', false)
+    w.connect()
+    await turns()
+    w.ask('M1')
+    assert.deepEqual(w.sent.filter((m) => m !== 'webrtc-offer offer 1'), ['M1 goes on: false', 'M1 goes on: true', 'M0 goes on: false', 'M1 goes on: true'].map((m) => `webrtc-ice ${m}`))
   })
 })

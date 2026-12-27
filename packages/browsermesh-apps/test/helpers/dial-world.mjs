@@ -212,9 +212,9 @@ class Server {
   gone(node) { clock.add(1, () => this.#left(node), null) }
   send(node, message) {
     const text = JSON.stringify(message)
-    node.log(`sends ${message.type} ${/ufrag:(\S+)/.exec(message.payload?.sdp ?? '')?.[1] ?? message.payload?.candidate ?? ''}`)
-    this.world.sent.push({ at: clock.now, from: node.name, type: message.type, sdp: message.payload?.sdp })
-    const candidate = message.type === 'webrtc-ice'
+    node.log(`sends ${message.type} ${/ufrag:(\S+)/.exec(message.payload?.sdp ?? '')?.[1] || message.payload?.candidate || message.payload?.goesOn || ''}${message.payload?.asks ? ' and asks' : ''}`)
+    this.world.sent.push({ at: clock.now, from: node.name, type: message.type, sdp: message.payload?.sdp, asks: message.payload?.asks === true })
+    const candidate = message.type === 'webrtc-ice' && Boolean(message.payload?.candidate) // a reply (#706) is not gathered, so it is not late
     const ms = node.latency + (candidate ? this.world.candidatesLate : 0) + (this.world.delay?.(message.type, 'up', node) ?? 0)
     this.#travel(`up ${node.id}${candidate && this.world.candidatesLate ? ' candidates' : ''}`, ms, () => {
       const to = this.#there.get(message.to)
@@ -353,6 +353,9 @@ export async function runScenario({ events, latency = 50, candidatesLate = 0, pa
     // The releases of the nodes that got two offers at once: 0.36.0 cannot take that in the real stack, and mostly can in this model.
     together: world.together,
     offers: world.sent.filter((m) => m.type === 'webrtc-offer').length,
+    // The different offers that a node makes, so a copy does not count.
+    made: new Set(world.sent.filter((m) => m.type === 'webrtc-offer').map((m) => m.sdp)).size,
+    asked: world.sent.filter((m) => m.asks).length,
     log: world.log,
   }
   for (const node of live) node.dead = true

@@ -68,6 +68,29 @@ describe('WebRTC dials at many timings', () => {
   it('dialled twice', () => run('dialled twice', always))
   it('dialled again when the peer is back, and no server says so', () => run('dialled again', always))
 
+  // Issue #706. The peer says that it still makes the connection, so the other call does not begin all over.
+  it('a connection that is only slow is not replaced by another call', async () => {
+    let asked = 0
+    const wrong = []
+    for (const scenario of families.get('slow, and dialled again')) {
+      const { events, name } = scenario
+      for (const seed of SEEDS) {
+        const alone = await runScenario({ ...scenario, seed, events: events.slice(0, 2) }, { lower: 'new', higher: 'new' })
+        const r = await runScenario({ ...scenario, seed }, { lower: 'new', higher: 'new' })
+        asked += r.asked
+        if (!fine(r) || r.made !== alone.made || r.dials[0].ms !== alone.dials[0].ms) wrong.push(`${name} (seed ${seed}, ${r.made} offers and not ${alone.made}): ${tell(r)}`)
+      }
+    }
+    assert.ok(asked > 100, `the timings meet the case: ${asked}`)
+    assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
+  })
+  it('nor is 0.36.0 asked, which would not reply', async () => {
+    for (const scenario of families.get('slow, and dialled again')) {
+      for (const [lower, higher] of PAIRS.slice(1)) assert.equal((await runScenario(scenario, { lower, higher })).asked, 0, scenario.name)
+    }
+  })
+  it('another call when the peer whose offer won is back, and no server says so', () => run('gave way, and dialled again', always))
+
   // Issue #700. Here the runs count too in which 0.36.0 begins its dial while it answers, and its own dial may fail; the pair connects.
   // Not asked where the page on 0.36.0 has the lower id: there each side can give way to the offer of the other, whatever this one does.
   it('a page that is loaded again dials as the fresh offer comes, and never connects to one offer twice', async () => {
