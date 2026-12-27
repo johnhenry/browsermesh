@@ -132,6 +132,7 @@ export class WebSocketTransport {
   #refusal = null
   #replacedHandlers = new Set()
   #peerRegisteredHandlers = new Set()
+  #peerAbsentHandlers = new Set()
 
   #primaryReconnect = { attempts: 0, timer: null, halted: false }
   #sigReconnect = { attempts: 0, timer: null, halted: false }
@@ -317,6 +318,24 @@ export class WebSocketTransport {
   onPeerRegistered(handler) {
     this.#peerRegisteredHandlers.add(handler)
     return () => this.#peerRegisteredHandlers.delete(handler)
+  }
+
+  /**
+   * Be told each time the server says that a pod is not there: a signalling server's `peer-left`, or its error that a message for
+   * the pod could not be delivered. What was sent to the pod before may not have reached it, or only a page that is gone since.
+   * @param {(podId: string) => void} handler
+   * @returns {() => void} unsubscribe
+   */
+  onPeerAbsent(handler) {
+    this.#peerAbsentHandlers.add(handler)
+    return () => this.#peerAbsentHandlers.delete(handler)
+  }
+
+  #tell(handlers, podId) {
+    if (typeof podId !== 'string' || !podId || podId === this.#podId) return
+    for (const handler of [...handlers]) {
+      try { handler(podId) } catch { /* a handler error must not break frame handling */ }
+    }
   }
 
   /**
@@ -680,6 +699,7 @@ export class WebSocketTransport {
         return
       case 'error':
         this.#onLog(`[ws-transport] relay error: ${data.message}`)
+        this.#tell(this.#peerAbsentHandlers, data.target) // only named when a message for that pod was not delivered
         return
       default:
         return
@@ -703,10 +723,7 @@ export class WebSocketTransport {
       case 'peer-joined': {
         this.#stampPeer(data.podId, data.verified === true)
         this.#learnPeer(data.podId)
-        if (typeof data.podId !== 'string' || !data.podId || data.podId === this.#podId) return true
-        for (const handler of [...this.#peerRegisteredHandlers]) {
-          try { handler(data.podId) } catch { /* a handler error must not break frame handling */ }
-        }
+        this.#tell(this.#peerRegisteredHandlers, data.podId)
         return true
       }
       case 'peer-left': {
@@ -715,6 +732,7 @@ export class WebSocketTransport {
           this.#hintedPeers.delete(data.podId)
           this.#serverVerifiedPeers.delete(data.podId)
         }
+        this.#tell(this.#peerAbsentHandlers, data.podId)
         return true
       }
       default:
@@ -761,6 +779,7 @@ export class WebSocketTransport {
         return
       case 'error':
         this.#onLog(`[ws-transport] signaling error: ${data.message}`)
+        this.#tell(this.#peerAbsentHandlers, data.target)
         return
       default:
         return

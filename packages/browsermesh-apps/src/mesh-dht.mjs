@@ -110,6 +110,7 @@ export function shareTransport(rawTransport) {
   return {
     get refusal() { return rawTransport.refusal ?? null },
     onPeerRegistered: (cb) => rawTransport.onPeerRegistered?.(cb) ?? (() => {}),
+    onPeerAbsent: (cb) => rawTransport.onPeerAbsent?.(cb) ?? (() => {}),
     send: (msg) => rawTransport.send(msg),
     onMessage: (cb) => {
       ensureSubscribed()

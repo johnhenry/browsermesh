@@ -573,12 +573,14 @@ export class WebRTCPeerConnection {
    * Sets up the RTCPeerConnection, creates a DataChannel, and returns
    * the offer to be sent through signaling.
    *
+   * @param {object} [options]
+   * @param {boolean} [options.replace=false] - Close the attempt before this one, if there is one and it is not open: the peer it
+   *   was made with is gone. Without it the peer may still be opening that one, and is not to see it closed.
    * @returns {Promise<{type: 'offer', sdp: string}>}
    */
-  async createOffer() {
+  async createOffer({ replace = false } = {}) {
     this.#ensureNotClosed()
-    // An attempt that came to nothing is over with this one. (An open connection goes on until the peer has the offer.)
-    if (this.#pc && !this.isOpen) this.#releasePeerConnection()
+    if (replace && !this.isOpen) this.#releasePeerConnection()
     this.#dropOwnOffer()
     this.#forgetPeerOffers()
     const pc = this.#pc = new RTCPeerConnection(this.#rtcConfig())

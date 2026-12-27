@@ -221,6 +221,14 @@ export function createWebRTCTransportFactory({
   const wiredIce = new Set()
   const iceKey = (remotePodId, connectionId) => `${remotePodId} ${connectionId}`
 
+  function sendCandidate(remotePodId, candidate, connectionId) {
+    try {
+      signaling.send('webrtc-ice', remotePodId, candidate, connectionId)
+    } catch (err) {
+      log('webrtc-negotiator:ice-send-failed', { remotePodId, connectionId, error: err?.message || String(err) })
+    }
+  }
+
   /**
    * Get (or create) the WebRTCPeerConnection for a peer + connectionId, and
    * make sure its locally-gathered ICE candidates get relayed exactly once,
@@ -232,12 +240,10 @@ export function createWebRTCTransportFactory({
     if (!wiredIce.has(key)) {
       wiredIce.add(key)
       conn.onIceCandidate((candidate) => {
-        offering.get(key)?.candidates.push(candidate)
-        try {
-          signaling.send('webrtc-ice', remotePodId, candidate, connectionId)
-        } catch (err) {
-          log('webrtc-negotiator:ice-send-failed', { remotePodId, connectionId, error: err?.message || String(err) })
-        }
+        const dial = offering.get(key)
+        dial?.candidates.push(candidate)
+        if (dial?.waits) return // sent after the offer: a peer has no use for it before
+        sendCandidate(remotePodId, candidate, connectionId)
       })
       conn.onClose(() => wiredIce.delete(key))
       // A connection the transport closed because the peer did not prove its identity is announced, with why.
@@ -361,11 +367,18 @@ export function createWebRTCTransportFactory({
    */
   const offering = new Map()
 
+  /** key -> `{ sdp, done }` of the offer that is being answered; `done` resolves to whether it was. */
+  const answering = new Map()
+
   // Callee side: answer any inbound offer automatically. Registered once,
   // for the lifetime of this factory, so a peer that only ever receives
   // connections (never calls negotiate() itself) still gets connected.
   signaling.onOffer(async (fromPodId, offer, connectionId = DEFAULT_CONNECTION_ID) => {
     const key = iceKey(fromPodId, connectionId)
+    if (offer?.sdp && answering.get(key)?.sdp === offer.sdp) {
+      log('webrtc-negotiator:offer-repeated', { from: fromPodId, connectionId })
+      return // the answer to the first copy is one to this
+    }
     let entry = null
     let early = null // the adapter made ahead of the connection opening (see below)
     // A fresh offer for a connection this side still holds is a peer that started over (a page loaded again, a node made
@@ -390,6 +403,10 @@ export function createWebRTCTransportFactory({
       log('webrtc-negotiator:glare-yielded', { from: fromPodId, connectionId })
       mine.yield() // our dial stops waiting for an answer and takes the connection the peer's offer opens
     }
+    const turn = { sdp: offer?.sdp }
+    turn.done = new Promise((resolve) => { turn.end = resolve })
+    const answered = (ok) => { if (answering.get(key) === turn) answering.delete(key); turn.end(ok) }
+    answering.set(key, turn)
     offering.delete(key) // the connection is made on the peer's offer from here on
     try {
       // An offer for a connection that is already open (a renegotiation) or already counted takes no slot.
@@ -411,6 +428,7 @@ export function createWebRTCTransportFactory({
         if (held) early.hold?.()
       }
       const answer = await conn.handleOffer(offer)
+      answered(true) // a copy that comes later gets the same answer again
       // A renegotiation (an ICE restart) keeps the channel and everything over it: the peer did not start over.
       restarted = held && answer?.renegotiation !== true
       if (!restarted) early?.release?.()
@@ -438,6 +456,8 @@ export function createWebRTCTransportFactory({
         if (held) closeQuietly(entry.conn)
       }
       log('webrtc-negotiator:offer-failed', { from: fromPodId, connectionId, error: err?.message || String(err) })
+    } finally {
+      answered(false) // unless it was
     }
   })
 
@@ -493,16 +513,17 @@ export function createWebRTCTransportFactory({
     let answered = false
     let resendTimer = null
     let unsent = false
-    const sendOffer = () => { unsent = signaling.send('webrtc-offer', remotePodId, { ...sentOffer, glare: GLARE_VERSION }, connectionId) === false }
-    /** For a peer that got nothing so far: the offer, and the candidates that went out after it. */
-    const sendAgain = () => {
-      try {
-        sendOffer()
-        if (!unsent) for (const candidate of dial.candidates) signaling.send('webrtc-ice', remotePodId, candidate, connectionId)
-      } catch { /* the signalling transport is down: the answer timeout says so */ }
+    let gone = false // the peer was not there, since the offer went out
+    /** The offer, and the candidates there are so far. */
+    const sendOffer = () => {
+      gone = false
+      unsent = signaling.send('webrtc-offer', remotePodId, { ...sentOffer, glare: GLARE_VERSION }, connectionId) === false
+      if (!unsent) for (const candidate of dial.candidates) sendCandidate(remotePodId, candidate, connectionId)
     }
+    const sendAgain = () => { try { sendOffer() } catch { /* the signalling transport is down: the answer timeout says so */ } }
     const dial = {
-      candidates: [], // of the offer that is out
+      candidates: [], // of the offer
+      get waits() { return !sentOffer },
       yield: () => giveWay(),
       get answered() { return answered },
       resendIfUnanswered() {
@@ -537,17 +558,11 @@ export function createWebRTCTransportFactory({
     const mayRepeat = () => sentOffer && !gaveWay && offering.get(key) === dial
     // The peer was not there when the offer was sent, or it was reloaded since, perhaps after it answered. A page that only lost its
     // connection to the server gives the same answer again, and nothing changes; one that started over answers anew.
+    // Only then: an offer that merely crossed the registration is there already, and a second one that arrives with it, at a page
+    // that is busy or asleep, makes an older release drop both.
+    const unsubscribeAbsent = signaling.onPeerAbsent?.((podId) => { if (podId === remotePodId) gone = true })
     const unsubscribeRegistered = signaling.onPeerRegistered?.((podId) => {
-      if (podId !== remotePodId || !mayRepeat()) return
-      if (!answered) {
-        // The offer may have crossed this message, and be there already: a copy goes out only if no answer comes.
-        clearTimeout(resendTimer)
-        resendTimer = null
-        dial.resendIfUnanswered()
-        return
-      }
-      answered = false // what it answered before may be gone, so an offer of its own is glare again
-      dialing.set(key, dial)
+      if (podId !== remotePodId || !mayRepeat() || !(answered || gone)) return
       sendAgain()
     })
 
@@ -561,19 +576,23 @@ export function createWebRTCTransportFactory({
       })
       unanswered.catch(() => {})
       let done = false
+      // The peer's offer came just before this dial: the connection is being made on it, so this dial needs no offer of its own.
+      let theirs = false
+      while (!theirs && answering.has(key)) theirs = await Promise.race([answering.get(key).done, unanswered])
       while (!done) {
-        dialing.set(key, dial)
-        offering.set(key, dial)
+        if (!theirs) { dialing.set(key, dial); offering.set(key, dial) }
         answered = false
         sentOffer = null
         unsent = false
         dial.candidates = []
         gaveWay = false
         const gaveWayPromise = new Promise((resolve) => { giveWay = () => { gaveWay = true; resolve('gave-way') } })
+        if (theirs) giveWay()
+        theirs = false
         const answer = nextAnswer()
-        let offer
+        let offer = null
         try {
-          offer = await conn.createOffer()
+          if (!gaveWay) offer = await conn.createOffer({ replace: opened !== null })
         } catch (err) {
           if (gaveWay) offer = null // the peer's offer replaced the connection this one was being made on
           else throw err
@@ -624,6 +643,7 @@ export function createWebRTCTransportFactory({
       throw failed(err)
     } finally {
       unsubscribe()
+      unsubscribeAbsent?.()
       unsubscribeRegistered?.()
       clearInterval(again)
       clearTimeout(answerTimer)

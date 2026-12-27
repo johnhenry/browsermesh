@@ -125,6 +125,16 @@ export class MeshSignalingChannel {
   }
 
   /**
+   * Be told when the signalling server says that a peer is not there: it left, or a message for it could not be delivered.
+   * If the transport passes that on, as for `onPeerRegistered()`.
+   * @param {(podId: string) => void} cb
+   * @returns {() => void} Unsubscribe function.
+   */
+  onPeerAbsent(cb) {
+    return this.#transport.onPeerAbsent?.(cb) ?? (() => {})
+  }
+
+  /**
    * Open the underlying transport (no-op if it has no `open()`).
    * @returns {Promise<void>}
    */
