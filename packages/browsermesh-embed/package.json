@@ -37,6 +37,6 @@
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
-    "@johnhenry/browsermesh-pod": "^0.6.1"
+    "@johnhenry/browsermesh-pod": "^0.7.0"
   }
 }
