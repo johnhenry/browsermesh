@@ -174,6 +174,25 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
     assert.deepEqual(w.sent, ['webrtc-offer offer 1', 'webrtc-answer to theirs', 'webrtc-offer offer 2'])
   })
 
+  it('an offer that won and is not answered goes out again; a fresh one, if the dial has replaced its first already', async () => {
+    const slow = setup('a') // the lower id, so its offer wins
+    slow.dial('far').catch(() => {})
+    await turns()
+    slow.offerFrom()
+    await later(GLARE_RESEND_MS)
+    assert.deepEqual(slow.sent, ['webrtc-offer offer 1', 'webrtc-offer offer 1'])
+
+    const reloaded = setup('a')
+    reloaded.dial('far').catch(() => {})
+    await turns()
+    reloaded.absent()
+    reloaded.register(null)
+    await later(REPEAT_DELAY_MS)
+    reloaded.offerFrom()
+    await later(GLARE_RESEND_MS)
+    assert.deepEqual(reloaded.sent, ['webrtc-offer offer 1', 'webrtc-offer offer 2', 'webrtc-offer offer 3'])
+  })
+
   it('a dial that begins while an offer of the page is being answered comes back with that connection', async () => {
     const w = setup()
     w.offerFrom()

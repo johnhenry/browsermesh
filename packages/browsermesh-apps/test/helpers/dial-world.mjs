@@ -73,7 +73,7 @@ class PC {
   #candidates = 0
   #early = []
   #version = 0
-  taken = new Set() // the lives of the peer that have begun to connect to it
+  taken = new Set() // the connections of the peer, in all its lives, that have begun to connect to it
   constructor() {
     this.node = owner.getStore()
     this.world = this.node.world
@@ -131,7 +131,7 @@ class PC {
     this.remoteDescription = description
     if (description.type === 'offer') {
       const offerer = this.world.pcs.find((pc) => description.sdp.includes(`a=ice-ufrag:u${pc.id}\r`))
-      if (offerer) offerer.taken.add(this.node)
+      if (offerer) offerer.taken.add(this)
     }
     this.signalingState = description.type === 'offer' ? 'have-remote-offer' : 'stable'
     this.#fire(ICE_GIVES_UP_MS, () => { if (this.connectionState !== 'connected') this.#become('failed') })
@@ -343,7 +343,7 @@ export async function runScenario({ events, latency = 50, candidatesLate = 0, pa
     known: live.map((node) => node.connection?.isOpen === true),
     // Connections of a live node that work and that its manager does not have.
     unknown: world.pcs.filter((pc) => pc.connectionState === 'connected' && !pc.node.dead && pc.partner.connectionState === 'connected' && !pc.partner.node.dead).length / 2 - (live.every((node) => node.connection?.isOpen) ? 1 : 0),
-    // Connections made on an offer that two lives of the peer have taken: the real stack closes some of them (#570).
+    // Connections made on an offer that two connections of the peer, in one life or in two, have taken: the real stack closes some of them (#570, #700).
     shared: world.shared,
     // The releases of the nodes that began a dial while they were answering an offer of the peer.
     collided: world.collided,

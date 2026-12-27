@@ -76,6 +76,9 @@ export function* scenarios() {
       for (const own of [0, 60, 1450]) yield { ...base, family: 'reload and dial', name: `${what}, and dials ${own} ms after`, events: [[0, 'dial', a], [at, 'reload', b, away], [at + away + own, 'dial', b]] }
     }
 
+    // The page that was loaded again dials just as the fresh offer comes in (issue #700).
+    for (const own of range(380, 430, 1)) yield { family: 'dials as the fresh offer comes', name: `${a} dials ${b} that reloads at 20 ms for 300 ms, and dials ${own} ms after`, events: [[0, 'dial', a], [20, 'reload', b, 300], [320 + own, 'dial', b]] }
+
     // The same side dials twice (issue #697): alone, and with all that can happen meanwhile.
     for (const latency of [5, 50]) for (const offset of [0, 1, 20, 60, 100, 150, 1000]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, ${latency} ms`, latency, events: [[0, 'dial', a], [offset, 'dial', a]] }
     for (const offset of [0, 20, 60, 150, 400, 1000]) {

@@ -77,7 +77,8 @@ export const GLARE_VERSION = 1
 /**
  * When this side's offer wins a glare (the other side's offer is dropped) and no answer has come this long after, the
  * offer is sent again: it may never have reached a peer that was not there yet when it was first sent. Longer than a
- * signalling round trip, so in a true glare the answer is in before this runs out and nothing is sent twice.
+ * signalling round trip, so in a true glare the answer is in before this runs out and nothing is sent twice. A dial that
+ * has replaced its first offer already sends a fresh one instead.
  */
 export const GLARE_RESEND_MS = 1500
 
@@ -599,7 +600,11 @@ export function createWebRTCTransportFactory({
         resendTimer = setTimeout(() => {
           resendTimer = null
           if (!sentOffer || answered || gaveWay || dialing.get(key) !== dial) return
-          sendAgain()
+          // The peer came, or was reloaded, during this dial, and its page dialled as the fresh offer came in: it may have begun to
+          // connect to that offer before it made its own, and a second connection to the same offer fails (#700). In any other
+          // dial the answer may only be slow, and a fresh offer begins all over: with 1.5 s each way, 6 s and not 3.
+          if (replace) offerAnew()
+          else sendAgain()
         }, GLARE_RESEND_MS)
         resendTimer.unref?.()
       },
@@ -630,6 +635,7 @@ export function createWebRTCTransportFactory({
     // begun fails now and then. Only then: an offer that merely crossed the registration is there already, and a copy that arrives
     // with it, at a page that is busy or asleep, makes an older release drop both.
     let offerAnew = () => {}
+    let replace = false // this dial has made an offer before the one that is out
     const unsubscribeAbsent = signaling.onPeerAbsent?.((podId) => { if (podId === remotePodId) gone = true })
     const unsubscribeRegistered = signaling.onPeerRegistered?.((podId) => {
       if (podId !== remotePodId || !mayRepeat() || !(answered || gone)) return
@@ -661,7 +667,6 @@ export function createWebRTCTransportFactory({
     let opened = null // settles for the whole dial, whatever offer the connection opens on
     try {
       let done = false
-      let replace = false
       // The peer's offer came just before this dial: the connection is being made on it, so this dial needs no offer of its own.
       let theirs = false
       while (!theirs && answering.has(key)) theirs = await Promise.race([answering.get(key).done, call.ended])
