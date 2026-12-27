@@ -885,6 +885,27 @@ describe('identity binding: a connection that changes', () => {
     assert.deepEqual([events.msgA.slice(had[0]), events.msgB.slice(had[1])], [[{ to: 'a' }], [{ to: 'b' }]])
   }
 
+  it('both sides make a new offer: what the peer still sends on the bound connection counts, and then that one is closed (#701)', async () => {
+    const made = []
+    const prev = globalThis.RTCPeerConnection
+    globalThis.RTCPeerConnection = class extends FakePC { constructor(c) { super(c); made.push(this) } }
+    const p = await boundPair()
+    const { a, b, events } = p
+    try {
+      const offer = await a.createOffer()
+      b.send({ still: 'here' })
+      await turns()
+      assert.deepEqual(events.msgA, [{ still: 'here' }])
+      await b.createOffer()
+      const answer = await b.handleOffer(offer) // the offer of a wins
+      await a.handleAnswer(answer)
+      await Promise.all([p.when(a, 'connected'), p.when(b, 'connected')])
+      await turns()
+      await carries(p)
+      assert.equal(made.filter((pc) => !pc.closed).length, 2, 'one connection each')
+    } finally { globalThis.RTCPeerConnection = prev; a.close(); b.close() }
+  })
+
   for (const older of [false, true]) {
     const who = older ? 'an older peer (unsigned descriptions)' : 'a peer that signs'
     it(`${who}: a renegotiation offer with another certificate is refused, and the connection stays as it was`, async () => {
@@ -1036,9 +1057,14 @@ describe('identity binding: a connection that changes', () => {
     const x = await another()
     await x.pc.setRemoteDescription(await b.handleOffer(x.offer))
     await turns()
-    await b.handleAnswer(await a.handleOffer(await b.createOffer()))
-    await until(() => a.bound && b.bound)
+    const offer = await b.createOffer()
     x.channel.send(JSON.stringify({ from: 'another' }))
+    await turns()
+    assert.deepEqual(got, [])
+    await b.handleAnswer(await a.handleOffer(offer))
+    await until(() => a.bound && b.bound)
+    await turns()
+    assert.equal(x.channel.readyState, 'closed') // since #701: nothing comes in on it any more
     a.send({ from: 'a' })
     await turns()
     assert.deepEqual(got, [{ from: 'a' }])

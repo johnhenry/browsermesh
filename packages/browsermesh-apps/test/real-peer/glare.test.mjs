@@ -106,6 +106,23 @@ describeIfReal('two peers that dial each other at once', () => {
     }
   })
 
+  it('connected, and both dial again: the connection before the new one is closed on both sides (#701)', async () => {
+    const { a, b } = await pair()
+    const made = []
+    globalThis.RTCPeerConnection = class extends ndc.RTCPeerConnection { constructor(config) { super(config); made.push(this) } }
+    await dial(a, b)
+    await waitFor(() => b.hasActiveSession(a.podId), WEBRTC_TIMEOUT_MS, 'b to have a session')
+    await Promise.all([dial(a, b), dial(b, a)])
+    await waitFor(() => made.filter((pc) => pc.connectionState === 'connected').length === 2, WEBRTC_TIMEOUT_MS, 'one open connection on each side')
+    const got = []
+    a.onIncomingData((from, data) => got.push(data))
+    b.onIncomingData((from, data) => got.push(data))
+    await waitFor(() => a.hasActiveSession(b.podId) && b.hasActiveSession(a.podId), WEBRTC_TIMEOUT_MS, 'a session on each side')
+    await a.sendTo(b.podId, JSON.stringify({ type: 'hello' }))
+    await b.sendTo(a.podId, JSON.stringify({ type: 'hello' }))
+    await waitFor(() => got.length === 2, WEBRTC_TIMEOUT_MS, 'a message each way')
+  })
+
   it('after the connection closes, the node says the peer is not reachable, and a new dial works', async () => {
     const { a, b } = await pair()
     await dial(a, b)

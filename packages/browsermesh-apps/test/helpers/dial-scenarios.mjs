@@ -93,6 +93,11 @@ export function* scenarios() {
       for (const busy of [1600, 4000]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, and ${b} sleeps ${busy} ms`, events: [[-10, 'busy', b, busy], ...both] }
       for (const at of [60, 128, 200]) for (const away of [100, 1000]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, and ${b} reloads at ${at} ms for ${away} ms`, events: [...both, [at, 'reload', b, away]] }
     }
+    // They are connected, and both dial again (issue #701).
+    for (const latency of [5, 50, 300]) for (const pairMs of [30, 1000]) for (const times of [0, 0.5, 0.95, 1.1, 1.5, 2, 2.5, 3.5, 5]) {
+      const again = latency * 6 + pairMs + 500
+      yield { family: 'connected, and both dial again', name: `${a} first, ${b} ${times * latency} ms later, ${latency} ms, ${pairMs} ms to pair`, latency, pairMs, events: [[0, 'dial', a], [again, 'dial', a], [again + times * latency, 'dial', b]] }
+    }
     // The server says nothing of who comes and goes (#698), and the second call is made because the peer is back.
     for (const latency of [5, 50]) for (const at of [2, 60, 130, 200]) for (const away of [300, 1000, 3000]) for (const after of [5, 50, 2000]) {
       yield { family: 'dialled again', name: `${a} dials ${b} that reloads at ${at} ms for ${away} ms, and again ${after} ms after, ${latency} ms`, latency, silent: true, pairMs: 100, openMs: 50, events: [[0, 'dial', a], [at, 'reload', b, away], [at + away + after, 'dial', a]] }

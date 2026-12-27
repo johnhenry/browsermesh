@@ -2191,8 +2191,39 @@ describe('an offer after an attempt that came to nothing', () => {
       _lastMockDC.readyState = 'open'
       _lastMockDC.onopen()
       assert.equal(conn.isOpen, true)
+      assert.deepEqual(made.map((pc) => pc.closed), [true, true, false], 'the peer is on the new one now')
       await conn.createOffer({ replace: true })
-      assert.deepEqual(made.map((pc) => pc.closed), [false, true, false, false])
+      assert.deepEqual(made.map((pc) => pc.closed), [true, true, false, false])
+      conn.close()
+      assert.deepEqual(made.map((pc) => pc.closed), [true, true, true, true])
     } finally { globalThis.RTCPeerConnection = prev }
+  })
+
+  it('the open connection before it is used until the new one is open, and its end says nothing about the new one (#701)', async () => {
+    const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b', iceServers: [] })
+    const got = [], errors = []
+    let closes = 0
+    conn.onMessage((m) => got.push(m))
+    conn.onError((e) => errors.push(e))
+    conn.onClose(() => { closes += 1 })
+    const open = async () => {
+      await conn.createOffer()
+      const [pc, dc] = [_lastMockPC, _lastMockDC]
+      return { pc, dc, done() { dc.onopen() } }
+    }
+    const first = await open()
+    first.done()
+    const second = await open()
+    first.dc.onmessage({ data: '"before the answer"' })
+    assert.deepEqual(got, ['before the answer'])
+    // What a browser does when the peer closes the RTCPeerConnection, as it does when it answers.
+    first.dc.onerror({ error: new Error('User-Initiated Abort') })
+    first.dc.onclose()
+    assert.deepEqual([errors.length, closes, conn.state], [0, 0, 'connecting'])
+    assert.equal(first.pc.closed, true)
+    second.done()
+    assert.equal(conn.isOpen, true)
+    assert.equal(second.pc.closed, false)
+    conn.close()
   })
 })

@@ -64,6 +64,10 @@ describe('WebRTC dials at many timings', () => {
   )))
 
   it('dialled twice', () => run('dialled twice', always))
+  // Also with 0.36.0 on one side: this version closes the connection before the new one, and the other side sees it closed.
+  it('connected, and both dial again: one connection is left (#701)', () => run('connected, and both dial again', (r, about) => (
+    always(r, about) ?? (r.unknown !== 0 ? 'the connection before is still open' : null)
+  )))
   it('dialled again when the peer is back, and no server says so', () => run('dialled again', always))
 
   // Issue #700. Here the runs count too in which 0.36.0 begins its dial while it answers, and its own dial may fail; the pair connects.
