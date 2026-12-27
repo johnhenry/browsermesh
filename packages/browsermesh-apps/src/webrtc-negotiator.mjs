@@ -396,7 +396,8 @@ export function createWebRTCTransportFactory({
    */
   const lastAnswered = new Map()
   // The peer lost the server, and the answer may have gone out meanwhile. One that started over, or has the answer, ignores it: from
-  // version 2 only, since 0.36.0 would take it for the answer to whatever offer it has out.
+  // version 2 only, since 0.36.0 would take it for the answer to whatever offer it has out, and only if the answer says which offer it
+  // is for (`answers`): this side's browsermesh-transport writes that from 0.16.3 on, and earlier ones are allowed.
   signaling.onPeerRegistered?.((podId) => { for (const turn of lastAnswered.values()) if (turn.from === podId && turn.knows) turn.again() })
 
   // Callee side: answer any inbound offer automatically. Registered once,
@@ -471,7 +472,7 @@ export function createWebRTCTransportFactory({
       send()
       log('webrtc-negotiator:answered', { from: fromPodId, connectionId })
       if (!conn.isOpen && answer?.renegotiation !== true) {
-        const last = { from: fromPodId, id: offerId(offer.sdp), knows: Number(offer.glare) >= 2, candidates: turn.candidates, again: () => { try { send() } catch { return /* the signalling transport is down */ } for (const c of turn.candidates) sendCandidate(fromPodId, c, connectionId) } }
+        const last = { from: fromPodId, id: offerId(offer.sdp), knows: Number(offer.glare) >= 2 && typeof answer?.answers === 'string', candidates: turn.candidates, again: () => { try { send() } catch { return /* the signalling transport is down */ } for (const c of turn.candidates) sendCandidate(fromPodId, c, connectionId) } }
         lastAnswered.set(key, last)
         waitForOpen(conn, defaultOpenTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS).catch(() => {}).then(() => { if (lastAnswered.get(key) === last) lastAnswered.delete(key) })
       }

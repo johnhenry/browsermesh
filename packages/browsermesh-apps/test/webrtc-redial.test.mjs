@@ -274,11 +274,11 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
   })
 
   describe('an answer whose peer registers again before the connection is open (#703)', () => {
-    const answered = async (glare) => {
+    const answered = async (glare, says = { answers: 'T1' }) => {
       const w = setup()
       w.page = { name: 'A', connects: false }
       const { handleOffer } = w.conn
-      w.conn.handleOffer = async (offer) => { w.candidate('candidate 1'); return handleOffer(offer) }
+      w.conn.handleOffer = async (offer) => { w.candidate('candidate 1'); return { ...await handleOffer(offer), ...says } }
       w.dial('far').catch(() => {}) // so that the candidates are watched
       await turns()
       w.offerFrom('theirs', { glare })
@@ -300,7 +300,8 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
       open.connect()
       await turns()
       const old = await answered(1)
-      for (const w of [open, old]) {
+      const unmarked = await answered(2, {}) // browsermesh-transport before 0.16.3: no page can tell which offer it is for
+      for (const w of [open, old, unmarked]) {
         w.sent.length = 0
         w.register()
         assert.deepEqual(w.sent.filter((m) => m.startsWith('webrtc-answer')), [])
