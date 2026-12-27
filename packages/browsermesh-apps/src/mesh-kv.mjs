@@ -148,8 +148,9 @@
  *
  * `MeshKv` itself also emits `mesh-kv:revocation-overridden` `{storeId, pubKey,
  * scopes, by}`: `grant-log:revocation-overridden`, see there, with `scopes` as
- * in `revoke()`; and `mesh-kv:revocation-ignored` `{storeId, pubKey, scopes}`,
- * for `grant-log:revocation-ignored`.
+ * in `revoke()`; `mesh-kv:revocation-ignored` `{storeId, pubKey, scopes}`,
+ * for `grant-log:revocation-ignored`; and `mesh-kv:admin-not-told` `{storeId,
+ * to, neverAnswered}`, for `grant-log:admin-not-told`.
  *
  * `grant-log:*` events (`grant-log:grant-applied`, etc.) are also available,
  * unchanged, on `MeshKv`'s internal `GrantLog` `attachService()` handle, but
@@ -626,6 +627,7 @@ export class MeshKv {
       onLog: this.#onLog,
     }))
     this.#grantLogApi = grantLogApi
+    grantLogHandle.on('grant-log:admin-not-told', ({ to, neverAnswered }) => this.#events.emit('mesh-kv:admin-not-told', { storeId: store, to, neverAnswered }))
 
     const kvHandle = attachService(node, network, createMeshKvService({
       storeId: store,

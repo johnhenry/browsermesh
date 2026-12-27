@@ -116,13 +116,17 @@ async function createAdmins(t, count, { records = 0, atOnce, ...opts } = {}) {
     const wallet = new IdentityWallet({ identityManager: new MeshIdentityManager({}) })
     const { podId } = await wallet.createIdentity(`admin-${i}`)
     const node = links.node({ podId, wallet })
-    const admin = { podId, node, api: null, handle: null, notTold: [] }
+    const admin = { podId, node, api: null, handle: null, notTold: [], silent: [] }
     admin.open = () => {
       admin.handle = attachService(node, null, createGrantLogService({
         resource: RESOURCE,
         founder: admins[0]?.podId ?? podId,
         onReady: (api) => { admin.api = api },
-        onLog: (kind, detail) => { if (kind === 'grant-log-service:admin-not-told') admin.notTold.push(detail.to) },
+        onLog: (kind, detail) => {
+          if (kind !== 'grant-log-service:admin-not-told') return
+          admin.notTold.push(detail.to)
+          admin.silent.push(detail.neverAnswered)
+        },
       }))
     }
     admin.open()
@@ -300,7 +304,7 @@ describe('an admin that cannot be told', { concurrency: true }, () => {
     links.sent.length = 0
     await alice.api.grant('dave', 'read')
     await waitFor(() => alice.notTold.length > 0, 'it is given up', 150_000)
-    assert.deepEqual(alice.notTold, [bob.podId])
+    assert.deepEqual([alice.notTold, alice.silent], [[bob.podId], [false]])
     const before = transfers()
     assert.ok(before <= 6, `${before} transfers`)
     await sleep(3000)
@@ -472,6 +476,93 @@ describe('one peer does not hold up the others', { concurrency: true }, () => {
     links.connect(podId, to)
     return node
   }
+
+  it('a log that has no admin any more: other nodes are answered as with one, and an admin it does not know can still send its log', { timeout: 90_000 }, async (t) => {
+    const { links, admins: [alice, bob, carol] } = await createAdmins(t, 3, { records: 50 })
+    await alice.api.revoke(bob.podId, 'admin')
+    await alice.api.revoke(carol.podId, 'admin')
+    await waitFor(() => [bob, carol].every(({ api }) => api.effective().admins.length === 1), 'only alice is one')
+    links.disconnect(carol.podId, bob.podId)
+    links.disconnect(carol.podId, alice.podId)
+    await alice.api.grant(bob.podId, 'admin') // carol does not hear of these two
+    await alice.api.grant(carol.podId, 'admin').catch(() => {})
+    await waitFor(() => bob.api.effective().admins.includes(carol.podId), 'bob knows of both')
+    await alice.api.revoke(alice.podId, 'admin').catch(() => {})
+    links.connect(alice.podId, carol.podId)
+    await waitFor(() => carol.api.effective().admins.length === 0, 'carol knows of no admin')
+    assert.ok(knows('someone', 'extra-49')(carol))
+
+    links.sent.length = 0
+    const node = await connectNode(links, carol.podId)
+    for (let i = 0; i < 6; i += 1) {
+      await node.sendTo(carol.podId, have('99999-x', `store-${i % 2}`))
+      await sleep(1000)
+    }
+    const got = links.sent.filter(({ to, data }) => to === node.podId && isNew(data))
+    assert.ok(got.every(({ data }) => data.have?.ack), JSON.stringify(got).slice(0, 300))
+
+    links.connect(bob.podId, carol.podId)
+    await waitFor(() => carol.api.effective().admins.includes(bob.podId), 'carol has the log of bob', 30_000)
+  })
+
+  /** A store that is new on its node; the founder is away, and it does not know the two other admins. */
+  async function newStore(t) {
+    let cut = () => false
+    const { links, admins } = await createAdmins(t, 3, { records: 3000, drop: (from, to, data) => cut(from, to, data) })
+    const [alice, bob, carol] = admins
+    const wallet = new IdentityWallet({ identityManager: new MeshIdentityManager({}) })
+    const { podId } = await wallet.createIdentity('dave')
+    const node = links.node({ podId, wallet })
+    for (const admin of admins) links.disconnect(admin.podId, podId)
+    await alice.api.grant(podId, 'admin').catch(() => {})
+    await waitFor(() => [bob, carol].every(({ api }) => api.effective().admins.includes(podId)), 'the others know of dave')
+    links.disconnect(alice.podId, bob.podId)
+    links.disconnect(alice.podId, carol.podId)
+    const dave = { podId, node, api: null }
+    const handle = attachService(node, null, createGrantLogService({ resource: RESOURCE, founder: alice.podId, onReady: (api) => { dave.api = api } }))
+    t.after(() => handle.teardown())
+    return { links, alice, bob, carol, dave, setCut: (fn) => { cut = fn } }
+  }
+
+  it('a store that is opened again asks the founder and the admins for the log', { timeout: 60_000 }, async (t) => {
+    const { links, admins: [alice, bob, carol, dave] } = await createAdmins(t, 4)
+    for (const { api } of [carol, dave]) await api.syncWith(bob.podId)
+    await alice.api.revoke(carol.podId, 'admin')
+    await waitFor(() => bob.api.effective().admins.length === 3, 'bob knows of it')
+    await sleep(500)
+    await bob.handle.teardown()
+    links.sent.length = 0
+    bob.open()
+    await sleep(500)
+    const asked = links.sent.filter(({ from, data }) => from === bob.podId && data.ask).map(({ to }) => to)
+    assert.deepEqual(asked.sort(), [alice.podId, dave.podId].sort())
+  })
+
+  it('a new store gets the log from another admin when the first one goes away in between', { timeout: 90_000 }, async (t) => {
+    const { links, bob, carol, dave, setCut } = await newStore(t)
+    let pages = 0
+    setCut((from, to, data) => {
+      if (from === bob.podId && to === dave.podId && data.page && (pages += 1) === 2) links.disconnect(bob.podId, dave.podId)
+      return false
+    })
+    links.connect(bob.podId, dave.podId)
+    links.connect(carol.podId, dave.podId)
+    await waitFor(() => knows('someone', 'extra-2999')(dave) && dave.api.effective().admins.length === 4, 'dave has the log', 30_000)
+    assert.ok(pages >= 2, `${pages} pages`)
+  })
+
+  it('a new store that has one record of the log gets the rest', { timeout: 90_000 }, async (t) => {
+    const { links, alice, bob, carol, dave } = await newStore(t)
+    const node = await connectNode(links, dave.podId)
+    const first = alice.api.toJSON().elements.filter(({ element }) => { const { pubKey, scope, signedBy } = JSON.parse(element); return pubKey === signedBy && scope === `${RESOURCE}:admin` })
+    assert.equal(first.length, 1)
+    await node.sendTo(dave.podId, { type: 'grant-log', resource: RESOURCE, orSet: { elements: first, tombstones: [] }, page: { id: 'first', i: 0, n: 1 } })
+    await sleep(500)
+    assert.equal(dave.api.effective().admins.length, 0, 'it says nothing yet')
+    links.connect(bob.podId, dave.podId)
+    links.connect(carol.podId, dave.podId)
+    await waitFor(() => knows('someone', 'extra-2999')(dave) && dave.api.effective().admins.length === 4, 'dave has the log')
+  })
 
   /** It opens its store again, and the others connect a moment later, when `node` has sent what it sends. */
   async function reopen(links, again, others, meanwhile) {
