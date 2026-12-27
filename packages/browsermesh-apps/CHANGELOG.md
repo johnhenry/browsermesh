@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.37.0
+
+### Minor Changes
+
+- be74f18: A peer that dials while a node is still being made gets its connection, with a transport that keeps early messages (`WebSocketTransport` of `browsermesh-pod` does from this release on). `MeshSignalingChannel` takes over its transport with its first listener and no longer when it is made, so that the messages reach the WebRTC negotiator.
+
+  New in `shareTransport()`: with the option `hold: true` it does not take over the raw transport with the first listener, but when `release()` is called on what it returns, so that all listeners are there for the messages that were kept. `createMeshNode({ enableDht: true })` uses it.
+
+### Patch Changes
+
+- d86b845: Two `connectToPeer()` calls for the same peer shortly after each other no longer end without a transport. The second one took the connection from the first, and each then used the answer meant for the other. A call that comes while a dial is under way now joins it: both get the same connection. Each keeps its own time limits, and when one runs out only that call fails. If the dial does not get on, a call that joins it makes it offer again.
+- 2d011c9: A dial of `createMeshNode()` and `createLeanMeshNode()` outlives a reload of the other page. The offer went out once, so when that page was reloaded during the dial and only listened afterwards, `connectToPeer()` ended without a transport after 15 s. The dial now offers again 0.2 s after the signalling server says that the page has registered, if the page had answered before or the server had said that it was not there. A dial that begins while this side is answering an offer of the same peer uses that connection; it could fail with "another offer replaced this connection" while the pair connected. A copy of the offer that is being answered is ignored, and the ICE candidates go out after the offer they belong to. An offer that did not leave, because the transport was not registered, goes out when it is. When the signalling transport says that it has given up for good (`refusal.final`), the dial fails at once instead of after 15 s; while it is refused and still trying, a dial that fails says so.
+
 ## 0.36.0
 
 ### Minor Changes
