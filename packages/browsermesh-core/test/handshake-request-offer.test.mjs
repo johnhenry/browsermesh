@@ -211,3 +211,128 @@ describe('HandshakeCoordinator: a request nobody understands (#507)', () => {
     }
   })
 })
+
+describe('HandshakeCoordinator: the signalling server refuses the registration (#683)', () => {
+  /** Looks at the messages only after a while, as over a network, and in their order. */
+  class Slow extends SignalingDouble {
+    receive(ws, data) {
+      const handle = () => super.receive(ws, data)
+      ws.last = (ws.last ?? tick(10)).then(handle)
+      return ws.last
+    }
+  }
+  /** A pod that dials as soon as connect() resolves, which is before the server has said anything. */
+  const early = async (net, id, factory = transportFactory()) => {
+    const signaler = new SignalingClient({ url: URL_, localPodId: id, _WebSocket: net.WebSocket })
+    signalers.push(signaler)
+    const coord = new HandshakeCoordinator({ localPodId: id, signalingClient: signaler, transportFactory: factory })
+    coord.onIncomingConnection(({ remotePodId, offer }) => coord.acceptConnection(remotePodId, offer))
+    await signaler.connect()
+    return { signaler, coord, calls: factory.calls }
+  }
+  const refused = (e) => {
+    assert.equal(e.code, 'REGISTRATION_REFUSED')
+    assert.match(e.message, /podId already registered/)
+    assert.equal(e.cause.message, 'podId already registered')
+    return true
+  }
+
+  for (const [name, me, other] of [['the side that offers', LO, HI], ['the side that asks for an offer', HI, LO]]) {
+    it(`${name}: every dial under way ends at once, and so does the next one`, async () => {
+      const { net } = network(new Slow())
+      await pod(net, other)
+      const first = await pod(net, me) // has the id
+      const second = await early(net, me)
+      const dials = [second.coord.connectToPeer(other), second.coord.connectToPeer(other, { timeout: 60_000 })]
+      assert.equal(second.signaler.connected, true, 'not refused yet')
+      for (const dial of dials) await assert.rejects(dial, refused)
+      assert.equal(second.signaler.connected, false)
+      await assert.rejects(second.coord.connectToPeer(other), refused)
+
+      first.signaler.disconnect()
+      await second.signaler.connect()
+      assert.equal(second.signaler.refusal, null)
+      assert.equal((await second.coord.connectToPeer(other, { timeout: 500 })).sessionInfo.remotePodId, other)
+    })
+  }
+
+  it('a dial of a direct endpoint does not need the server', async () => {
+    const { net } = network(new Slow())
+    await pod(net, LO)
+    const transport = { type: 'wsh-ws', state: 'connected', onClose() {} }
+    const { coord, signaler } = await early(net, LO, { async negotiate(_me, _other, _signaler, endpoints) { assert.ok(endpoints['wsh-ws']); return transport } })
+    await tick(40)
+    assert.equal(signaler.refusal.code, 'REGISTRATION_REFUSED')
+    assert.equal((await coord.connectToPeer(HI, { endpoints: { 'wsh-ws': { url: 'ws://direct.test' } } })).transport, transport)
+  })
+
+  it('a dial that has not sent its offer yet also says so', async () => {
+    const { net } = network(new Slow())
+    await pod(net, HI)
+    await pod(net, LO)
+    const factory = transportFactory()
+    const { negotiate } = factory
+    factory.negotiate = async (...args) => { await tick(40); return negotiate(...args) }
+    const second = await early(net, LO, factory)
+    await assert.rejects(second.coord.connectToPeer(HI), refused)
+  })
+
+  it('a connection that is there, or whose answer has come, goes on', async () => {
+    const { net } = network(new Slow())
+    await pod(net, HI)
+    await pod(net, 'pod-cccc')
+    const factory = transportFactory()
+    const { negotiate } = factory
+    let open
+    factory.negotiate = async (...args) => { // to pod-cccc: opens some time after the answer
+      const transport = await negotiate(...args)
+      if (args[1] !== HI) { const { connect } = transport; transport.connect = async () => { await connect.call(transport); await new Promise((r) => { open = r }) } }
+      return transport
+    }
+    const a = await early(net, LO, factory)
+    const there = await a.coord.connectToPeer(HI, { timeout: 500 })
+    const underWay = a.coord.connectToPeer('pod-cccc', { timeout: 500 })
+    await tick(40)
+    a.signaler.disconnect()
+    await pod(net, LO) // takes the id
+    await a.signaler.connect()
+    a.signaler.sendOffer('pod-cccc', { type: 'offer', sdp: 'o' })
+    a.signaler.sendOffer(HI, { type: 'offer', sdp: 'o' })
+    await tick(40)
+    assert.deepEqual(a.signaler.refusal.undelivered, ['pod-cccc', HI])
+    open()
+    assert.equal((await underWay).sessionInfo.remotePodId, 'pod-cccc')
+    assert.equal(await a.coord.connectToPeer(HI), there)
+  })
+
+  it('an error of the server before `registered` is no refusal while the connection stays, nor is a lost connection', async () => {
+    const { net } = network(new Slow())
+    const seen = []
+    const { signaler } = await early(net, LO)
+    signaler.onRegistrationRefused((e) => seen.push(e))
+    net.sockets[0]._serverSend({ type: 'registration-refused' }) // not a message type of the server
+    await tick()
+    signaler.disconnect()
+
+    const silent = network({ connect() {}, disconnect() {}, receive() {} })
+    const c = await early(silent.net, LO)
+    c.signaler.onRegistrationRefused((e) => seen.push(e))
+    silent.net.sockets[0]._serverSend({ type: 'error', message: 'something' })
+    await tick()
+    assert.equal(c.signaler.connected, true)
+    assert.equal(c.signaler.refusal, null)
+    c.signaler.disconnect()
+    assert.equal(c.signaler.refusal, null)
+    await c.signaler.connect()
+    silent.net.sockets[1]._serverClose(1006)
+    await tick()
+    assert.equal(c.signaler.refusal, null)
+    assert.deepEqual(seen, [])
+  })
+
+  it('a refusal with a code of the server: the same, with the refusal as `cause`', async () => {
+    const { net } = network(new Slow({ mode: 'authenticated' }))
+    const { coord, signaler } = await early(net, LO)
+    await assert.rejects(coord.connectToPeer(HI), (e) => e.code === 'REGISTRATION_REFUSED' && e.cause === signaler.lastAuthError && e.cause.code === 'auth-required')
+  })
+})
