@@ -187,13 +187,13 @@ These events tell an admin that something did not work out:
 
 | Event | When | What to do |
 | --- | --- | --- |
-| `grant-log:admin-not-told` (`{ resource, to }`) | An admin that is connected has not taken the grants after six tries. The next try is when it connects or when something is granted | Check that the admin `to` has the store open |
+| `grant-log:admin-not-told` (`{ resource, to }`) | The logs of this admin and the connected admin `to` could not be made the same after six tries, which takes about two minutes. It does not come for an admin whose store has not been open since you opened yours. The next try is when `to` connects or sends a message, or when something is granted | Check that `to` has the store open. No event does not mean that every admin has the grants |
 | `cloud-storage:revocation-overridden`, `mesh-kv:revocation-overridden` | A grant by another admin arrived that is newer than your revocation, for example because its clock is ahead. The peer has access again | Call `revoke()` again if the revocation should hold |
 | `cloud-storage:revocation-ignored`, `mesh-kv:revocation-ignored` | You had been removed as an admin and did not know it yet, so your revocation does not count | Ask an admin to revoke |
 
 The revocation events cover only what was revoked since the store was opened. After a reload nobody is told, so if the clocks may differ, call `revoke()` again when the admins are connected. With `createGrantLogService()` directly, their names start with `grant-log:`.
 
-`store.on()` gives you the revocation events. `grant-log:admin-not-told` comes only from the handle of `createGrantLogService()`; `CloudStorage` and `MeshKv` report it to `onLog`, as `grant-log-service:admin-not-told`:
+`store.on()` gives you the revocation events. `grant-log:admin-not-told` comes only from the handle that `attachService(node, network, createGrantLogService(...))` returns; `CloudStorage` and `MeshKv` report it to `onLog`, as `grant-log-service:admin-not-told`:
 
 ```js
 const store = new CloudStorage({
