@@ -166,7 +166,7 @@ Every runtime export of `@johnhenry/browsermesh-apps`, 14 entry points, 500 name
 | `FileHost` | class | `new FileHost({ fs, maxFileSize, onLog, checkAccess })` | Serves file operations from the local filesystem to remote peers. | `src/peer-files.mjs` |
 | `GENESIS_HASH` | constant |  | The initial previous-hash for the first entry in every chain (32 zero bytes). | `src/audit.mjs` |
 | `GLARE_RESEND_MS` | constant | `1500` | When this side's offer wins a glare (the other side's offer is dropped) and no answer has come this long after, the offer is sent again: it may never have reached a peer that was not there yet when it was first sent. | `src/webrtc-negotiator.mjs` |
-| `GLARE_VERSION` | constant | `1` | What an offer says about glare: present (a number of 1 or more) when the sender follows the rule "the lower pod id's offer wins". | `src/webrtc-negotiator.mjs` |
+| `GLARE_VERSION` | constant | `2` | What an offer says about glare: present (a number of 1 or more) when the sender follows the rule "the lower pod id's offer wins". | `src/webrtc-negotiator.mjs` |
 | `GPU_GRADIENT_PUSH` | constant |  | Wire type for gradient push from a shard peer. | `src/gpu.mjs` |
 | `GPU_PROBE` | constant |  | Wire type for GPU capability probe. | `src/gpu.mjs` |
 | `GPU_SHARD_ASSIGN` | constant |  | Wire type for shard assignment message. | `src/gpu.mjs` |

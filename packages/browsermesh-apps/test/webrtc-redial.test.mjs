@@ -53,7 +53,7 @@ function setup(me = 'me') {
   w.connect = () => { conn.isOpen = true; conn.state = 'connected'; for (const cb of states) cb('connected') }
   let receive
   w.answer = (offer, page = w.page) => receive({ type: 'webrtc-answer', from: 'far', to: me, payload: { type: 'answer', sdp: `to ${offer}\r\na=fingerprint:sha-256 ${page.name} ${offer}` } })
-  w.offerFrom = (sdp = 'theirs') => receive({ type: 'webrtc-offer', from: 'far', to: me, payload: { type: 'offer', sdp, glare: 1 } })
+  w.offerFrom = (sdp = 'theirs', marks = {}) => receive({ type: 'webrtc-offer', from: 'far', to: me, payload: { type: 'offer', sdp, glare: 1, ...marks } })
   const registered = new Set()
   const absent = new Set()
   w.absent = (id = 'far') => { for (const cb of absent) cb(id) }
@@ -65,7 +65,8 @@ function setup(me = 'me') {
     send(m) {
       if (w.transport.refusal) return false
       if (m.type === 'webrtc-ice') { w.sent.push(`${m.type} ${m.payload}`); return true }
-      w.sent.push(`${m.type} ${m.payload.sdp}`)
+      w.sent.push(`${m.type} ${m.payload.sdp.replace(/\r\n.*/s, '')}`)
+      if (m.type === 'webrtc-offer') w.lastOffer = m.payload
       const page = w.page
       if (page && m.type === 'webrtc-offer') setImmediate(() => w.answer(m.payload.sdp, page))
       return true
@@ -206,75 +207,104 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
   })
 
   describe('a dial that begins when an offer of the page is answered, and the connection is not open yet (#703)', () => {
-    const answered = async () => {
+    const THEIRS = 'theirs\r\na=ice-ufrag:T1'
+    /** `far` has offered, this side has answered, and then dials: its offer ends the connection of the first one. */
+    const crossed = async (glare = 2) => {
       const w = setup()
       w.page = { name: 'A', connects: false }
-      w.offerFrom()
+      w.offerFrom(THEIRS, { glare })
       await turns()
+      const page = w.page
+      w.page = null // our offer is lost
       const dial = w.dial('far')
       dial.catch(() => {})
       await turns()
-      assert.deepEqual(w.sent, ['webrtc-answer to theirs'], 'no offer of its own')
-      return { w, dial }
+      assert.deepEqual(w.sent.splice(0), ['webrtc-answer to theirs', 'webrtc-offer offer 1'], 'it does not wait')
+      return { w, dial, page }
     }
 
-    it('waits for that connection, sends the answer again after a while, and makes an offer after 5 s', async () => {
-      const { w } = await answered()
+    it('makes its offer at once, and says in it which offer it had answered', async () => {
+      const { w } = await crossed()
+      assert.equal(w.lastOffer.answered, 'T1')
+      assert.equal(w.lastOffer.glare, 2)
+    })
+
+    it('says nothing of the kind when there was no such offer, or its connection is open', async () => {
+      for (const before of [false, true]) {
+        const w = setup()
+        if (before) { w.offerFrom(THEIRS); await turns(); assert.equal(w.conn.isOpen, true); w.conn.isOpen = false }
+        w.page = { name: 'A', connects: true }
+        w.dial('far').catch(() => {})
+        await turns()
+        assert.equal('answered' in w.lastOffer, false)
+      }
+    })
+
+    it('does not take the answered offer a second time, and sends its own again: the page did not have it', async () => {
+      const { w } = await crossed()
+      w.offerFrom(THEIRS, { glare: 2 })
       await later(GLARE_RESEND_MS)
-      assert.deepEqual(w.sent, ['webrtc-answer to theirs', 'webrtc-answer to theirs'])
-      await later(3000)
-      assert.equal(w.sent.length, 2)
-      await later(500)
-      assert.deepEqual(w.sent.slice(2), ['webrtc-offer offer 1'])
+      assert.deepEqual(w.sent, ['webrtc-offer offer 1'])
     })
 
-    it('comes back with it when it opens, and sends nothing more', async () => {
-      const { w, dial } = await answered()
-      w.connect()
-      assert.equal((await dial).state, 'connected')
-      await later(10_000)
-      assert.equal(w.sent.length, 1)
+    it('takes it from a page that does not know `answered`, and a new offer from any page', async () => {
+      const old = await crossed(1)
+      old.w.offerFrom(THEIRS, { glare: 1 })
+      await turns()
+      assert.deepEqual(old.w.sent, ['webrtc-answer to theirs'])
+      const { w } = await crossed()
+      w.offerFrom('theirs, reloaded\r\na=ice-ufrag:T2', { glare: 2 })
+      await turns()
+      assert.deepEqual(w.sent, ['webrtc-answer to theirs, reloaded'])
     })
 
-    it('waits twice as long when the channel is there, and only the proof of the peer is missing', async () => {
-      const { w } = await answered()
-      w.conn.channels = ['control']
-      await later(9500)
-      assert.equal(w.sent.length, 1)
-      await later(500)
-      assert.deepEqual(w.sent.slice(1), ['webrtc-offer offer 1'])
+    it('the page whose offer that was gives way, also where its own offer wins otherwise', async () => {
+      for (const [answered, sent] of [['M1', ['webrtc-answer to theirs']], ['another', []], [undefined, []]]) {
+        const w = setup('aaa') // below 'far'
+        w.conn.createOffer = async () => ({ type: 'offer', sdp: 'offer 1\r\na=ice-ufrag:M1' })
+        w.dial('far').catch(() => {})
+        await turns()
+        w.sent.length = 0
+        w.page = { name: 'A', connects: false }
+        w.offerFrom(THEIRS, { glare: 2, answered })
+        await turns()
+        assert.deepEqual(w.sent, sent, String(answered))
+      }
     })
+  })
 
-    it('sends the answer again soon when the page registers, and makes an offer if that does not help', async () => {
-      const { w } = await answered()
-      w.absent()
-      await later(2000)
-      assert.equal(w.sent.length, 1, 'not to a page that is gone')
-      w.register()
-      await later(REPEAT_DELAY_MS)
-      assert.deepEqual(w.sent, ['webrtc-answer to theirs', 'webrtc-answer to theirs'])
-      await later(GLARE_RESEND_MS)
-      assert.deepEqual(w.sent.slice(2), ['webrtc-offer offer 1'])
-    })
-
-    it('does not send the old answer to a page that registers and offers anew', async () => {
-      const { w } = await answered()
-      w.register()
-      w.offerFrom('theirs, reloaded')
-      await later(GLARE_RESEND_MS)
-      assert.deepEqual(w.sent, ['webrtc-answer to theirs', 'webrtc-answer to theirs, reloaded'])
-    })
-
-    it('makes its offer at once when the answer could not be sent', async () => {
+  describe('an answer whose peer registers again before the connection is open (#703)', () => {
+    const answered = async (glare) => {
       const w = setup()
       w.page = { name: 'A', connects: false }
-      w.transport.refusal = { message: 'down' }
-      w.offerFrom()
+      const { handleOffer } = w.conn
+      w.conn.handleOffer = async (offer) => { w.candidate('candidate 1'); return handleOffer(offer) }
+      w.dial('far').catch(() => {}) // so that the candidates are watched
       await turns()
-      w.transport.refusal = null
-      w.dial('far').catch(() => {})
+      w.offerFrom('theirs', { glare })
       await turns()
-      assert.deepEqual(w.sent, ['webrtc-offer offer 1'])
+      w.sent.length = 0
+      w.register(null, 'another')
+      return w
+    }
+
+    it('is sent again, with the candidates', async () => {
+      const w = await answered(2)
+      assert.deepEqual(w.sent, [])
+      w.register()
+      assert.deepEqual(w.sent, ['webrtc-answer to theirs', 'webrtc-ice candidate 1'])
+    })
+
+    it('is not sent again once the connection is open, nor to a page that may take it for the answer to another offer', async () => {
+      const open = await answered(2)
+      open.connect()
+      await turns()
+      const old = await answered(1)
+      for (const w of [open, old]) {
+        w.sent.length = 0
+        w.register()
+        assert.deepEqual(w.sent.filter((m) => m.startsWith('webrtc-answer')), [])
+      }
     })
   })
 
