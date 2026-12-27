@@ -317,6 +317,9 @@ export class SignalingClient {
   /** In-flight registration: settles connect() when `waitForRegistration`. */
   #reg = null
 
+  /** @type {Error|null} */
+  #refusal = null
+
   /**
    * @param {object} opts
    * @param {string} [opts.url] - WebSocket signaling server URL
@@ -368,6 +371,26 @@ export class SignalingClient {
   get lastAuthError() { return this.#lastAuthError }
 
   /**
+   * Why the last connection was closed without a registration, null otherwise: `code: 'REGISTRATION_REFUSED'`, and `cause` is what
+   * the server said (a `SignalingAuthError` when that had a code). Cleared by `connect()`, which this client never calls by itself.
+   */
+  get refusal() { return this.#refusal }
+
+  /**
+   * Remember a refusal and tell those who sent something that the server did not pass on.
+   * @param {object} reg
+   * @param {Error} cause
+   */
+  #refused(reg, cause) {
+    this.#refusal = Object.assign(
+      new Error(`SignalingClient not connected: the registration was refused (${cause.message})`, { cause }),
+      { code: 'REGISTRATION_REFUSED', undelivered: [...reg.dialled] },
+    )
+    this.#onLog(1, this.#refusal.message)
+    this.#fire('registration-refused', this.#refusal)
+  }
+
+  /**
    * True once the server displaced this connection for a newer one of the same pod
    * (announced as a `replaced` event: `client.on('replaced', (notice) => ...)`, where the notice is
    * the server's `{ code: 'replaced', reconnect: false, message }`). This client never reconnects
@@ -405,6 +428,7 @@ export class SignalingClient {
   async connect() {
     if (this.#ws) return
     this.#replaced = false
+    this.#refusal = null
 
     if (!this.#url) {
       throw new Error('No signaling URL configured')
@@ -447,7 +471,7 @@ export class SignalingClient {
   }
 
   #beginRegistration(resolve, reject) {
-    const reg = { resolve, reject, done: false, openSent: false, signed: false, timer: null, waits: this.#waitForRegistration }
+    const reg = { resolve, reject, done: false, openSent: false, signed: false, timer: null, waits: this.#waitForRegistration, dialled: new Set(), said: null }
     this.#reg = reg
     this.#registration = null
     // Without waiting, connect() resolves on open, exactly as before.
@@ -487,6 +511,7 @@ export class SignalingClient {
     }
     this.disconnect()
     if (reg.waits) reg.reject(err)
+    this.#refused(reg, err)
   }
 
   #observeRegistration(data) {
@@ -511,6 +536,8 @@ export class SignalingClient {
         this.#failRegistration(reg, err)
       } else if (reg.waits) {
         this.#failRegistration(reg, new Error(message))
+      } else {
+        reg.said = message // a refusal if the server closes now
       }
     }
   }
@@ -640,6 +667,18 @@ export class SignalingClient {
   }
 
   /**
+   * Register callback for a connection that the server closed without accepting the registration.
+   * @param {(error: Error) => void} cb - Receives `refusal`; its `undelivered` lists the pods to which an offer, or a request for
+   *   one, was sent on that connection: they did not get it.
+   * @returns {() => void} Unsubscribe
+   */
+  onRegistrationRefused(cb) {
+    return this.on('registration-refused', (error) => {
+      if (error instanceof Error) cb(error) // and not a message of that type
+    })
+  }
+
+  /**
    * Register callback for incoming SDP offers.
    * @param {Function} cb - Receives (offer, fromPodId)
    * @returns {() => void} Unsubscribe
@@ -677,8 +716,9 @@ export class SignalingClient {
    */
   send(remotePodId, type, payload) {
     if (!this.#ws) {
-      throw new Error('SignalingClient not connected')
+      throw this.#refusal ?? new Error('SignalingClient not connected')
     }
+    if (this.#reg && (type === 'offer' || payload?.signal === REQUEST_OFFER)) this.#reg.dialled.add(remotePodId)
     // The real deployed signaling server (browsermesh-servers/signaling)
     // forwards offer/answer/ice-candidate/signal messages by their
     // "target" field, not "to" -- confirmed directly against that
@@ -752,9 +792,13 @@ export class SignalingClient {
     if (ev?.code === 4409 && ev?.reason === 'replaced') {
       this.#markReplaced({ type: 'error', code: 'replaced', reconnect: false, message: 'replaced by a newer connection of the same pod' })
     }
+    const reg = this.#reg
     this.#abandonRegistration('SignalingClient WebSocket closed before registration')
     this.#ws = null
     this.#onLog(2, 'SignalingClient WebSocket closed')
+    // An application's own close code (4000 to 4999), or an error before it: refused, and not a lost connection.
+    const said = reg?.said ?? (ev?.code >= 4000 && ev.code < 5000 ? ev.reason || `close code ${ev.code}` : null)
+    if (reg && said !== null) this.#refused(reg, new Error(said))
   }
 
   /**
@@ -1233,7 +1277,7 @@ export class HandshakeCoordinator {
    * @property {boolean} connected
    * @property {number} [callers] - Offering side: how many connectToPeer() calls still wait for it.
    * @property {number} [deadline] - Offering side: when the time of the last of them is over.
-   * @property {() => void} [end] - Offering side: give it up.
+   * @property {(error?: Error) => void} [end] - Offering side: give it up.
    * @property {boolean} [over] - Offering side: it was given up.
    * @property {object} [offer] - Answering side: the offer that is being answered.
    * @property {object} [opts] - Answering side: the options of that acceptConnection().
@@ -1313,6 +1357,7 @@ export class HandshakeCoordinator {
       })
       this.#signalingClient.onRequestOffer?.((_data, fromPodId) => this.#handleOfferRequest(fromPodId))
       this.#signalingClient.onOfferFailed?.((data, fromPodId) => this.#handleOfferFailed(fromPodId, data?.iceUfrag))
+      this.#signalingClient.onRegistrationRefused?.((error) => this.#handleRefusal(error))
       this.#signalingClient.onAnswer?.((data, fromPodId) => {
         const entry = this.#peerConnections.get(fromPodId)
         // An answer may name its offer. One to another offer, for example from before a reload, is not used by the transport.
@@ -1364,7 +1409,8 @@ export class HandshakeCoordinator {
    * @param {object[]} [opts.iceServers] - ICE server configs (overrides the constructor default)
    * @param {'all'|'relay'} [opts.iceTransportPolicy] - Overrides the constructor default
    * @param {number} [opts.timeout=30000] - The time for the whole dial in ms. Then the call rejects with `code: 'CONNECTION_TIMEOUT'`,
-   *   and the attempt is closed, unless another call for the same peer has more time.
+   *   and the attempt is closed, unless another call for the same peer has more time. When the signalling server refused the
+   *   registration, so that the peer did not get the offer or the request for one, it rejects at once with `code: 'REGISTRATION_REFUSED'`.
    * @returns {Promise<{ transport: object, sessionInfo: object }>}
    */
   async connectToPeer(remotePodId, opts = {}) {
@@ -1395,6 +1441,8 @@ export class HandshakeCoordinator {
         this.#onLog(2, `The negotiation with ${remotePodId} failed, asking for a new offer: ${e?.message ?? e}`)
       }
     }
+
+    if (this.#signalingClient.refusal) throw this.#signalingClient.refusal
 
     if (!this.#isDesignatedOfferer(remotePodId)) {
       // Both sides discover each other independently and both call
@@ -1864,6 +1912,19 @@ export class HandshakeCoordinator {
   }
 
   /**
+   * The signalling server did not accept this pod, so what was sent to `undelivered` went nowhere: end the dials that wait for a
+   * reply to it (#683). A connection that is being made already does not need the server any more, or fails by itself.
+   * @param {Error & { undelivered: string[] }} error
+   */
+  #handleRefusal(error) {
+    for (const remotePodId of error.undelivered) {
+      const entry = this.#peerConnections.get(remotePodId)
+      if (entry?.end && !entry.connected && !entry.answered) entry.end(error)
+      else if (!entry || !isWorthJoining(entry)) this.#wake(remotePodId, 'reject', error)
+    }
+  }
+
+  /**
    * The peer's side of the connection ended before it could answer our offer (#662, #664), or just after that. Offer once more; when
    * this dial has done that already, it fails, but not within 3 s from its start: a peer cannot make this side offer without a
    * pause. A message about an earlier offer changes nothing.
@@ -1950,7 +2011,7 @@ export class HandshakeCoordinator {
   }
 
   /**
-   * Let a dial end before its transport does: `entry.end()` rejects it, closes the transport, and makes room for the next dial.
+   * Let a dial end before its transport does: `entry.end(error)` rejects it, closes the transport, and makes room for the next dial.
    * @param {string} remotePodId
    * @param {PeerEntry} entry
    */
@@ -1958,9 +2019,9 @@ export class HandshakeCoordinator {
     entry.callers = 0
     entry.deadline = 0
     const ended = new Promise((_, reject) => {
-      entry.end = () => {
+      entry.end = (error = timeoutError()) => {
         entry.over = true
-        reject(timeoutError())
+        reject(error)
         if (this.#peerConnections.get(remotePodId) === entry) this.#peerConnections.delete(remotePodId)
         if (entry.transport) closeQuietly(entry.transport)
       }
@@ -2022,23 +2083,25 @@ export class HandshakeCoordinator {
    */
   #settlePeerConnection(remotePodId, entry) {
     this.#peerConnections.set(remotePodId, entry)
-    const wake = (how, value) => {
-      const waiters = this.#glareWaiters.get(remotePodId)
-      if (!waiters) return
-      this.#glareWaiters.delete(remotePodId)
-      for (const w of waiters) w[how](value)
-    }
     entry.promise.then(
-      (value) => wake('resolve', value),
+      (value) => this.#wake(remotePodId, 'resolve', value),
       (err) => {
         const current = this.#peerConnections.get(remotePodId)
         if (current === entry) this.#peerConnections.delete(remotePodId)
         // Forgotten before it failed, and another one is under way: those who wait, wait for that one.
         else if (current) return
         if (!isWorthJoining(entry)) return // the offer they wait for may still come
-        wake('reject', err)
+        this.#wake(remotePodId, 'reject', err)
       },
     )
+  }
+
+  /** Settle the dials that wait for this peer's offer. @param {string} remotePodId @param {'resolve'|'reject'} how @param {*} value */
+  #wake(remotePodId, how, value) {
+    const waiters = this.#glareWaiters.get(remotePodId)
+    if (!waiters) return
+    this.#glareWaiters.delete(remotePodId)
+    for (const w of waiters) w[how](value)
   }
 
   /**
