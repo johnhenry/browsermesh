@@ -149,7 +149,7 @@ describe('glare: two peers dial each other at once', () => {
     it(`an offer that comes while the answer is being applied takes the connection over (${local} dials)`, async () => {
       const w = world()
       const a = w.add(local)
-      const b = w.add(remote)
+      w.add(remote)
       // As the real connection: a step on the connection that was replaced ends with `superseded`.
       const conn = await a.meshManager.connectToPeer(remote)
       const { handleAnswer, handleOffer } = conn
@@ -159,6 +159,8 @@ describe('glare: two peers dial each other at once', () => {
       const dial = a.factory(remote)
       dial.catch(() => {})
       while (!supersede) await settle()
+      // The peer answered, and starts over: one that did not would wait for the connection it has answered (#703).
+      const b = w.add(remote)
       const [mine, theirs] = await guard(Promise.all([dial, b.factory(local)]), 'both dials')
       assert.equal(mine.state, 'connected')
       assert.equal(theirs.state, 'connected')
