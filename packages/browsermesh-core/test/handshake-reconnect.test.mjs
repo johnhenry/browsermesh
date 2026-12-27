@@ -14,8 +14,8 @@ const sdpOf = (id) => ['v=0', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel'
 const flush = async () => { for (let i = 0; i < 50; i++) await null }
 afterEach(() => mock.timers.reset())
 
-/** Two pods, and signalling that delivers at once. `drop(kind, n)` loses the n-th message of a kind. */
-function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS', random } = {}) {
+/** Two pods, and signalling that delivers at once. `drop(kind, n)` loses the n-th message of a kind. `names`: an answer names its offer. */
+function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TWO_ANSWERS', random, names = false } = {}) {
   const pods = {}
   const counts = {}
   const sent = []
@@ -50,7 +50,7 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
         const offer = { type: 'offer', sdp: sdpOf(++sdp) }
         this.offeredIceUfrag = `u${sdp}`
         const onAnswer = ({ answer }) => {
-          if (this.state !== 'connecting') return
+          if (this.state !== 'connecting' || (answer.answers && answer.answers !== this.offeredIceUfrag)) return
           // The first answer is used. One to another offer connects nothing, and 2 s after the next one the transport gives up.
           if (!this.used) this.used = answer
           if (this.used.to !== offer.sdp) {
@@ -76,7 +76,7 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
     }
     handleOffer(offer) {
       return this.#handshake((opened) => {
-        deliver(this.me, this.other, 'answer', { answer: { type: 'answer', to: offer.sdp, accept: opened, closed: () => this.state === 'closed' } })
+        deliver(this.me, this.other, 'answer', { answer: { type: 'answer', to: offer.sdp, ...(names && { answers: /ufrag:(\S+)/.exec(offer.sdp)[1] }), accept: opened, closed: () => this.state === 'closed' } })
       })
     }
     async close() { this.over(true) }
@@ -679,6 +679,37 @@ describe('HandshakeCoordinator: the first answer belongs to another offer (#574)
     await transport.close()
     await w.hi.live()[0]?.close()
     assert.notEqual((await w.lo.coord.connectToPeer(HI)).transport, transport, 'a close is noticed as ever')
+  })
+
+  it('an answer that names another offer is not used: the right one connects the same dial, without another offer', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const w = world({ names: true, drop: (kind, n) => kind === 'answer' && n === 1 })
+    const dial = w.lo.coord.connectToPeer(HI)
+    await flush()
+    const first = w.sent.find((m) => m.kind === 'answer').data
+    w.deliver(HI, LO, 'answer', { answer: { type: 'answer', to: 'the offer of the page before the reload', answers: 'before' } })
+    await flush()
+    w.deliver(HI, LO, 'answer', first)
+    await flush()
+    assert.equal((await dial).transport, w.lo.made[0])
+    assert.deepEqual([w.lo.made.length, w.hi.made.length], [1, 1])
+  })
+
+  it('an answer that names another offer does not count as the answer when the peer asks for an offer', async () => {
+    for (const [names, made] of [[{ answers: 'before' }, 1], [{}, 2]]) {
+      mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      const w = world({ drop: (kind, n) => kind === 'answer' && n === 1 })
+      w.lo.coord.connectToPeer(HI).catch(() => {})
+      await flush()
+      w.deliver(HI, LO, 'answer', { answer: { type: 'answer', to: 'another offer', ...names } })
+      await flush()
+      w.deliver(HI, LO, 'ask', {})
+      await flush()
+      mock.timers.tick(3000) // after an answer, the request says that the peer has lost its side
+      await flush()
+      assert.equal(w.lo.made.length, made)
+      mock.timers.reset()
+    }
   })
 
   it('not when the time of the dial is over, signalling is closed, or the transport does not say why it gave up', async () => {

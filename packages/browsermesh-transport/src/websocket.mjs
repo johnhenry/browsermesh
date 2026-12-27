@@ -563,6 +563,9 @@ const MAX_HELD_CANDIDATES = 256;
  */
 const BULK_CHANNEL_OPTIONS = Object.freeze({ ordered: false });
 
+/** The ICE user name fragment of a description: another one for every offer. */
+const iceUfragOf = (description) => /^a=ice-ufrag:(\S+)/m.exec(description?.sdp ?? '')?.[1] ?? null;
+
 /** How long a connection that got a second, different answer still has to open. */
 const SECOND_ANSWER_MS = 2000;
 
@@ -914,6 +917,8 @@ export class WebRTCTransport {
     await pc.setLocalDescription(offer);
     if (!this.#isCurrent(pc)) return;
 
+    // Set before the listener below, and before somebody else on the signaler asks for it.
+    this.#offeredIceUfrag = iceUfragOf(offer);
     // Listen before the offer is sent: the answer may be here before sendOffer() returns.
     let offAnswer;
     let first = null;
@@ -921,6 +926,9 @@ export class WebRTCTransport {
       offAnswer = this.#signaler.onAnswer((data, fromPodId) => {
         // Not ours: another negotiation's answer on the shared signaler.
         if (!this.#isFromRemote(fromPodId)) return;
+        // It names another offer, for example one that this pod sent before its page was reloaded. A peer on an earlier release does
+        // not name the offer: then what follows has to do.
+        if (typeof data.answer?.answers === 'string' && this.#offeredIceUfrag !== null && data.answer.answers !== this.#offeredIceUfrag) return;
         if (!first) {
           first = data;
           resolve(data.answer);
@@ -938,7 +946,6 @@ export class WebRTCTransport {
       this.#track(offAnswer);
     });
 
-    this.#offeredIceUfrag = /^a=ice-ufrag:(\S+)/m.exec(offer.sdp)?.[1] ?? null;
     await this.#signaler.sendOffer(this.#remotePodId, offer);
     if (!this.#isCurrent(pc)) return;
 
@@ -1048,7 +1055,9 @@ export class WebRTCTransport {
     if (!this.#isCurrent(pc)) return;
     await pc.setLocalDescription(answer);
     if (!this.#isCurrent(pc)) return;
-    await this.#signaler.sendAnswer(this.#remotePodId, answer);
+    // `answers` says which offer this is for. A peer on an earlier release ignores it.
+    const answers = iceUfragOf(offer);
+    await this.#signaler.sendAnswer(this.#remotePodId, answers === null ? answer : { type: answer.type, sdp: answer.sdp, answers });
     await opened;
     if (this.#pc === pc) this.#opened();
   }

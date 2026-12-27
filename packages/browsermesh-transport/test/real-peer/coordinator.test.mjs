@@ -29,8 +29,9 @@ async function waitFor(fn, what, timeoutMs = 20_000) {
 }
 
 /** Two pods. `route(kind, n, deliver)` decides what happens to the n-th message of a kind; by default it is delivered, after `delay` ms.
+ * `names: false`: the signalling passes on only the type and SDP of an answer, or the peer is on a release that does not name the offer.
  * `described(me, n, pc)`: the n-th peer connection of a pod has its remote description. */
-function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1, described } = {}) {
+function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1, described, names = true } = {}) {
   const listeners = { [LO]: {}, [HI]: {} }
   const counts = {}
   const pod = (me) => {
@@ -44,7 +45,7 @@ function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1, described 
     const signalingClient = {
       onOffer: on('offer'), onAnswer: on('answer'), onIceCandidate: on('ice'), onRequestOffer: on('ask'),
       sendOffer: (to, offer) => send(to, 'offer', { offer: plain(offer) }),
-      sendAnswer: (to, answer) => send(to, 'answer', { answer: plain(answer) }),
+      sendAnswer: (to, answer) => send(to, 'answer', { answer: { ...plain(answer), ...(names && { answers: answer.answers }) } }),
       sendIceCandidate: (to, c) => send(to, 'ice', { candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex } }),
       requestOffer: (to) => send(to, 'ask', {}),
       onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => send(to, 'failed', { iceUfrag }),
@@ -265,9 +266,29 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     assert.deepEqual(seen, { hi: { local: true }, lo: { local: false } })
   })
 
-  it('an answer to an earlier offer comes before the right one: the dial offers again after 2 s and connects (#566, #574)', async () => {
+  it('an answer to an earlier offer comes before the right one: it is not used, and the first offer of the dial connects (#574)', async () => {
     let old = null
+    let passed = 0
     const p = pair({ route: (kind, n, deliver) => {
+      if (kind !== 'answer') return deliver()
+      if (n === 1) { old = deliver; return }
+      passed = n
+      old()
+      setTimeout(deliver, 20)
+    } })
+    const gaveUp = p.lo.coord.connectToPeer(HI)
+    await waitFor(() => old, 'the first answer')
+    await p.lo.pcs[0].close()
+    await assert.rejects(gaveUp)
+    await p.lo.coord.connectToPeer(HI)
+    await talk(p)
+    assert.equal(passed, 2)
+    assert.deepEqual([p.lo.pcs.length, p.lo.open(), p.hi.open()], [2, 1, 1])
+  })
+
+  it('the same when the answer does not name its offer: the dial offers again after 2 s and connects (#566, #574)', async () => {
+    let old = null
+    const p = pair({ names: false, route: (kind, n, deliver) => {
       if (kind !== 'answer') return deliver()
       if (n === 1) { old = deliver; return }
       if (n === 2) { old(); setTimeout(deliver, 20); return }

@@ -1313,8 +1313,13 @@ export class HandshakeCoordinator {
       })
       this.#signalingClient.onRequestOffer?.((_data, fromPodId) => this.#handleOfferRequest(fromPodId))
       this.#signalingClient.onOfferFailed?.((data, fromPodId) => this.#handleOfferFailed(fromPodId, data?.iceUfrag))
-      this.#signalingClient.onAnswer?.((_data, fromPodId) => {
+      this.#signalingClient.onAnswer?.((data, fromPodId) => {
         const entry = this.#peerConnections.get(fromPodId)
+        // An answer may name its offer. One to another offer, for example from before a reload, is not used by the transport.
+        // `undefined`: a transport that does not say what it offered.
+        const offered = entry?.transport ? entry.transport.offeredIceUfrag : null
+        const names = data?.answer?.answers
+        if (typeof names === 'string' && offered !== undefined && names !== offered) return
         if (entry && !entry.answered) Object.assign(entry, { answered: true, answeredAt: Date.now() })
       })
     }

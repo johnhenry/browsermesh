@@ -50,7 +50,7 @@ class PC extends Target {
   }
 }
 
-/** Two ends; `on` may replace a signalling call, and gets the usual one. */
+/** Two ends; `on` may replace a signalling call, and gets the usual one, or give the text of the offers (`offerSdp()`). */
 function pair(on = {}) {
   const heard = { alice: {}, bob: {} }
   const pcs = {}
@@ -68,7 +68,10 @@ function pair(on = {}) {
     for (const [name, usual] of Object.entries(send)) signaler[name] = async (_to, data) => (on[name] ? on[name](data, usual) : usual(data))
     const t = new WebRTCTransport({
       localPodId: me, remotePodId: peer, signaler, config: { iceServers: [] },
-      _RTCPeerConnection: class extends PC { constructor() { super(); pcs[me] = this } },
+      _RTCPeerConnection: class extends PC {
+        constructor() { super(); pcs[me] = this }
+        async createOffer() { return on.offerSdp ? { type: 'offer', sdp: on.offerSdp() } : super.createOffer() }
+      },
     })
     t.events = []
     for (const e of ['open', 'close', 'error']) t.on(e, () => t.events.push(e))
@@ -320,6 +323,55 @@ describe('WebRTCTransport: a handshake step that fails (#552)', () => {
       mock.timers.tick(29_000)
       assert.equal(await outcome(connecting), 'pending')
     } finally { mock.timers.reset() }
+  })
+
+  it('an answer names its offer, and one that names another offer is not used (#574)', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      const sdpOf = (ufrag) => `v=0\r\na=ice-ufrag:${ufrag}\r\na=ice-pwd:p\r\n`
+      let n = 0
+      const sent = []
+      const made = pair({ offerSdp: () => sdpOf(`offer${++n}`), sendAnswer: (a) => { sent.push(a) } })
+      made.bob.handleOffer({ type: 'offer', sdp: sdpOf('before') }).catch(() => {})
+      await settle()
+      assert.deepEqual(sent, [{ type: 'answer', sdp: 'answer', answers: 'before' }])
+
+      const right = { type: 'answer', sdp: 'right' }
+      for (const [name, given, used] of [
+        ['the other one first', [sent[0], { ...right, answers: 'offer1' }], 'right'],
+        ['the other one last, and again', [{ ...right, answers: 'offer2' }, sent[0], { ...sent[0], sdp: 'third' }], 'right'],
+        ['only the other one', [sent[0]], undefined],
+        ['the right one does not name its offer', [sent[0], right], 'right'],
+        ['what is named is not text', [{ ...right, answers: 7 }], 'right'],
+      ]) {
+        const connecting = made.alice.connect()
+        connecting.catch(() => {})
+        await settle()
+        assert.equal(made.alice.offeredIceUfrag, `offer${n}`)
+        for (const a of given) made.heard.alice.answer({ answer: a }, 'bob')
+        await settle()
+        assert.equal(made.pcs.alice.remote?.sdp, used, name)
+        mock.timers.tick(2500)
+        assert.equal(await outcome(connecting), 'pending', name)
+        if (used) {
+          made.pcs.alice.channels[0].open()
+          assert.equal(await outcome(connecting), 'resolved', name)
+        }
+        await made.alice.close()
+      }
+    } finally { mock.timers.reset() }
+  })
+
+  it('an offer without an ICE user name fragment: the answer goes out as before, and every answer is taken (#574)', async () => {
+    const sent = []
+    const { alice, bob, heard, pcs } = pair({ sendAnswer: (a) => { sent.push(a) } })
+    bob.handleOffer({ type: 'offer', sdp: 'offer' }).catch(() => {})
+    alice.connect().catch(() => {})
+    await settle()
+    assert.deepEqual(sent, [{ type: 'answer', sdp: 'answer' }])
+    heard.alice.answer({ answer: { type: 'answer', sdp: 'named', answers: 'x' } }, 'bob')
+    await settle()
+    assert.equal(pcs.alice.remote.sdp, 'named')
   })
 
   it('a connection that closes by itself soon after the answer: the error says so (#570)', async () => {
