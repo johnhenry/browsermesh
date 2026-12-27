@@ -138,12 +138,25 @@ export function okEnvelope(result) {
 }
 
 /**
+ * The text of an error, never empty. Node reports a failed connection to a name with two addresses as an `AggregateError` without a
+ * message: what happened is in its `errors`.
+ * @param {any} err
+ * @returns {string}
+ */
+function reasonOf(err) {
+  if (typeof err?.message === 'string' && err.message) return err.message
+  const inner = [...(Array.isArray(err?.errors) ? err.errors : []), ...(err?.cause ? [err.cause] : [])]
+    .map((e) => (typeof e?.message === 'string' ? e.message : '')).filter(Boolean)
+  return inner.join('; ') || (err instanceof Error ? `${err.name} without a message` : String(err))
+}
+
+/**
  * @param {{code?: string, message?: string}|Error} err
  * @returns {{ok: false, error: {code: string, message: string}}}
  */
 export function errorEnvelope(err) {
   const code = (err && typeof err.code === 'string' && err.code) || 'EUNKNOWN'
-  const message = (err && typeof err.message === 'string' && err.message) || String(err)
+  const message = reasonOf(err)
   return { ok: false, error: { code, message } }
 }
 

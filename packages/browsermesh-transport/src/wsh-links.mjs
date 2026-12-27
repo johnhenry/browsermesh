@@ -158,7 +158,7 @@ export const LINK_USERNAME_PREFIX = 'pod_';
 export const usernameForPodId = (podId) => `${LINK_USERNAME_PREFIX}${podId}`;
 
 /** Map what wsh throws on a dial to a `WshLinkError`. */
-function mapDialError(err, podId) {
+function mapDialError(err, podId, relay = '') {
   if (err instanceof WshLinkError) return err;
   const msg = String(err?.message ?? err);
   if (err?.name === 'HostKeyError' || /^HOST_KEY_/.test(err?.code ?? '')) {
@@ -170,7 +170,7 @@ function mapDialError(err, podId) {
   if (/sealed session/i.test(msg)) {
     return new WshLinkError('WSH_NOT_SEALED', `no sealed session with ${podId}: ${msg}`, { cause: err, podId, reason: 'not-sealed' });
   }
-  return new WshLinkError('WSH_UNREACHABLE', `could not reach ${podId}: ${msg}`, { cause: err, podId });
+  return new WshLinkError('WSH_UNREACHABLE', `could not reach ${podId}${relay}: ${msg}`, { cause: err, podId });
 }
 
 /**
@@ -712,9 +712,15 @@ export class WshPeerLinks {
     const { WshClient, WebSocketTransport } = await loadClient();
     const hub = this;
     let socket = null;
+    // What became of the connection to the relay, for the error: a WebSocket gives no other reason.
+    let seen = 'no connection to it';
     class PipeSocket {
       constructor() {
         socket = hub.#openSocket('operator', rid, relay);
+        socket.addEventListener?.('open', () => { seen = 'connected'; });
+        socket.addEventListener?.('close', (ev) => {
+          if (seen === 'connected') seen = `it closed the connection: ${ev?.code ?? 'no code'}${ev?.reason ? ` ${JSON.stringify(String(ev.reason))}` : ''}`;
+        });
         return socket;
       }
     }
@@ -754,7 +760,7 @@ export class WshPeerLinks {
     })();
     let timer;
     const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new WshLinkError('WSH_UNREACHABLE', `${podId} did not answer within ${this.#connectTimeoutMs} ms`, { podId })), timerMs(budgetMs));
+      timer = setTimeout(() => reject(new WshLinkError('WSH_UNREACHABLE', `${podId} did not answer within ${this.#connectTimeoutMs} ms through the relay ${new URL(relay).host} (${seen})`, { podId })), timerMs(budgetMs));
     });
     try {
       await Promise.race([attempt, timeout]);
@@ -764,7 +770,7 @@ export class WshPeerLinks {
       conn.ended = true;
       client.disconnect().catch(() => {});
       try { socket?.close(); } catch { /* already closed */ }
-      throw mapDialError(err, podId);
+      throw mapDialError(err, podId, ` through the relay ${new URL(relay).host} (${seen})`);
     } finally {
       clearTimeout(timer);
     }

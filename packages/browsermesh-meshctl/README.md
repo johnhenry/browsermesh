@@ -135,7 +135,7 @@ into one would mean buffering indefinitely.
 | 3 | `EACCES` -- not authorized for that verb on that host (or, over `--wsh-relay`, the host did not allow this identity to link: `WSH_REFUSED`) |
 | 4 | `ENOENT` -- no such pod (or, for `--spec`, no such file) |
 | 5 | `ELANE` / `ENOTSUP` -- the lane structurally can't do this verb, or this driver doesn't implement it |
-| 6 | `ETIMEDOUT` -- the host never answered within `--timeout` |
+| 6 | `ETIMEDOUT` -- the host, or a server on the way to it, never answered within `--timeout` |
 
 `meshctl hosts` prints one entry per host and reports a failed host in its own entry (`error: { code, message }`), so a
 single refused or silent host does not hide the others. Its exit code says whether anything worked: **0 if at least one
