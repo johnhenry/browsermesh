@@ -303,10 +303,10 @@
  *   - `grant-log:admin-not-told` `{resource, to, neverAnswered}` -- the logs of
  *     this admin and the admin `to` could not be made the same, after several
  *     tries. The next one is made when it connects or when something is
- *     granted. `neverAnswered: true`: it was sent the log, and nothing has ever
- *     come back. It has no store open for this resource, or runs 0.31.0 or
- *     earlier, which does not answer and may have the log. This comes about 10
- *     seconds after the last page, once for each connection.
+ *     granted. `neverAnswered: true`: nothing has ever come back from it. It
+ *     has no store open for this resource, or runs 0.31.0 or earlier, which
+ *     does not answer and may have the log, or the link takes no messages.
+ *     Once for each connection, about 10 seconds after the last page.
  *
  * These are a deliberately small, curated set -- not a mechanical
  * conversion of this file's `onLog` calls (which stay exactly what they are:
@@ -555,6 +555,8 @@ export class GrantLog {
   /** @type {Set<string>} The last transfers that were given up for others, `sender id`: what still comes of them is refused. */
   #givenUp = new Set()
 
+  /** What `hasHadAdmins()` said for which `version`. */
+  #hadAdmins = { version: -1, is: false }
   /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>}} Last replayed snapshot. */
   #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set(), revoked: new Map(), last: new Map() }
 
@@ -1494,7 +1496,10 @@ export class GrantLog {
 
   /** @returns {boolean} Whether there is an admin, or was one. */
   hasHadAdmins() {
-    return this.#effective.everAdmins.size > 0
+    if (this.#hadAdmins.version !== this.#version) {
+      this.#hadAdmins = { version: this.#version, is: this.#compute([...this.#recordsWith(new Map(), true)]).everAdmins.size > 0 }
+    }
+    return this.#hadAdmins.is
   }
 
   /** @param {string} pubKey @returns {boolean} Whether it has any access. */
@@ -1713,6 +1718,8 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
     attach(peerNode, ctx) {
       /** @type {Set<() => void>} */
       const replayListeners = new Set()
+      /** Changed in this replay. */
+      const notAsked = new Set()
       const grantLog = new GrantLog({
         resource,
         localPodId: peerNode.podId,
@@ -1743,13 +1750,17 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
             ctx.emit('grant-log:revoke-applied', { resource, pubKey, removed })
             if (removed.includes(grantLog.adminScope)) {
               ctx.emit('grant-log:admin-changed', { resource, pubKey, action: 'revoked' })
-              // A store that is opened later does not ask it for the log.
-              for (const node of [pubKey, spokenFor.get(pubKey)]) if (node !== undefined && !sendsForAdmin(node)) mySources().delete(node)
+              notAsked.add(pubKey)
             }
           }
           if (typeof onGrantChange === 'function') onGrantChange(change)
         },
         onReplay() {
+          // A store that is opened later does not ask them for the log.
+          for (const pubKey of notAsked) {
+            for (const node of [pubKey, spokenFor.get(pubKey)]) if (node !== undefined && !sendsForAdmin(node)) mySources().delete(node)
+          }
+          notAsked.clear()
           for (const cb of replayListeners) cb()
         },
       })

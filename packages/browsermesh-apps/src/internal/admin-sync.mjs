@@ -521,7 +521,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       const fetch = { id, store, backwards, start, last: start, since: start, bytes: 0, isSlow: false, timer: null, settle }
       node.fetch = fetch
       watch(fetch)
-      send(node.node, { want: { id, store: store.id, have: encodeTable(grantLog.table()), ...(backwards ? { backwards } : {}) } }).catch((err) => { reject(err); settle(false) })
+      send(node.node, { want: { id, store: store.id, have: encodeTable(isKnown(node.node) ? grantLog.table() : tableOf([], MIN_PARTS)), ...(backwards ? { backwards } : {}) } }).catch((err) => { reject(err); settle(false) })
     })
   }
 

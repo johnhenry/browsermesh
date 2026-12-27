@@ -995,12 +995,14 @@ founder for it.
   one admin, an admin takes the change only when it knows of the grant: `grant()` also tells the other admins it is connected to, in the
   background, and one that was away hears of it when it connects to an admin that knows. An admin that does not take the grants after
   six tries is left alone until something changes; the event `cloud-storage:admin-not-told` (`{ bucket, to, neverAnswered }`) or
-  `mesh-kv:admin-not-told` (`{ storeId, to, neverAnswered }`) names it. With `neverAnswered: true` the log was sent, and nothing has ever
-  come back from that admin since this store was opened: either it has not opened the store, and gets the grants when it does, or it runs
-  0.31.0 or earlier, which does not answer and may have them. The two cannot be told apart. This comes once for each connection. A node that
-  is not known as an admin and offers its log gets a short answer, at most once a second, while this node has no log yet or gets
-  records, and up to 2.5 seconds after. It learns from it that this node uses the grant log of this resource and which of the two is the
-  case; a node without a log may also ask it for its log. Nothing about what is in the log.
+  `mesh-kv:admin-not-told` (`{ storeId, to, neverAnswered }`) names it. With `neverAnswered: true` nothing has ever
+  come back from that admin since this store was opened. Most often it has not opened the store: it gets the grants when it opens it
+  with `founder`; without `founder` it does not ask for them, and gets them with the next connection or grant. An admin that runs 0.31.0
+  or earlier is named too, as it does not answer, and may have the grants. And if the link takes no messages, the grants were not sent
+  at all. These cannot be told apart. The event comes once for each connection. A node that is not known as an admin and offers its log
+  gets a short answer, at most once a second, while this node has no log yet or gets records, and up to 2.5 seconds after. It learns
+  from it that this node uses the grant log of this resource and which of the two is the case; a node without a log may also ask it for
+  its log. Nothing about what is in the log.
 - **Clocks that differ.** The newest entry of a key wins. A write takes a later time than the entry that it replaces, so a peer that has
   an entry can replace it, whatever the clocks say. When two peers write the same key without having heard of each other, the one whose
   clock is ahead wins. Entries more than ten years ahead of a peer's clock are not taken over by it until they are within that limit;
