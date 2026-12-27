@@ -27,9 +27,13 @@ function watchForTheEnd(on) {
  * The caller must have detached its listeners: the peer can still send, and open channels, until it hears of the close. The timer keeps a Node process alive for that time. When the process
  * or the page ends before, the connection is closed then.
  * @param {RTCPeerConnection} pc
+ * @returns {() => void} Closes it now, if it is still there.
  */
 export function closePeerConnection(pc) {
+  let ended = false
   const over = () => {
+    if (ended) return
+    ended = true
     clearTimeout(timer)
     if (staying.delete(over) && staying.size === 0) watchForTheEnd(false)
     pc.removeEventListener?.('connectionstatechange', changed)
@@ -37,9 +41,10 @@ export function closePeerConnection(pc) {
   }
   const changed = () => { if (pc.connectionState === 'closed' || pc.connectionState === 'failed') over() }
   let timer
-  if (pc.connectionState !== 'connected' || !pc.addEventListener) return over()
+  if (pc.connectionState !== 'connected' || !pc.addEventListener) { over(); return over }
   timer = setTimeout(over, CLOSE_LINGER_MS)
   if (staying.size === 0) watchForTheEnd(true)
   staying.add(over)
   pc.addEventListener('connectionstatechange', changed)
+  return over
 }

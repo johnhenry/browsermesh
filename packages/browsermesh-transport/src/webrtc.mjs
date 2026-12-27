@@ -324,10 +324,13 @@ export class WebRTCPeerConnection {
    */
   #extraChannels = new Map()
   /**
-   * The connections that `createOffer()` left for the one it made, until that one is open or they end: `pc` -> whether it was open then.
-   * @type {Map<RTCPeerConnection, { open: boolean, channels: RTCDataChannel[] }>}
+   * The connection that `createOffer()` left for the one it made, until that one is open or it ends. `proven`: what comes on it is
+   * delivered; with an identity, only if the peer had proven on it that it is `#remotePodId`. There is never more than one.
+   * @type {{ pc: RTCPeerConnection, open: boolean, proven: boolean, channels: RTCDataChannel[] }|null}
    */
-  #left = new Map()
+  #left = null
+  /** Ends the last one that was let go and is still there for its close to arrive. */
+  #endLast = () => {}
   #iceServers
   #iceTransportPolicy
   #onLog
@@ -1423,7 +1426,7 @@ export class WebRTCPeerConnection {
     clearTimeout(this.#bindingTimer)
     this.#bindingTimer = null
     this.#dropOwnOffer()
-    this.#letAllGo()
+    this.#letGo()
     try {
       // The connection may stay for a moment, see closePeerConnection(). Nothing that happens on it counts any more.
       for (const dc of [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()]) {
@@ -1598,33 +1601,40 @@ export class WebRTCPeerConnection {
   /**
    * Make room for a new connection and keep the one before it: the peer may still send on it, or be opening it, until it has our offer.
    * It mostly ends when the peer answers. If both sides offer at once neither of them closes it, so it goes when the new one is open.
+   * One is kept: the one that is open, or else the last attempt.
    */
   #leavePeerConnection() {
     const pc = this.#pc
     if (!pc) return
-    const channels = [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()].filter(Boolean)
-    this.#left.set(pc, { open: this.isOpen, channels })
+    const left = { pc, open: this.isOpen, proven: this.isOpen && (!this.#identity || this.#bound), channels: [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()].filter(Boolean) }
     this.#dataChannel = null
     this.#bulkChannel = null
     this.#extraChannels.clear()
     this.#pc = null
+    if (this.#left?.open) { this.#end(left); return }
+    this.#letGo()
+    this.#left = left
     pc.onconnectionstatechange = () => { if (pc.connectionState === 'closed' || pc.connectionState === 'failed') this.#letGo(pc) }
   }
 
-  /** Close a connection that was left, if it is still there. */
-  #letGo(pc) {
-    const left = this.#left.get(pc)
-    if (!left) return
-    this.#left.delete(pc)
+  /** Close the connection that was left, if there is one (and it is `pc`). */
+  #letGo(pc = this.#left?.pc) {
+    const left = this.#left
+    if (!left || left.pc !== pc) return
+    this.#left = null
+    this.#end(left)
+  }
+
+  /** Nothing that comes on it is delivered from here on, so nothing of it can come after what the new connection brings. */
+  #end({ pc, channels }) {
     pc.onicecandidate = null; pc.ondatachannel = null; pc.onconnectionstatechange = null
-    for (const dc of left.channels) {
+    for (const dc of channels) {
       dc.onopen = null; dc.onmessage = null; dc.onclose = null; dc.onerror = null
       try { dc.close() } catch (e) { silentCatch('webrtc', 'left-channel', e) }
     }
-    closePeerConnection(pc)
+    this.#endLast()
+    this.#endLast = closePeerConnection(pc)
   }
-
-  #letAllGo() { for (const pc of [...this.#left.keys()]) this.#letGo(pc) }
 
   /**
    * Apply the candidates held while their remote description was not there,
@@ -1656,7 +1666,7 @@ export class WebRTCPeerConnection {
     if (this.#state === next) return
     if (next === 'closed') this.#clearDisconnectedGrace()
     this.#state = next
-    if (next === 'connected') this.#letAllGo()
+    if (next === 'connected') this.#letGo()
     for (const cb of this.#stateChangeCbs) {
       try { cb(next) } catch (e) { silentCatch('webrtc', 'swallow', e) }
     }
@@ -1830,9 +1840,9 @@ export class WebRTCPeerConnection {
       this.#log(`DataChannel (${kind}) open with ${this.#remotePodId}`)
     }
     dc.onmessage = (event) => {
-      // With an identity, a frame counts for the connection it came on: one that was left counts if it was proven, or needed no proof.
+      // With an identity, a frame counts for the connection it came on: one that was left counts if it was proven.
       const left = this.#pc !== pc
-      if (left && this.#identity && !this.#left.get(pc)?.open) return
+      if (left && this.#identity && !(this.#left?.pc === pc && this.#left.proven)) return
       const rawLen = event.data?.length || 0
       this.#stats.bytesReceived += rawLen
       this.#stats.messagesIn += 1
@@ -1859,7 +1869,7 @@ export class WebRTCPeerConnection {
       }
     }
     dc.onclose = () => {
-      if (this.#left.has(pc)) {
+      if (this.#left?.pc === pc) {
         if (kind === 'control') this.#letGo(pc)
         return
       }
@@ -1882,7 +1892,7 @@ export class WebRTCPeerConnection {
       if (this.#dataChannel === dc && this.#state !== 'closed') this.#close(false) // not that of a connection before this one
     }
     dc.onerror = (event) => {
-      if (this.#left.has(pc)) return // the peer has closed it: that says nothing about the connection there is now
+      if (this.#left?.pc === pc) return // the peer has closed it: that says nothing about the connection there is now
       this.#fireError(event?.error || new Error(`DataChannel (${kind}) error`))
       if (kind === 'extra') {
         if (this.#extraChannels.get(name) === dc) this.#extraChannels.delete(name)

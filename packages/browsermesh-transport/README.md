@@ -47,6 +47,11 @@ To pick the best available transport between two peers, use `MeshTransportNegoti
 that the peer hears of it also when a packet is lost. When both sides close at the same moment, it stays for the 3 s. In Node, a `process.exit()` right after `close()` cuts that short: the peer is
 told one time only, and when that packet is lost it notices when ICE gives up, after 20 to 40 s. Better let the process end by itself.
 
+A `createOffer()` on a connection that is open starts a new one. The one before it stays until the new one is open, so that what the peer sends
+until it answers still arrives (with an `identity`, only if the peer had proven its id on that connection). When the new one is open, nothing more is
+delivered from the one before: the order is kept, and a message that was still on its way there is lost. At most one connection is
+kept like this for a peer. You cannot send on it: `send()` works again when the new connection is open. If the new one never opens, for example because nobody answers, make another offer.
+
 ## Bundling for the browser
 
 The main entry (`@johnhenry/browsermesh-transport`, `src/index.mjs`) is bundlable for a browser with

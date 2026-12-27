@@ -906,6 +906,25 @@ describe('identity binding: a connection that changes', () => {
     } finally { globalThis.RTCPeerConnection = prev; a.close(); b.close() }
   })
 
+  it('what comes on a connection before the new one is not delivered if the peer never proved its id on it (#701)', async () => {
+    const ida = await PodIdentity.generate()
+    const a = new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: 'old', iceServers: [], identity: ida, requirePeerBinding: false })
+    const old = new WebRTCPeerConnection({ localPodId: 'old', remotePodId: ida.podId, iceServers: [] })
+    const got = []
+    a.onMessage((m) => got.push(m))
+    await a.handleAnswer(await old.handleOffer(await a.createOffer()))
+    await turns()
+    old.send({ n: 1 })
+    await turns()
+    assert.deepEqual(got.filter((m) => m.n), [{ n: 1 }])
+    assert.equal(a.bound, false)
+    await a.createOffer()
+    old.send({ n: 2 })
+    await turns()
+    assert.deepEqual(got.filter((m) => m.n), [{ n: 1 }])
+    a.close(); old.close()
+  })
+
   for (const older of [false, true]) {
     const who = older ? 'an older peer (unsigned descriptions)' : 'a peer that signs'
     it(`${who}: a renegotiation offer with another certificate is refused, and the connection stays as it was`, async () => {

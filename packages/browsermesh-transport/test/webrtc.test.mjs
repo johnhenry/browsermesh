@@ -2226,4 +2226,57 @@ describe('an offer after an attempt that came to nothing', () => {
     assert.equal(second.pc.closed, false)
     conn.close()
   })
+
+  const track = async (run, PC = MockRTCPeerConnection) => {
+    const made = []
+    const prev = globalThis.RTCPeerConnection
+    globalThis.RTCPeerConnection = class extends PC { constructor(config) { super(config); made.push(this) } }
+    const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b', iceServers: [] })
+    const got = []
+    conn.onMessage((m) => got.push(m))
+    try { await run(conn, made, got, () => made.map((pc) => pc.closed)) } finally { conn.close(); globalThis.RTCPeerConnection = prev }
+  }
+
+  it('one connection is kept, however often a new offer is made: the open one, or the last attempt (#701)', async () => {
+    await track(async (conn, made, got, closed) => {
+      for (let i = 0; i < 4; i++) await conn.createOffer()
+      assert.deepEqual(closed(), [true, true, false, false])
+      _lastMockDC.onopen()
+      const open = _lastMockDC
+      for (let i = 0; i < 4; i++) await conn.createOffer()
+      assert.deepEqual(closed(), [true, true, true, false, true, true, true, false])
+      open.onmessage({ data: '"still there"' })
+      assert.deepEqual(got, ['still there'], 'also when none of the offers was answered')
+      _lastMockDC.onopen()
+      assert.deepEqual(closed(), [true, true, true, true, true, true, true, false])
+    })
+  })
+
+  it('of those whose close is still on its way to the peer, one is there at a time (#701)', async () => {
+    class Connected extends MockRTCPeerConnection {
+      connectionState = 'connected'
+      addEventListener() {}
+      removeEventListener() {}
+    }
+    await track(async (conn, made, got, closed) => {
+      for (let i = 0; i < 4; i++) { await conn.createOffer(); _lastMockDC.onopen() }
+      assert.deepEqual(closed(), [true, true, false, false])
+      conn.close()
+      made.forEach((pc) => pc.close())
+    }, Connected)
+  })
+
+  it('nothing of the connection before is delivered once the new one is open, so nothing comes late (#701)', async () => {
+    await track(async (conn, made, got) => {
+      await conn.createOffer()
+      const before = _lastMockDC
+      before.onopen()
+      await conn.createOffer()
+      before.onmessage({ data: '1' })
+      _lastMockDC.onopen()
+      _lastMockDC.onmessage({ data: '3' })
+      before.onmessage?.({ data: '2' })
+      assert.deepEqual(got, [1, 3])
+    })
+  })
 })
