@@ -256,6 +256,16 @@ describe('HandshakeCoordinator: the signalling server refuses the registration (
     })
   }
 
+  it('a dial of a direct endpoint does not need the server', async () => {
+    const { net } = network(new Slow())
+    await pod(net, LO)
+    const transport = { type: 'wsh-ws', state: 'connected', onClose() {} }
+    const { coord, signaler } = await early(net, LO, { async negotiate(_me, _other, _signaler, endpoints) { assert.ok(endpoints['wsh-ws']); return transport } })
+    await tick(40)
+    assert.equal(signaler.refusal.code, 'REGISTRATION_REFUSED')
+    assert.equal((await coord.connectToPeer(HI, { endpoints: { 'wsh-ws': { url: 'ws://direct.test' } } })).transport, transport)
+  })
+
   it('a dial that has not sent its offer yet also says so', async () => {
     const { net } = network(new Slow())
     await pod(net, HI)

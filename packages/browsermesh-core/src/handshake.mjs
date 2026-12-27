@@ -1442,8 +1442,6 @@ export class HandshakeCoordinator {
       }
     }
 
-    if (this.#signalingClient.refusal) throw this.#signalingClient.refusal
-
     if (!this.#isDesignatedOfferer(remotePodId)) {
       // Both sides discover each other independently and both call
       // connectToPeer() on each other at close to the same time -- classic
@@ -1454,6 +1452,7 @@ export class HandshakeCoordinator {
       // arrive over signaling and be handled by acceptConnection(), and
       // adopt that session instead. remotePodId may only be listening, with
       // no reason of its own to dial us, so ask it for that offer (#507).
+      if (this.#signalingClient.refusal) throw this.#signalingClient.refusal // on the other side, sending an offer says so
       this.#onLog(2, `Deferring to ${remotePodId} as designated offerer (glare tie-break)`)
       const askAndWait = () => {
         const waiting = this.#waitForPeerConnection(remotePodId, deadline - Date.now())
