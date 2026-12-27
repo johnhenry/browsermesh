@@ -115,6 +115,16 @@ export class MeshSignalingChannel {
   }
 
   /**
+   * Be told when the signalling server says that a peer has just registered, if the transport passes that on (`WebSocketTransport`
+   * of browsermesh-pod does, with a signalling server that announces peers): the peer is new there, or was reloaded, or came back.
+   * @param {(podId: string) => void} cb
+   * @returns {() => void} Unsubscribe function.
+   */
+  onPeerRegistered(cb) {
+    return this.#transport.onPeerRegistered?.(cb) ?? (() => {})
+  }
+
+  /**
    * Open the underlying transport (no-op if it has no `open()`).
    * @returns {Promise<void>}
    */
@@ -147,6 +157,7 @@ export class MeshSignalingChannel {
    * @param {string} [connectionId] - Which of possibly-several independent
    *   offer/answer/ICE exchanges with `to` this message belongs to (issue
    *   #116). Defaults to `'default'`.
+   * @returns {boolean} False if the transport said that the message did not leave.
    */
   send(type, to, payload, connectionId = DEFAULT_CONNECTION_ID) {
     if (!SIGNAL_TYPES.includes(type)) {
@@ -155,7 +166,7 @@ export class MeshSignalingChannel {
     if (!to || typeof to !== 'string') {
       throw new Error('to is required and must be a non-empty string')
     }
-    this.#transport.send({ type, from: this.#localPodId, to, payload, connectionId })
+    return this.#transport.send({ type, from: this.#localPodId, to, payload, connectionId }) !== false
   }
 
   /**

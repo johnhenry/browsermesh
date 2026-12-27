@@ -242,7 +242,7 @@ Every runtime export of `@johnhenry/browsermesh-apps`, 14 entry points, 499 name
 | `MeshctlTopTool` | class | `new MeshctlTopTool(orchestrator) extends BrowserTool` | _No doc comment._ | `src/orchestrator.mjs` |
 | `MigrationResult` | class | `new MigrationResult({ success, fromPod, toPod, workload = null, deployed = [], durationMs = 0, error = null…` | Result of a workload migration operation. | `src/peer-health.mjs` |
 | `MultiPartyCreditLedger` | class | `new MultiPartyCreditLedger(opts = {})` | Multi-peer credit ledger for resource sharing: one book holding a balance per pod (`charge(podId, amount)` / `credit(podId, amount)` / `transfer(from, to, amount)`). | `src/peer-payments.mjs` |
-| `OFFER_RESEND_MS` | constant | `3000` | How often a dial sends its offer again until the connection is open. | `src/webrtc-negotiator.mjs` |
+| `OFFER_RETRY_MS` | constant | `1000` | How often a dial looks whether the signalling transport can send again, where it said that the offer did not leave (`send()` returned false), and whether it has given up. | `src/webrtc-negotiator.mjs` |
 | `OPEN` | constant | `1` | _No doc comment._ | `src/mesh-websocket.mjs` |
 | `ORCH_DEPLOY` | constant |  | _No doc comment._ | `src/orchestrator.mjs` |
 | `ORCH_DRAIN` | constant |  | _No doc comment._ | `src/orchestrator.mjs` |

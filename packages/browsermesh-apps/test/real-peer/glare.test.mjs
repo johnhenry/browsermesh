@@ -95,12 +95,14 @@ describeIfReal('two peers that dial each other at once', () => {
     const { createMeshNode } = await import('@johnhenry/browsermesh-apps')
     const { MeshIdentityManager } = await import('@johnhenry/browsermesh-core')
     const bus = new Map()
+    const registered = new Map()
     const make = async (name, onSend = () => {}, known = {}) => {
       let handler = null
       bus.set(name, (m) => handler?.(m))
-      const signalingTransport = { send(m) { if (onSend(m) !== false) for (const [to, fn] of [...bus]) if (to !== name) fn(m) }, onMessage(cb) { handler = cb } }
+      const signalingTransport = { send(m) { if (onSend(m) !== false) for (const [to, fn] of [...bus]) if (to !== name) fn(m) }, onMessage(cb) { handler = cb }, onPeerRegistered(cb) { registered.set(name, cb); return () => registered.delete(name) } }
       const node = await createMeshNode({ label: name, discoveryStrategies: [], skipDiscovery: true, signalingTransport, iceServers: [], ...known })
       open.push(node)
+      for (const [to, fn] of [...registered]) if (to !== name) fn(node.podId) // as the signalling server does
       return node
     }
     const identityManager = new MeshIdentityManager({})

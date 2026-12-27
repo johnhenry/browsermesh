@@ -131,6 +131,7 @@ export class WebSocketTransport {
   #replaced = null
   #refusal = null
   #replacedHandlers = new Set()
+  #peerRegisteredHandlers = new Set()
 
   #primaryReconnect = { attempts: 0, timer: null, halted: false }
   #sigReconnect = { attempts: 0, timer: null, halted: false }
@@ -307,6 +308,18 @@ export class WebSocketTransport {
   }
 
   /**
+   * Be told each time the signalling server says that a pod has registered (`peer-joined`), also one this transport knows: it was
+   * reloaded, or came back. Not called for the pods that were there first (`peers`). A relay server announces nobody, and neither
+   * does a signalling server with peer discovery turned off or one where a new connection of a pod replaces an old one.
+   * @param {(podId: string) => void} handler
+   * @returns {() => void} unsubscribe
+   */
+  onPeerRegistered(handler) {
+    this.#peerRegisteredHandlers.add(handler)
+    return () => this.#peerRegisteredHandlers.delete(handler)
+  }
+
+  /**
    * Connect to the relay server (and, if configured, the signaling server)
    * and complete registration. Resolves once `registered` arrives on the
    * primary connection; rejects if the connection errors or closes first.
@@ -338,13 +351,13 @@ export class WebSocketTransport {
    * out point-to-point to every known peer, since the relay/signaling
    * servers have no broadcast primitive.
    * @param {object} msg
+   * @returns {boolean|undefined} For one peer: false if the message did not leave, because this transport is not registered now.
    */
   send(msg) {
-    if (!this.#ws || !this.#ready || !msg) return
+    if (!this.#ws || !this.#ready || !msg) return false
     const to = msg.to
     if (to && to !== '*') {
-      this.#sendEnvelope(to, msg)
-      return
+      return this.#sendEnvelope(to, msg)
     }
     // A hello goes to everyone the server named (that is how peers are found);
     // anything else only to peers that proved themselves.
@@ -378,16 +391,18 @@ export class WebSocketTransport {
     const frame = this.#protocol === 'signaling'
       ? { type: 'signal', target, envelope }
       : { type: 'relay', target, envelope }
-    this.#send(this.#ws, frame)
+    return this.#send(this.#ws, frame)
   }
 
   #send(ws, data) {
-    if (!ws) return
+    if (!ws) return false
     try {
       if (ws.readyState === undefined || ws.readyState === 1 /* OPEN */) {
         ws.send(JSON.stringify(data))
+        return true
       }
     } catch { /* socket may be mid-teardown; reconnect loop recovers */ }
+    return false
   }
 
   // ── Private: connection lifecycle ────────────────────────────────
@@ -688,6 +703,10 @@ export class WebSocketTransport {
       case 'peer-joined': {
         this.#stampPeer(data.podId, data.verified === true)
         this.#learnPeer(data.podId)
+        if (typeof data.podId !== 'string' || !data.podId || data.podId === this.#podId) return true
+        for (const handler of [...this.#peerRegisteredHandlers]) {
+          try { handler(data.podId) } catch { /* a handler error must not break frame handling */ }
+        }
         return true
       }
       case 'peer-left': {

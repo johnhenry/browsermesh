@@ -238,9 +238,12 @@ export declare class WebSocketTransport implements TransportAdapter {
   get verifiedPeers(): Set<string>;
   confirmPeer(podId: string): void;
   forgetPeer(podId: string): void;
+  /** Each time the signalling server says that a pod has registered, also one that is known. Returns the unsubscribe function. */
+  onPeerRegistered(handler: (podId: string) => void): () => void;
   onMessage(handler: (msg: any) => void): void;
   open(): Promise<void>;
-  send(msg: any): void;
+  /** For one peer (`msg.to`): false if the message did not leave, because the transport is not registered now. */
+  send(msg: any): boolean | undefined;
   close(): Promise<void>;
 }
 
