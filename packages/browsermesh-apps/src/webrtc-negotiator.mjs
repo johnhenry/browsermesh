@@ -71,8 +71,12 @@ const DEFAULT_CONNECTION_ID = 'default'
 /**
  * What an offer says about glare: present (a number of 1 or more) when the sender follows the rule "the lower pod id's
  * offer wins". An offer without it comes from a release that does not, and is assumed to yield (see the offer handler).
+ * From 2 the sender also knows `answered` in an offer: the ICE user name of the offer that its maker had answered before it made
+ * this one. The connection of that offer has ended with that, so this one is taken, whoever wins otherwise (#703).
  */
-export const GLARE_VERSION = 1
+export const GLARE_VERSION = 2
+
+const offerId = (sdp) => /^a=ice-ufrag:(\S+)/m.exec(sdp ?? '')?.[1] ?? null
 
 /**
  * When this side's offer wins a glare (the other side's offer is dropped) and no answer has come this long after, the
@@ -257,7 +261,7 @@ export function createWebRTCTransportFactory({
       wiredIce.add(key)
       conn.onIceCandidate((candidate) => {
         const dial = offering.get(key)
-        dial?.candidates.push(candidate)
+        ;(dial ?? answering.get(key) ?? lastAnswered.get(key))?.candidates.push(candidate)
         if (dial?.waits) return // sent after the offer: a peer has no use for it before
         sendCandidate(remotePodId, candidate, connectionId)
       })
@@ -386,6 +390,16 @@ export function createWebRTCTransportFactory({
   /** key -> `{ sdp, done }` of the offer that is being answered; `done` resolves to whether it was. */
   const answering = new Map()
 
+  /**
+   * key -> the offer of the peer that this side answered last, until its connection is open or closed.
+   * @type {Map<string, { from: string, id: string|null, knows: boolean, candidates: object[], again: () => void }>}
+   */
+  const lastAnswered = new Map()
+  // The peer lost the server, and the answer may have gone out meanwhile. One that started over, or has the answer, ignores it: from
+  // version 2 only, since 0.36.0 would take it for the answer to whatever offer it has out, and only if the answer says which offer it
+  // is for (`answers`): this side's browsermesh-transport writes that from 0.16.3 on, and earlier ones are allowed.
+  signaling.onPeerRegistered?.((podId) => { for (const turn of lastAnswered.values()) if (turn.from === podId && turn.knows) turn.again() })
+
   // Callee side: answer any inbound offer automatically. Registered once,
   // for the lifetime of this factory, so a peer that only ever receives
   // connections (never calls negotiate() itself) still gets connected.
@@ -405,10 +419,16 @@ export function createWebRTCTransportFactory({
     // agree which: the lower pod id's offer wins. A peer that does not say it follows the rule (an older release,
     // whose offer has no `glare` marker) is assumed to yield, as every older release does, so then ours wins.
     const mine = dialing.get(key)
+    // It is the offer that this side had answered before it made its own: the peer does not have ours yet.
+    if (offering.get(key)?.past && offering.get(key).past === offerId(offer?.sdp) && Number(offer.glare) >= 2) {
+      log('webrtc-negotiator:past-offer', { from: fromPodId, connectionId })
+      mine?.resendIfUnanswered()
+      return
+    }
     if (mine) {
       const theirsFollowsRule = Number(offer?.glare) >= 1
       // Signalling keeps the order, so an offer that comes after the answer to ours was made after it: the peer started over.
-      if (!mine.answered && (!theirsFollowsRule || localPodId < fromPodId)) {
+      if (!mine.answered && !(offer?.answered && offer.answered === mine.id) && (!theirsFollowsRule || localPodId < fromPodId)) {
         log('webrtc-negotiator:glare-won', { from: fromPodId, connectionId })
         // The peer answers our offer; its own offer is dropped. Our offer may never have reached it (it was not there
         // when we sent it): if no answer has come by then, it is sent again, and the peer gives way to it (or an older
@@ -419,7 +439,7 @@ export function createWebRTCTransportFactory({
       log('webrtc-negotiator:glare-yielded', { from: fromPodId, connectionId })
       mine.yield() // our dial stops waiting for an answer and takes the connection the peer's offer opens
     }
-    const turn = { sdp: offer?.sdp }
+    const turn = { sdp: offer?.sdp, candidates: [] }
     turn.done = new Promise((resolve) => { turn.end = resolve })
     const answered = (ok) => { if (answering.get(key) === turn) answering.delete(key); turn.end(ok) }
     answering.set(key, turn)
@@ -448,8 +468,14 @@ export function createWebRTCTransportFactory({
       // A renegotiation (an ICE restart) keeps the channel and everything over it: the peer did not start over.
       restarted = held && answer?.renegotiation !== true
       if (!restarted) early?.release?.()
-      signaling.send('webrtc-answer', fromPodId, answer, connectionId)
+      const send = () => signaling.send('webrtc-answer', fromPodId, answer, connectionId)
+      send()
       log('webrtc-negotiator:answered', { from: fromPodId, connectionId })
+      if (!conn.isOpen && answer?.renegotiation !== true) {
+        const last = { from: fromPodId, id: offerId(offer.sdp), knows: Number(offer.glare) >= 2 && typeof answer?.answers === 'string', candidates: turn.candidates, again: () => { try { send() } catch { return /* the signalling transport is down */ } for (const c of turn.candidates) sendCandidate(fromPodId, c, connectionId) } }
+        lastAnswered.set(key, last)
+        waitForOpen(conn, defaultOpenTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS).catch(() => {}).then(() => { if (lastAnswered.get(key) === last) lastAnswered.delete(key) })
+      }
 
       // Hand the callee side a ready transport adapter too, once its
       // DataChannel actually opens, so callers (mesh-bootstrap.mjs) can
@@ -592,12 +618,14 @@ export function createWebRTCTransportFactory({
     const sendOffer = () => {
       gone = false
       since = Date.now()
-      unsent = signaling.send('webrtc-offer', remotePodId, { ...sentOffer, glare: GLARE_VERSION }, connectionId) === false
+      unsent = signaling.send('webrtc-offer', remotePodId, { ...sentOffer, glare: GLARE_VERSION, ...(dial.past ? { answered: dial.past } : {}) }, connectionId) === false
       if (!unsent) for (const candidate of dial.candidates) sendCandidate(remotePodId, candidate, connectionId)
     }
     const sendAgain = () => { try { sendOffer() } catch { /* the signalling transport is down: the answer timeout says so */ } }
     const dial = {
       candidates: [], // of the offer
+      past: null, // the offer of the peer whose connection this dial has ended with its own
+      get id() { return offerId(sentOffer?.sdp) },
       get waits() { return !sentOffer },
       yield: () => giveWay(),
       get answered() { return answered },
@@ -694,6 +722,10 @@ export function createWebRTCTransportFactory({
         const gaveWayPromise = new Promise((resolve) => { giveWay = () => { gaveWay = true; since = Date.now(); resolve('gave-way') } })
         if (theirs) giveWay()
         theirs = false
+        if (!gaveWay && lastAnswered.has(key)) {
+          dial.past = lastAnswered.get(key).id
+          lastAnswered.delete(key)
+        }
         const answer = nextAnswer()
         const anew = new Promise((resolve) => { offerAnew = () => resolve('anew') })
         let offer = null

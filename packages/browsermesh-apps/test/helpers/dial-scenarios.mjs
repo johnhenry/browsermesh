@@ -3,6 +3,9 @@ const sides = [['lower', 'higher'], ['higher', 'lower']]
 const range = (from, to, by) => Array.from({ length: Math.floor((to - from) / by) + 1 }, (_, i) => from + i * by)
 
 export function* scenarios() {
+  // The two that issue #703 names.
+  yield { family: 'both dial, and one is off the server', name: 'lower first, 3 s to pair', latency: 100, pairMs: 3000, openMs: 100, events: [[0, 'dial', 'lower'], [598, 'dial', 'higher'], [835, 'register', 'higher', 1500]] }
+  yield { family: 'both dial, and one is off the server', name: 'higher first, 300 ms each way', latency: 300, events: [[0, 'dial', 'higher'], [1114, 'dial', 'lower'], [1514, 'register', 'lower', 400]] }
   for (const [a, b] of sides) {
     // One dials, and the other does nothing.
     for (const latency of [5, 50, 500, 1500]) yield { family: 'one dial', name: `${a}, ${latency} ms`, latency, events: [[0, 'dial', a]] }
@@ -81,6 +84,12 @@ export function* scenarios() {
     // The same page is busy just then, so that what is sent to it meanwhile waits and comes at once.
     for (const own of [0, 150]) for (const from of [30, 80]) for (const busy of [1700, 2200, 3500, 6000]) {
       yield { family: 'dials and is busy as the fresh offer comes', name: `${a} dials ${b} that reloads at 20 ms for 300 ms, dials ${own} ms after and is busy ${busy} ms from ${from} ms after that`, events: [[0, 'dial', a], [20, 'reload', b, 300], [320 + own + 1, 'dial', b], [320 + own + 1 + from, 'busy', b, busy]] }
+    }
+
+    // Both dial, the second one when it has answered the first, and one of them loses the server just then (issue #703).
+    for (const latency of [50, 300]) for (const after of [15, 30, 60, 120]) for (const pairMs of [100, 3000]) for (const who of [a, b]) for (const away of [400, 1500]) {
+      const dial = latency * 2 + after
+      yield { family: 'both dial, and one is off the server', name: `${a} first, ${b} ${dial} ms later, ${who} away ${away} ms, ${latency} ms, ${pairMs} ms to pair`, latency, pairMs, openMs: 100, events: [[0, 'dial', a], [dial, 'dial', b], [dial + latency, 'register', who, away]] }
     }
 
     // The same side dials twice (issue #697): alone, and with all that can happen meanwhile.

@@ -63,6 +63,8 @@ describe('WebRTC dials at many timings', () => {
     asBefore(r, about) ?? (!fine(r) && about.both ? 'not connected' : null)
   )))
 
+  it('both dial, and one is off the server', () => run('both dial, and one is off the server', always))
+
   it('dialled twice', () => run('dialled twice', always))
   it('dialled again when the peer is back, and no server says so', () => run('dialled again', always))
 
