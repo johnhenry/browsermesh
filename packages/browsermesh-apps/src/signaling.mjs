@@ -68,6 +68,9 @@ export class MeshSignalingChannel {
   /** @type {boolean} */
   #opened = false
 
+  /** Whether the transport hands its messages to this channel. @type {boolean} */
+  #subscribed = false
+
   /**
    * @param {object} opts
    * @param {string} opts.localPodId - This node's pod identifier; messages
@@ -96,8 +99,6 @@ export class MeshSignalingChannel {
       'webrtc-answer': new Set(),
       'webrtc-ice': new Set(),
     }
-
-    this.#transport.onMessage((msg) => this.#handleMessage(msg))
   }
 
   /** This channel's local pod identifier. */
@@ -213,6 +214,11 @@ export class MeshSignalingChannel {
       throw new Error('callback must be a function')
     }
     this.#listeners[type].add(cb)
+    // Not before somebody listens here: a transport may keep what arrives until then (`WebSocketTransport` of browsermesh-pod does).
+    if (!this.#subscribed) {
+      this.#subscribed = true
+      this.#transport.onMessage((msg) => this.#handleMessage(msg))
+    }
     return () => this.#listeners[type].delete(cb)
   }
 

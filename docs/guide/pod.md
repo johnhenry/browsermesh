@@ -91,7 +91,7 @@ The default transport reaches peers in the same origin and nowhere else. That is
 
 ### Other transports
 
-- **`WebSocketTransport`** speaks the relay and signalling protocol of [browsermesh-servers](https://github.com/johnhenry/browsermesh-servers), so a pod can run anywhere a WebSocket client exists. It is point to point: a broadcast is fanned out to the pods whose signed hello verified. Its `trust` is `'untrusted'`. Give it an `identity` and it answers an authenticated server's challenge; `authentication: 'required'` refuses to fall back to an open server.
+- **`WebSocketTransport`** speaks the relay and signalling protocol of [browsermesh-servers](https://github.com/johnhenry/browsermesh-servers), so a pod can run anywhere a WebSocket client exists. It is point to point: a broadcast is fanned out to the pods whose signed hello verified. Its `trust` is `'untrusted'`. Give it an `identity` and it answers an authenticated server's challenge; `authentication: 'required'` refuses to fall back to an open server. Other pods can send to it as soon as it has registered: what arrives before the first `onMessage()` handler is kept for that handler, up to 128 messages and 256 KiB (32 messages and 64 KiB from one source) and for 30 s, so a pod or node that takes the transport over a little later misses nothing.
 - **`EventEmitterTransport`** with **`NullDiscovery`** runs pods in one Node process with no network. The [tutorial](tutorial.md) uses it.
 - **`WshPodTransport`**, in [`browsermesh-transport/wsh`](services.md#transport), is the sealed, key-authenticated adapter.
 

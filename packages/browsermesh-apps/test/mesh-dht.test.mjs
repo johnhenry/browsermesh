@@ -94,6 +94,23 @@ describe('shareTransport', () => {
     assert.deepEqual(received, [])
   })
 
+  it('with hold it takes the raw transport over when it is released, or with the first listener after that', () => {
+    let taken = 0
+    const raw = { send() {}, onMessage() { taken++ } }
+    const early = shareTransport(raw, { hold: true })
+    early.onMessage(() => {})
+    assert.equal(taken, 0)
+    early.release()
+    early.onMessage(() => {})
+    early.release()
+    assert.equal(taken, 1)
+    const late = shareTransport(raw, { hold: true })
+    late.release()
+    assert.equal(taken, 1)
+    late.onMessage(() => {})
+    assert.equal(taken, 2)
+  })
+
   it('only subscribes to the raw transport once, regardless of subscriber count', () => {
     let subscribeCount = 0
     const raw = { send() {}, onMessage() { subscribeCount++ } }
