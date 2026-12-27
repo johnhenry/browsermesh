@@ -76,6 +76,13 @@ export function* scenarios() {
       for (const own of [0, 60, 1450]) yield { ...base, family: 'reload and dial', name: `${what}, and dials ${own} ms after`, events: [[0, 'dial', a], [at, 'reload', b, away], [at + away + own, 'dial', b]] }
     }
 
+    // The page that was loaded again dials just as the fresh offer comes in (issue #700).
+    for (const own of range(380, 430, 1)) yield { family: 'dials as the fresh offer comes', name: `${a} dials ${b} that reloads at 20 ms for 300 ms, and dials ${own} ms after`, events: [[0, 'dial', a], [20, 'reload', b, 300], [320 + own, 'dial', b]] }
+    // The same page is busy just then, so that what is sent to it meanwhile waits and comes at once.
+    for (const own of [0, 150]) for (const from of [30, 80]) for (const busy of [1700, 2200, 3500, 6000]) {
+      yield { family: 'dials and is busy as the fresh offer comes', name: `${a} dials ${b} that reloads at 20 ms for 300 ms, dials ${own} ms after and is busy ${busy} ms from ${from} ms after that`, events: [[0, 'dial', a], [20, 'reload', b, 300], [320 + own + 1, 'dial', b], [320 + own + 1 + from, 'busy', b, busy]] }
+    }
+
     // The same side dials twice (issue #697): alone, and with all that can happen meanwhile.
     for (const latency of [5, 50]) for (const offset of [0, 1, 20, 60, 100, 150, 1000]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, ${latency} ms`, latency, events: [[0, 'dial', a], [offset, 'dial', a]] }
     for (const offset of [0, 20, 60, 150, 400, 1000]) {

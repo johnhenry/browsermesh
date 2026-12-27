@@ -77,7 +77,8 @@ export const GLARE_VERSION = 1
 /**
  * When this side's offer wins a glare (the other side's offer is dropped) and no answer has come this long after, the
  * offer is sent again: it may never have reached a peer that was not there yet when it was first sent. Longer than a
- * signalling round trip, so in a true glare the answer is in before this runs out and nothing is sent twice.
+ * signalling round trip, so in a true glare the answer is in before this runs out and nothing is sent twice. A dial that
+ * has replaced its first offer already sends a fresh one instead, when the one that is out is FRESH_AFTER_MS old.
  */
 export const GLARE_RESEND_MS = 1500
 
@@ -96,6 +97,12 @@ export const REPEAT_DELAY_MS = 200
 
 /** How long the connection of a peer's offer, that a dial gave way to, may take before another call for that peer makes a new one. */
 const STALLED_MS = 5000
+
+/**
+ * How old an offer that won a glare, and that was not the first of its dial, must be before a fresh one replaces it. An answer to it is
+ * lost then, so this is longer than there and back at 3 s each way; and it leaves the fresh one half of the usual 15 s for an answer.
+ */
+const FRESH_AFTER_MS = 7000
 
 /** What tells the answer of one RTCPeerConnection from that of another: its DTLS certificate and ICE user name. */
 const answerId = (sdp) => String(sdp).match(/^a=(?:fingerprint|ice-ufrag):.*$/gim)?.join('\n') ?? String(sdp)
@@ -596,12 +603,24 @@ export function createWebRTCTransportFactory({
       get answered() { return answered },
       resendIfUnanswered() {
         if (resendTimer) return
-        resendTimer = setTimeout(() => {
+        const resend = () => {
           resendTimer = null
           if (!sentOffer || answered || gaveWay || dialing.get(key) !== dial) return
-          sendAgain()
-        }, GLARE_RESEND_MS)
-        resendTimer.unref?.()
+          // The peer came, or was reloaded, during this dial, and its page dialled as the fresh offer came in: it may have begun to
+          // connect to that offer before it made its own, and a second connection to the same offer fails (#700). So it gets
+          // another fresh one, but not while the one that is out may still wait at a page that is busy: two that wait together are
+          // what 0.36.0 cannot take. How old that one is counts from now, not from the glare: it may have gone out since.
+          // In any other dial the answer may only be slow, and a fresh offer begins all over: with 1.5 s each way, 6 s and not 3.
+          const wait = replace ? FRESH_AFTER_MS - (Date.now() - since) : 0
+          if (wait > 0) later(wait)
+          else if (replace) offerAnew()
+          else sendAgain()
+        }
+        const later = (ms) => {
+          resendTimer = setTimeout(resend, ms)
+          resendTimer.unref?.()
+        }
+        later(GLARE_RESEND_MS)
       },
     }
 
@@ -630,6 +649,7 @@ export function createWebRTCTransportFactory({
     // begun fails now and then. Only then: an offer that merely crossed the registration is there already, and a copy that arrives
     // with it, at a page that is busy or asleep, makes an older release drop both.
     let offerAnew = () => {}
+    let replace = false // this dial has made an offer before the one that is out
     const unsubscribeAbsent = signaling.onPeerAbsent?.((podId) => { if (podId === remotePodId) gone = true })
     const unsubscribeRegistered = signaling.onPeerRegistered?.((podId) => {
       if (podId !== remotePodId || !mayRepeat() || !(answered || gone)) return
@@ -661,7 +681,6 @@ export function createWebRTCTransportFactory({
     let opened = null // settles for the whole dial, whatever offer the connection opens on
     try {
       let done = false
-      let replace = false
       // The peer's offer came just before this dial: the connection is being made on it, so this dial needs no offer of its own.
       let theirs = false
       while (!theirs && answering.has(key)) theirs = await Promise.race([answering.get(key).done, call.ended])

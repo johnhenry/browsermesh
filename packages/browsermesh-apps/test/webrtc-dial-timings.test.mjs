@@ -66,6 +66,37 @@ describe('WebRTC dials at many timings', () => {
   it('dialled twice', () => run('dialled twice', always))
   it('dialled again when the peer is back, and no server says so', () => run('dialled again', always))
 
+  // Issue #700. Here the runs count too in which 0.36.0 begins its dial while it answers, and its own dial may fail; the pair connects.
+  // Not asked where the page on 0.36.0 has the lower id: there each side can give way to the offer of the other, whatever this one does.
+  it('a page that is loaded again dials as the fresh offer comes, and never connects to one offer twice', async () => {
+    let collided = 0
+    const wrong = []
+    for (const scenario of families.get('dials as the fresh offer comes')) {
+      for (const higher of ['new', 'old']) {
+        for (const seed of SEEDS) {
+          const r = await runScenario({ ...scenario, seed }, { lower: 'new', higher })
+          if (r.collided.includes('old')) collided += 1
+          if (!r.connected || r.shared !== 0 || (higher === 'new' && !fine(r))) wrong.push(`${scenario.name} (higher ${higher}, seed ${seed}, ${r.shared} shared): ${tell(r)}`)
+        }
+      }
+    }
+    assert.ok(collided > 20, `the timings meet the case: ${collided}`)
+    assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
+  })
+
+  it('a page that is busy as the fresh offer comes does not find another one waiting beside it', async () => {
+    const wrong = []
+    for (const scenario of families.get('dials and is busy as the fresh offer comes')) {
+      for (const higher of ['new', 'old']) {
+        for (const seed of SEEDS) {
+          const r = await runScenario({ ...scenario, seed }, { lower: 'new', higher })
+          if (!r.connected || r.together.length || (higher === 'new' && !fine(r))) wrong.push(`${scenario.name} (higher ${higher}, seed ${seed}, ${r.together.length} together): ${tell(r)}`)
+        }
+      }
+    }
+    assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
+  })
+
   it('0.36.0 does not get there, so the comparison means something', async () => {
     for (const scenario of families.get('reload')) {
       const r = await runScenario(scenario, { lower: 'old', higher: 'old' })
