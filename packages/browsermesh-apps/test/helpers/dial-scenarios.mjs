@@ -1,0 +1,82 @@
+// The timings that webrtc-dial-timings.test.mjs runs through dial-world.mjs.
+const sides = [['lower', 'higher'], ['higher', 'lower']]
+const range = (from, to, by) => Array.from({ length: Math.floor((to - from) / by) + 1 }, (_, i) => from + i * by)
+
+export function* scenarios() {
+  for (const [a, b] of sides) {
+    // One dials, and the other does nothing.
+    for (const latency of [5, 50, 500, 1500]) yield { family: 'one dial', name: `${a}, ${latency} ms`, latency, events: [[0, 'dial', a]] }
+    yield { family: 'one dial', name: `${a}, slow one way`, latency: { [a]: 5, [b]: 1200 }, events: [[0, 'dial', a]] }
+
+    // Both dial, the second one some time after the first.
+    for (const [latency, pairMs, to, by] of [[5, 30, 120, 5], [50, 30, 400, 20], [50, 100, 600, 25], [100, 30, 700, 35], [100, 1000, 1800, 90], [50, 6000, 7000, 500], [700, 30, 4500, 250], [1500, 30, 8000, 500]]) {
+      for (const offset of range(a === 'lower' ? 0 : by, to, by)) {
+        yield { family: 'both dial', name: `${a} first, ${b} ${offset} ms later, ${latency} ms, ${pairMs} ms to pair`, latency, pairMs, openMs: Math.min(pairMs, 200), events: [[0, 'dial', a], [offset, 'dial', b]] }
+      }
+    }
+    for (const offset of range(10, 610, 60)) {
+      yield { family: 'both dial', name: `${a} first, ${b} ${offset} ms later, candidates late`, latency: 100, candidatesLate: 400, events: [[0, 'dial', a], [offset, 'dial', b]] }
+      yield { family: 'both dial', name: `${a} first, ${b} ${offset} ms later, slow one way`, latency: { [a]: 10, [b]: 300 }, events: [[0, 'dial', a], [offset, 'dial', b]] }
+    }
+
+    // The peer comes about when it is dialled, and may be busy just then: its registration and the offer cross.
+    for (const latency of [5, 50]) {
+      for (const start of range(-120, 120, 15)) {
+        for (const busy of [0, 1000, 4000]) {
+          const events = [[start, 'start', b], [0, 'dial', a]]
+          if (busy) events.push([start + 1, 'busy', b, busy])
+          yield { family: 'peer just arriving', name: `${a} dials ${b} that came at ${start} ms and is busy ${busy} ms, ${latency} ms`, latency, absent: [b], events }
+        }
+      }
+    }
+    // The peer is asleep when it is dialled, and both the offer and what else comes wait until it wakes.
+    for (const busy of [500, 1600, 3500, 9000]) {
+      yield { family: 'asleep', name: `${a} dials ${b} that sleeps ${busy} ms`, events: [[-10, 'busy', b, busy], [0, 'dial', a]] }
+      yield { family: 'asleep', name: `${a} dials ${b} that sleeps ${busy} ms and dials then`, events: [[-10, 'busy', b, busy], [0, 'dial', a], [10, 'dial', b]] }
+      yield { family: 'asleep', name: `${a} sleeps ${busy} ms after its dial`, events: [[0, 'dial', a], [20, 'busy', a, busy]] }
+    }
+
+    // One side sleeps, and the other is loaded again, or loses the server, and dials meanwhile: all of that comes at once.
+    for (const what of ['reload', 'register']) for (const at of [300, 500, 900]) for (const gap of [700, 1600]) for (const own of [0, 60, 1000]) {
+      yield { family: 'asleep', name: `${a} dials and sleeps 3700 ms, ${b} ${what} at ${at} ms for ${gap} ms and dials ${own} ms after`, latency: { [a]: 20, [b]: 5 }, pairMs: 100, openMs: 100, events: [[0, 'dial', a], [240, 'busy', a, 3700], [at, what, b, gap], [at + gap + own + 1, 'dial', b]] }
+    }
+
+    // The offer gets to the peer just before that loses the server, and is read when the next one is there too.
+    for (const after of [8, 11, 13, 14, 15]) for (const busy of [1700, 4000]) {
+      const latency = 300
+      yield { family: 'offers together', name: `${a} dials, ${b} away from ${latency + after} ms, and then busy ${busy} ms, ${latency} ms`, latency, pairMs: 1000, openMs: 100, events: [[0, 'dial', a], [latency + after, 'register', b, 280], [latency * 2 - 5, 'busy', b, busy]] }
+    }
+
+    // The peer loses its connection to the server, and is back some time later: the same page.
+    for (const gap of [250, 1000]) for (const at of [-60, 5, 40, 150, 310].flatMap((x) => [x, x - gap])) {
+      for (const latency of [5, 50, 100]) {
+        yield { family: 'registers again', name: `${a} dials, ${b} away from ${at} ms for ${gap} ms, ${latency} ms`, latency, events: [[at, 'register', b, gap], [0, 'dial', a]] }
+        for (const busy of [4000]) yield { family: 'registers again', name: `${a} dials, ${b} away from ${at} ms for ${gap} ms and then busy ${busy} ms, ${latency} ms`, latency, events: [[at, 'register', b, gap], [at + gap + 1, 'busy', b, busy], [0, 'dial', a]] }
+      }
+      for (const own of [300, 1700]) for (const pairMs of [30, 200]) yield { family: 'registers again', name: `${a} dials, ${b} away from ${at} ms for ${gap} ms and dials at ${own} ms, ${pairMs} ms to pair`, pairMs, openMs: 100, events: [[at, 'register', b, gap], [0, 'dial', a], [own, 'dial', b]] }
+      yield { family: 'registers again', name: `${a} dials, ${b} away from ${at} ms for ${gap} ms, 6 s to pair`, pairMs: 6000, events: [[at, 'register', b, gap], [0, 'dial', a]] }
+    }
+
+    // Offers that arrive twice.
+    for (const latency of [5, 100]) for (const offset of [null, 0, 100, 350]) {
+      yield { family: 'offers twice', name: `${a} dials${offset === null ? '' : `, ${b} ${offset} ms later`}, ${latency} ms`, latency, copies: (type) => (type === 'webrtc-offer' ? 2 : 1), events: [[0, 'dial', a], ...(offset === null ? [] : [[offset, 'dial', b]])] }
+    }
+
+    // The peer is not there when it is dialled.
+    for (const comes of [200, 900, 3000, 9000]) {
+      for (const busy of [0, 2500]) yield { family: 'peer comes later', name: `${a} dials ${b} that comes at ${comes} ms and is busy ${busy} ms`, absent: [b], events: [[0, 'dial', a], [comes, 'start', b], ...(busy ? [[comes + 1, 'busy', b, busy]] : [])] }
+      for (const own of [0, 200, 1450, 1700]) yield { family: 'peer comes later', name: `${a} dials ${b} that comes at ${comes} ms and dials ${own} ms after`, absent: [b], events: [[0, 'dial', a], [comes, 'start', b], [comes + own, 'dial', b]] }
+    }
+
+    // The peer is loaded again while it is dialled, before the dial is through.
+    for (const latency of [5, 50, 300]) for (const pairMs of [30, 1000]) for (const at of [0.5, 1, 1.5, 2.5, 3.5, 4].map((x) => Math.round(x * latency) + 3)) for (const away of [100, 3000]) {
+      const base = { latency, pairMs }
+      const what = `${a} dials ${b} that reloads at ${at} ms for ${away} ms, ${latency} ms, ${pairMs} ms to pair`
+      yield { ...base, family: 'reload', name: what, events: [[0, 'dial', a], [at, 'reload', b, away]] }
+      for (const own of [0, 60, 1450]) yield { ...base, family: 'reload and dial', name: `${what}, and dials ${own} ms after`, events: [[0, 'dial', a], [at, 'reload', b, away], [at + away + own, 'dial', b]] }
+    }
+
+    // The same side dials twice (issue #697).
+    for (const latency of [5, 50]) for (const offset of [0, 1, 20, 60, 100, 150, 1000]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, ${latency} ms`, latency, events: [[0, 'dial', a], [offset, 'dial', a]] }
+  }
+}

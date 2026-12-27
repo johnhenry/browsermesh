@@ -202,6 +202,8 @@ describe('WebSocketTransport: a displaced connection ("replaced")', () => {
     assert.equal(seen[0].kind, 'primary')
     assert.match(seen[0].message, /newer connection/)
     assert.equal(first.replaced?.kind, 'primary')
+    assert.equal(first.refusal?.code, 'REGISTRATION_REFUSED')
+    assert.equal(first.refusal.final, true)
     await until(() => !first.ready, 'the closed connection')
     const before = server.connectionCount
     await quiet()
@@ -211,6 +213,7 @@ describe('WebSocketTransport: a displaced connection ("replaced")', () => {
     await first.open()
     assert.equal(first.ready, true)
     assert.equal(first.replaced, null)
+    assert.equal(first.refusal, null)
   })
 
   it('a 4409 close with reason "replaced" is enough, even if the error frame never arrived', async () => {
@@ -247,8 +250,14 @@ describe('WebSocketTransport: a displaced connection ("replaced")', () => {
     b.onReplaced((info) => seen.push(info))
     await assert.rejects(b.open(), /podId already registered/)
     await until(() => server.connectionCount >= 3, 'the loser retrying')
+    assert.match(b.refusal.message, /podId already registered/)
+    assert.equal(b.refusal.final, false, 'it is still trying')
     assert.equal(seen.length, 0, 'not a "replaced": an older server\'s 4409 carries no such code')
     assert.equal(a.ready, true)
+    assert.equal(a.refusal, null)
+    await a.close()
+    await until(() => b.ready, 'the loser getting in')
+    assert.equal(b.refusal, null)
   })
 
   it('one pod using the same server for its primary and its signalingUrl stays connected on both and receives each message once', async () => {

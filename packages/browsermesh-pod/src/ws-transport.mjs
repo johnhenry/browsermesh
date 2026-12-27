@@ -129,7 +129,10 @@ export class WebSocketTransport {
   #challengeWaitMs
   #registration = null
   #replaced = null
+  #refusal = null
   #replacedHandlers = new Set()
+  #peerRegisteredHandlers = new Set()
+  #peerAbsentHandlers = new Set()
 
   #primaryReconnect = { attempts: 0, timer: null, halted: false }
   #sigReconnect = { attempts: 0, timer: null, halted: false }
@@ -240,6 +243,23 @@ export class WebSocketTransport {
   get replaced() { return this.#replaced }
 
   /**
+   * Why the server does not let this pod in on the primary connection, else null: an Error with `code: 'REGISTRATION_REFUSED'`,
+   * the server's own error as `cause`, and `final`. While `final` is false the transport goes on trying by itself; when it is true
+   * (a refusal that trying again cannot change, no attempts left, or the connection was displaced, see `replaced`) nothing is sent until `open()`.
+   * Cleared by `open()` and by a registration.
+   * @returns {(Error & { code: string, final: boolean })|null}
+   */
+  get refusal() { return this.#refusal }
+
+  #refused(kind, cause) {
+    if (kind !== 'primary') return
+    this.#refusal = Object.assign(new Error(`the server refused the registration: ${cause.message}`, { cause }), {
+      code: 'REGISTRATION_REFUSED',
+      final: this.#primaryReconnect.halted || this.#primaryReconnect.attempts >= this.#reconnect.maxAttempts,
+    })
+  }
+
+  /**
    * Be told when a connection is displaced (`replaced`). The application decides what to do.
    * @param {(info: { kind: 'primary'|'signaling', message: string }) => void} handler
    * @returns {() => void} unsubscribe
@@ -289,6 +309,36 @@ export class WebSocketTransport {
   }
 
   /**
+   * Be told each time the signalling server says that a pod has registered (`peer-joined`), also one this transport knows: it was
+   * reloaded, or came back. Not called for the pods that were there first (`peers`). A relay server announces nobody, and neither
+   * does a signalling server with peer discovery turned off or one where a new connection of a pod replaces an old one.
+   * @param {(podId: string) => void} handler
+   * @returns {() => void} unsubscribe
+   */
+  onPeerRegistered(handler) {
+    this.#peerRegisteredHandlers.add(handler)
+    return () => this.#peerRegisteredHandlers.delete(handler)
+  }
+
+  /**
+   * Be told each time the server says that a pod is not there: a signalling server's `peer-left`, or its error that a message for
+   * the pod could not be delivered. What was sent to the pod before may not have reached it, or only a page that is gone since.
+   * @param {(podId: string) => void} handler
+   * @returns {() => void} unsubscribe
+   */
+  onPeerAbsent(handler) {
+    this.#peerAbsentHandlers.add(handler)
+    return () => this.#peerAbsentHandlers.delete(handler)
+  }
+
+  #tell(handlers, podId) {
+    if (typeof podId !== 'string' || !podId || podId === this.#podId) return
+    for (const handler of [...handlers]) {
+      try { handler(podId) } catch { /* a handler error must not break frame handling */ }
+    }
+  }
+
+  /**
    * Connect to the relay server (and, if configured, the signaling server)
    * and complete registration. Resolves once `registered` arrives on the
    * primary connection; rejects if the connection errors or closes first.
@@ -305,6 +355,7 @@ export class WebSocketTransport {
     this.#primaryReconnect.halted = false
     this.#sigReconnect.halted = false
     this.#replaced = null
+    this.#refusal = null
 
     const tasks = [this.#connectAndRegister('primary')]
     if (this.#peersFromSignaling && this.#signalingUrl) {
@@ -319,13 +370,13 @@ export class WebSocketTransport {
    * out point-to-point to every known peer, since the relay/signaling
    * servers have no broadcast primitive.
    * @param {object} msg
+   * @returns {boolean|undefined} For one peer: false if the message did not leave, because this transport is not registered now.
    */
   send(msg) {
-    if (!this.#ws || !this.#ready || !msg) return
+    if (!this.#ws || !this.#ready || !msg) return false
     const to = msg.to
     if (to && to !== '*') {
-      this.#sendEnvelope(to, msg)
-      return
+      return this.#sendEnvelope(to, msg)
     }
     // A hello goes to everyone the server named (that is how peers are found);
     // anything else only to peers that proved themselves.
@@ -359,16 +410,18 @@ export class WebSocketTransport {
     const frame = this.#protocol === 'signaling'
       ? { type: 'signal', target, envelope }
       : { type: 'relay', target, envelope }
-    this.#send(this.#ws, frame)
+    return this.#send(this.#ws, frame)
   }
 
   #send(ws, data) {
-    if (!ws) return
+    if (!ws) return false
     try {
       if (ws.readyState === undefined || ws.readyState === 1 /* OPEN */) {
         ws.send(JSON.stringify(data))
+        return true
       }
     } catch { /* socket may be mid-teardown; reconnect loop recovers */ }
+    return false
   }
 
   // ── Private: connection lifecycle ────────────────────────────────
@@ -386,6 +439,7 @@ export class WebSocketTransport {
 
     return new Promise((resolve, reject) => {
       let settled = false
+      let registered = false
       let ws
 
       try {
@@ -404,6 +458,7 @@ export class WebSocketTransport {
         settled = true
         if (isPrimary) {
           this.#ready = true
+          this.#refusal = null
           this.#primaryReconnect.attempts = 0
         } else {
           this.#sigReconnect.attempts = 0
@@ -430,6 +485,7 @@ export class WebSocketTransport {
       const refuse = (err) => {
         if (err instanceof SignalingAuthError && PERMANENT_AUTH_CODES.has(err.code)) state.halted = true
         this.#onLog(`[ws-transport] ${kind} registration refused: ${err.code ?? err.message}`)
+        this.#refused(kind, err)
         finishReject(err)
         try { ws.close() } catch { /* already closed */ }
       }
@@ -498,6 +554,7 @@ export class WebSocketTransport {
         if (replacedNotified) return
         replacedNotified = true
         this.#replaced = { kind, message }
+        this.#refused(kind, new Error(message))
         this.#onLog(`[ws-transport] ${kind} connection replaced by a newer connection of this pod; not reconnecting`)
         for (const handler of [...this.#replacedHandlers]) {
           try { handler({ kind, message }) } catch { /* a handler error must not break frame handling */ }
@@ -520,6 +577,7 @@ export class WebSocketTransport {
           if (speaksSignaling) {
             this.#registration = { mode: data.mode === 'authenticated' ? 'authenticated' : 'open', verified: data.verified === true }
           }
+          registered = true
           finishResolve()
         } else if (data.type === 'error') {
           if (speaksSignaling && !settled && typeof data.code === 'string') {
@@ -528,7 +586,9 @@ export class WebSocketTransport {
               ? new SignalingAuthRequiredError()
               : new SignalingAuthError(data.code, data.message || 'registration refused'))
           } else {
-            finishReject(new Error(data.message || `WebSocketTransport: ${kind} registration error`))
+            const err = new Error(data.message || `WebSocketTransport: ${kind} registration error`)
+            if (!registered) this.#refused(kind, err)
+            finishReject(err)
           }
         }
       }
@@ -603,6 +663,7 @@ export class WebSocketTransport {
       return
     }
     if (state.attempts >=this.#reconnect.maxAttempts) {
+      if (kind === 'primary' && this.#refusal) this.#refusal.final = true
       this.#onLog(`[ws-transport] giving up reconnect for ${kind} after ${state.attempts} attempts`)
       return
     }
@@ -638,6 +699,7 @@ export class WebSocketTransport {
         return
       case 'error':
         this.#onLog(`[ws-transport] relay error: ${data.message}`)
+        this.#tell(this.#peerAbsentHandlers, data.target) // only named when a message for that pod was not delivered
         return
       default:
         return
@@ -661,6 +723,7 @@ export class WebSocketTransport {
       case 'peer-joined': {
         this.#stampPeer(data.podId, data.verified === true)
         this.#learnPeer(data.podId)
+        this.#tell(this.#peerRegisteredHandlers, data.podId)
         return true
       }
       case 'peer-left': {
@@ -669,6 +732,7 @@ export class WebSocketTransport {
           this.#hintedPeers.delete(data.podId)
           this.#serverVerifiedPeers.delete(data.podId)
         }
+        this.#tell(this.#peerAbsentHandlers, data.podId)
         return true
       }
       default:
@@ -715,6 +779,7 @@ export class WebSocketTransport {
         return
       case 'error':
         this.#onLog(`[ws-transport] signaling error: ${data.message}`)
+        this.#tell(this.#peerAbsentHandlers, data.target)
         return
       default:
         return

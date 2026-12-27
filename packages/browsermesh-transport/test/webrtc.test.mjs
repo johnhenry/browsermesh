@@ -2172,3 +2172,27 @@ describe('no-ICE-server note', () => {
     assert.equal(warns.filter((m) => /no ICE servers/i.test(m)).length, 1)
   })
 })
+
+describe('an offer after an attempt that came to nothing', () => {
+  it('closes the RTCPeerConnection of that attempt if it is asked to, and not one that is open', async () => {
+    const made = []
+    const prev = globalThis.RTCPeerConnection
+    globalThis.RTCPeerConnection = class extends MockRTCPeerConnection { constructor(config) { super(config); made.push(this) } }
+    try {
+      const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b', iceServers: [] })
+      const states = []
+      conn.onStateChange((s) => states.push(s))
+      await conn.createOffer()
+      await conn.createOffer()
+      assert.deepEqual(made.map((pc) => pc.closed), [false, false], 'the peer may still be opening it')
+      await conn.createOffer({ replace: true })
+      assert.deepEqual(made.map((pc) => pc.closed), [false, true, false])
+      assert.equal(states.includes('closed'), false, 'the connection itself goes on')
+      _lastMockDC.readyState = 'open'
+      _lastMockDC.onopen()
+      assert.equal(conn.isOpen, true)
+      await conn.createOffer({ replace: true })
+      assert.deepEqual(made.map((pc) => pc.closed), [false, true, false, false])
+    } finally { globalThis.RTCPeerConnection = prev }
+  })
+})

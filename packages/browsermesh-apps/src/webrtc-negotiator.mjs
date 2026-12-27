@@ -81,6 +81,22 @@ export const GLARE_VERSION = 1
  */
 export const GLARE_RESEND_MS = 1500
 
+/**
+ * How often a dial looks whether the signalling transport can send again, where it said that the offer did not leave (`send()`
+ * returned false), and whether it has given up. An offer that did leave is not repeated by the clock: a peer that is only slow would
+ * get it twice. It is sent again when the signalling server says that the peer has just registered (#695).
+ */
+export const OFFER_RETRY_MS = 1000
+
+/**
+ * How long a dial waits, after a page has registered that cannot have its offer, before it offers again. A page that dials by itself
+ * when it is back needs no offer: its own is here by then, also where this side was asleep and both come at once.
+ */
+export const REPEAT_DELAY_MS = 200
+
+/** What tells the answer of one RTCPeerConnection from that of another: its DTLS certificate and ICE user name. */
+const answerId = (sdp) => String(sdp).match(/^a=(?:fingerprint|ice-ufrag):.*$/gim)?.join('\n') ?? String(sdp)
+
 /** Default time to wait for an SDP answer before giving up. */
 const DEFAULT_ANSWER_TIMEOUT_MS = 15_000
 
@@ -211,6 +227,14 @@ export function createWebRTCTransportFactory({
   const wiredIce = new Set()
   const iceKey = (remotePodId, connectionId) => `${remotePodId} ${connectionId}`
 
+  function sendCandidate(remotePodId, candidate, connectionId) {
+    try {
+      signaling.send('webrtc-ice', remotePodId, candidate, connectionId)
+    } catch (err) {
+      log('webrtc-negotiator:ice-send-failed', { remotePodId, connectionId, error: err?.message || String(err) })
+    }
+  }
+
   /**
    * Get (or create) the WebRTCPeerConnection for a peer + connectionId, and
    * make sure its locally-gathered ICE candidates get relayed exactly once,
@@ -222,11 +246,10 @@ export function createWebRTCTransportFactory({
     if (!wiredIce.has(key)) {
       wiredIce.add(key)
       conn.onIceCandidate((candidate) => {
-        try {
-          signaling.send('webrtc-ice', remotePodId, candidate, connectionId)
-        } catch (err) {
-          log('webrtc-negotiator:ice-send-failed', { remotePodId, connectionId, error: err?.message || String(err) })
-        }
+        const dial = offering.get(key)
+        dial?.candidates.push(candidate)
+        if (dial?.waits) return // sent after the offer: a peer has no use for it before
+        sendCandidate(remotePodId, candidate, connectionId)
       })
       conn.onClose(() => wiredIce.delete(key))
       // A connection the transport closed because the peer did not prove its identity is announced, with why.
@@ -344,11 +367,24 @@ export function createWebRTCTransportFactory({
    */
   const dialing = new Map()
 
+  /**
+   * The dial whose offer the connection of `key` is made on, until it is open: the only one that may send its offer again.
+   * @type {Map<string, object>}
+   */
+  const offering = new Map()
+
+  /** key -> `{ sdp, done }` of the offer that is being answered; `done` resolves to whether it was. */
+  const answering = new Map()
+
   // Callee side: answer any inbound offer automatically. Registered once,
   // for the lifetime of this factory, so a peer that only ever receives
   // connections (never calls negotiate() itself) still gets connected.
   signaling.onOffer(async (fromPodId, offer, connectionId = DEFAULT_CONNECTION_ID) => {
     const key = iceKey(fromPodId, connectionId)
+    if (offer?.sdp && answering.get(key)?.sdp === offer.sdp) {
+      log('webrtc-negotiator:offer-repeated', { from: fromPodId, connectionId })
+      return // the answer to the first copy is one to this
+    }
     let entry = null
     let early = null // the adapter made ahead of the connection opening (see below)
     // A fresh offer for a connection this side still holds is a peer that started over (a page loaded again, a node made
@@ -373,6 +409,11 @@ export function createWebRTCTransportFactory({
       log('webrtc-negotiator:glare-yielded', { from: fromPodId, connectionId })
       mine.yield() // our dial stops waiting for an answer and takes the connection the peer's offer opens
     }
+    const turn = { sdp: offer?.sdp }
+    turn.done = new Promise((resolve) => { turn.end = resolve })
+    const answered = (ok) => { if (answering.get(key) === turn) answering.delete(key); turn.end(ok) }
+    answering.set(key, turn)
+    offering.delete(key) // the connection is made on the peer's offer from here on
     try {
       // An offer for a connection that is already open (a renegotiation) or already counted takes no slot.
       const existing = meshManager.getConnection?.(fromPodId, connectionId)
@@ -393,6 +434,7 @@ export function createWebRTCTransportFactory({
         if (held) early.hold?.()
       }
       const answer = await conn.handleOffer(offer)
+      answered(true) // a copy that comes later gets the same answer again
       // A renegotiation (an ICE restart) keeps the channel and everything over it: the peer did not start over.
       restarted = held && answer?.renegotiation !== true
       if (!restarted) early?.release?.()
@@ -420,6 +462,8 @@ export function createWebRTCTransportFactory({
         if (held) closeQuietly(entry.conn)
       }
       log('webrtc-negotiator:offer-failed', { from: fromPodId, connectionId, error: err?.message || String(err) })
+    } finally {
+      answered(false) // unless it was
     }
   })
 
@@ -452,30 +496,17 @@ export function createWebRTCTransportFactory({
     const openTimeoutMs = auth?.openTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS
     const connectionId = auth?.connectionId ?? DEFAULT_CONNECTION_ID
 
-    const conn = await getWiredConnection(remotePodId, connectionId)
+    /** Why nothing that is sent now will ever reach the peer, if the signalling transport has given up for good. */
+    const givenUp = () => { const refusal = signaling.refusal; return refusal?.final === true ? refusal : null }
+    if (givenUp()) throw givenUp()
 
-    let stopWaiting = () => {}
-    const answerPromise = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        unsubscribe()
-        reject(new Error(`WebRTC negotiation with ${remotePodId} timed out waiting for an answer`))
-      }, timerMs(answerTimeoutMs))
-      const unsubscribe = signaling.onAnswer((fromPodId, answer, answerConnectionId = DEFAULT_CONNECTION_ID) => {
-        if (fromPodId !== remotePodId || answerConnectionId !== connectionId) return
-        clearTimeout(timer)
-        unsubscribe()
-        resolve(answer)
-      })
-      stopWaiting = () => { clearTimeout(timer); unsubscribe() }
-    })
-    answerPromise.catch(() => {}) // read below; a failure before that must not be an unhandled rejection
+    const conn = await getWiredConnection(remotePodId, connectionId)
 
     // From here until the answer is applied this dial is "out": an offer from the same peer that arrives meanwhile is
     // glare (see the standing offer handler), and may make this dial give way.
     const key = iceKey(remotePodId, connectionId)
     let gaveWay = false
     let giveWay = () => {}
-    const gaveWayPromise = new Promise((resolve) => { giveWay = () => { gaveWay = true; resolve() } })
     /** The dial failed with `err`, or because the connection is closed. @returns {Error} What to throw. */
     const failed = (err) => {
       const error = !err?.closedEarly && conn.state === 'closed' ? closedEarly(conn) : err
@@ -487,64 +518,160 @@ export function createWebRTCTransportFactory({
     let sentOffer = null
     let answered = false
     let resendTimer = null
-    const sendOffer = () => signaling.send('webrtc-offer', remotePodId, { ...sentOffer, glare: GLARE_VERSION }, connectionId)
+    let repeatTimer = null
+    let unsent = false
+    let gone = false // the peer was not there, since the offer went out
+    /** The offer, and the candidates there are so far. */
+    const sendOffer = () => {
+      gone = false
+      unsent = signaling.send('webrtc-offer', remotePodId, { ...sentOffer, glare: GLARE_VERSION }, connectionId) === false
+      if (!unsent) for (const candidate of dial.candidates) sendCandidate(remotePodId, candidate, connectionId)
+    }
+    const sendAgain = () => { try { sendOffer() } catch { /* the signalling transport is down: the answer timeout says so */ } }
     const dial = {
-      yield: giveWay,
+      candidates: [], // of the offer
+      get waits() { return !sentOffer },
+      yield: () => giveWay(),
       get answered() { return answered },
       resendIfUnanswered() {
         if (resendTimer) return
         resendTimer = setTimeout(() => {
           resendTimer = null
           if (!sentOffer || answered || gaveWay || dialing.get(key) !== dial) return
-          try { sendOffer() } catch { /* the signalling transport is down: the answer timeout says so */ }
+          sendAgain()
         }, GLARE_RESEND_MS)
         resendTimer.unref?.()
       },
     }
-    dialing.set(key, dial)
+
+    // Answers that have done their part: the one in use, and those to an offer before the one that is out.
+    const used = new Set()
+    let onAnswer = () => {}
+    const unsubscribe = signaling.onAnswer((fromPodId, answer, answerConnectionId = DEFAULT_CONNECTION_ID) => {
+      if (fromPodId !== remotePodId || answerConnectionId !== connectionId || used.has(answerId(answer?.sdp))) return
+      if (!sentOffer || (typeof answer?.answers === 'string' && !sentOffer.sdp.includes(`a=ice-ufrag:${answer.answers}`))) return // to an offer before this one
+      onAnswer(answer)
+    })
+    const nextAnswer = () => new Promise((resolve) => { onAnswer = (answer) => { answered = true; resolve(answer) } })
+
+    let answerTimer = null
+    let failSending = () => {}
+    const sendingFailed = new Promise((resolve, reject) => { failSending = reject })
+    sendingFailed.catch(() => {}) // also when nobody waits any more
+    const again = setInterval(() => {
+      if (givenUp()) { failSending(givenUp()); return }
+      if (unsent && mayRepeat()) sendAgain()
+    }, OFFER_RETRY_MS)
+    again.unref?.()
+    const mayRepeat = () => sentOffer && !gaveWay && offering.get(key) === dial
+    // The peer was not there when the offer was sent, or it was reloaded since. If it had answered, the same offer goes out again: a
+    // page that only lost its connection to the server gives the same answer, and nothing changes; one that started over answers anew.
+    // If it had not, it gets a fresh offer: the page before it may have begun to connect to this one, and a connection that two have
+    // begun fails now and then. Only then: an offer that merely crossed the registration is there already, and a copy that arrives
+    // with it, at a page that is busy or asleep, makes an older release drop both.
+    let offerAnew = () => {}
+    const unsubscribeAbsent = signaling.onPeerAbsent?.((podId) => { if (podId === remotePodId) gone = true })
+    const unsubscribeRegistered = signaling.onPeerRegistered?.((podId) => {
+      if (podId !== remotePodId || !mayRepeat() || !(answered || gone)) return
+      clearTimeout(repeatTimer)
+      const had = answered
+      repeatTimer = setTimeout(() => {
+        if (!mayRepeat() || answered !== had) return
+        if (answered) sendAgain()
+        else offerAnew()
+      }, REPEAT_DELAY_MS)
+      repeatTimer.unref?.()
+    })
+
+    let opened = null // settles for the whole dial, whatever offer the connection opens on
     try {
-      let offer
-      try {
-        offer = await conn.createOffer()
-      } catch (err) {
-        if (gaveWay) offer = null // the peer's offer replaced the connection this one was being made on
-        else throw err
-      }
-      if (offer && !gaveWay) { sentOffer = offer; sendOffer() }
-      // No answer helps a connection that is closed meanwhile. (When this dial gives way, the peer's offer makes the connection anew.)
-      const closed = new Promise((resolve, reject) => {
-        const check = (state) => { if (state === 'closed' && !gaveWay) reject(closedEarly(conn)) }
-        conn.onStateChange(check)
-        check(conn.state)
+      const unanswered = new Promise((resolve, reject) => {
+        answerTimer = setTimeout(() => {
+          const why = signaling.refusal
+          reject(new Error(`WebRTC negotiation with ${remotePodId} timed out waiting for an answer${why ? ` (${why.message})` : ''}`, why ? { cause: why } : undefined))
+        }, timerMs(answerTimeoutMs))
       })
-      closed.catch(() => {}) // also after the race
-      // The answer to our offer, or the peer's offer taking over: then the connection opens through the answering path.
-      const outcome = gaveWay ? 'gave-way' : await Promise.race([answerPromise.then((answer) => ({ answer })), gaveWayPromise.then(() => 'gave-way'), closed])
-      if (outcome === 'gave-way') stopWaiting()
-      else {
-        answered = true
+      unanswered.catch(() => {})
+      let done = false
+      let replace = false
+      // The peer's offer came just before this dial: the connection is being made on it, so this dial needs no offer of its own.
+      let theirs = false
+      while (!theirs && answering.has(key)) theirs = await Promise.race([answering.get(key).done, unanswered])
+      while (!done) {
+        if (!theirs) { dialing.set(key, dial); offering.set(key, dial) }
+        answered = false
+        sentOffer = null
+        unsent = false
+        dial.candidates = []
+        gaveWay = false
+        const gaveWayPromise = new Promise((resolve) => { giveWay = () => { gaveWay = true; resolve('gave-way') } })
+        if (theirs) giveWay()
+        theirs = false
+        const answer = nextAnswer()
+        const anew = new Promise((resolve) => { offerAnew = () => resolve('anew') })
+        let offer = null
         try {
-          await conn.handleAnswer(outcome.answer)
+          if (!gaveWay) offer = await conn.createOffer({ replace })
         } catch (err) {
-          if (!gaveWay) throw err // else the peer's offer replaced the connection this answer was for
+          if (gaveWay) offer = null // the peer's offer replaced the connection this one was being made on
+          else throw err
+        }
+        if (offer && !gaveWay) { sentOffer = offer; sendOffer() }
+        // No answer helps a connection that is closed meanwhile. (When this dial gives way, the peer's offer makes the connection anew.)
+        const closed = new Promise((resolve, reject) => {
+          const check = (state) => { if (state === 'closed' && !gaveWay) reject(closedEarly(conn)) }
+          conn.onStateChange(check)
+          check(conn.state)
+        })
+        closed.catch(() => {}) // also after the race
+        // The answer to our offer, or the peer's offer taking over: then the connection opens through the answering path.
+        const outcome = gaveWay ? 'gave-way' : await Promise.race([answer.then((sdp) => ({ answer: sdp })), gaveWayPromise, anew, closed, sendingFailed, opened ?? unanswered])
+        replace = true
+        if (outcome === 'anew' && !gaveWay) continue
+        let restarted = new Promise(() => {})
+        if (outcome?.answer) {
+          used.add(answerId(outcome.answer.sdp))
+          // Another answer to the same offer comes from a peer that started over after the first, or that dialled itself and then
+          // gave way to a copy of our offer, while we gave way to its offer: then neither offer is left.
+          restarted = nextAnswer().then((sdp) => ({ restarted: sdp }))
+          try {
+            await conn.handleAnswer(outcome.answer)
+          } catch (err) {
+            if (!gaveWay) throw err // else the peer's offer replaced the connection this answer was for
+          }
+        }
+        if (dialing.get(key) === dial) dialing.delete(key)
+        clearTimeout(answerTimer)
+        if (!opened) {
+          await adapterFor(conn).catch(() => {}) // listening before the connection can carry a frame (the adapter holds it for the node)
+          opened = waitForOpen(conn, openTimeoutMs).catch((err) => {
+            throw err?.closedEarly ? err : new Error(`WebRTC DataChannel with ${remotePodId} did not open in time`)
+          })
+          opened.catch(() => {})
+        }
+        const next = await Promise.race([opened, restarted])
+        // The connection may be up in the meantime, or made by a later dial of this side: then there is nothing to do again.
+        done = !next?.restarted || conn.isOpen || (offering.get(key) ?? dial) !== dial
+        if (done) await opened
+        else {
+          used.add(answerId(next.restarted.sdp))
+          log('webrtc-negotiator:peer-started-over', { remotePodId, connectionId })
         }
       }
-    } catch (err) {
-      // The offer never left (the signalling transport is down, or the connection could not make one): stop waiting for an answer to it.
-      stopWaiting()
-      throw failed(err)
-    } finally {
-      clearTimeout(resendTimer)
-      if (dialing.get(key) === dial) dialing.delete(key)
-    }
-
-    try {
-      await adapterFor(conn).catch(() => {}) // listening before the connection can carry a frame (the adapter holds it for the node)
-      await waitForOpen(conn, openTimeoutMs)
       // Closed since: an adapter that is made now would never hear of it.
       if (conn.state === 'closed') throw closedEarly(conn)
     } catch (err) {
-      throw failed(err?.closedEarly ? err : new Error(`WebRTC DataChannel with ${remotePodId} did not open in time`))
+      throw failed(err)
+    } finally {
+      unsubscribe()
+      unsubscribeAbsent?.()
+      unsubscribeRegistered?.()
+      clearInterval(again)
+      clearTimeout(repeatTimer)
+      clearTimeout(answerTimer)
+      clearTimeout(resendTimer)
+      if (dialing.get(key) === dial) dialing.delete(key)
+      if (offering.get(key) === dial) offering.delete(key)
     }
 
     return adapterFor(conn)

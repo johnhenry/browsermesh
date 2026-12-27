@@ -365,6 +365,9 @@ export class WebRTCPeerConnection {
   /** The peer's stack makes a new generation for a restart (libdatachannel does not). */
   #peerRestarts = false
   #resendOfferCbs = []
+  /** How many offers came, and which of them the connection was made on last (counted from 1). */
+  #offersSeen = 0
+  #offerTaken = 0
   #verifyingOffer = false       // a first offer is being verified (no RTCPeerConnection exists yet)
   #closing = false // reentrancy guard for close(); see close()
   #iceCandidateCbs = []
@@ -573,10 +576,14 @@ export class WebRTCPeerConnection {
    * Sets up the RTCPeerConnection, creates a DataChannel, and returns
    * the offer to be sent through signaling.
    *
+   * @param {object} [options]
+   * @param {boolean} [options.replace=false] - Close the attempt before this one, if there is one and it is not open: the peer it
+   *   was made with is gone. Without it the peer may still be opening that one, and is not to see it closed.
    * @returns {Promise<{type: 'offer', sdp: string}>}
    */
-  async createOffer() {
+  async createOffer({ replace = false } = {}) {
     this.#ensureNotClosed()
+    if (replace && !this.isOpen) this.#releasePeerConnection()
     this.#dropOwnOffer()
     this.#forgetPeerOffers()
     const pc = this.#pc = new RTCPeerConnection(this.#rtcConfig())
@@ -664,6 +671,7 @@ export class WebRTCPeerConnection {
     // again if the offer does not verify.
     const holding = !this.#pc
     if (holding) this.#verifyingOffer = true
+    const turn = this.#offersSeen += 1
     try {
       await this.#checkIncoming('offer', offer)
     } catch (err) {
@@ -719,6 +727,10 @@ export class WebRTCPeerConnection {
         throw err
       }
     }
+
+    // Two that came together are checked side by side: the one that came first must not take the place of the later one.
+    if (turn < this.#offerTaken) throw Object.assign(new Error('Superseded: another offer replaced this connection'), { superseded: true })
+    this.#offerTaken = turn
 
     // A fresh offer supersedes anything we were holding. Release it rather
     // than overwriting the field: the old RTCPeerConnection is otherwise

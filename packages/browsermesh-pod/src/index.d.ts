@@ -230,15 +230,22 @@ export declare class WebSocketTransport implements TransportAdapter {
   get serverVerifiedPeers(): Set<string>;
   /** What the signalling server said on registration; null before, and for the relay dialect. */
   get registration(): { mode: string; verified: boolean } | null;
+  /** Why the server does not let this pod in on the primary connection, else null. `final`: the transport has stopped trying (until `open()`). */
+  get refusal(): (Error & { code: 'REGISTRATION_REFUSED'; final: boolean }) | null;
   /** Pod ids the server named (hints of whom to greet) plus the confirmed ones. */
   get knownPeers(): Set<string>;
   /** Pod ids whose signed hello or ack verified: the recipients of broadcasts. */
   get verifiedPeers(): Set<string>;
   confirmPeer(podId: string): void;
   forgetPeer(podId: string): void;
+  /** Each time the signalling server says that a pod has registered, also one that is known. Returns the unsubscribe function. */
+  onPeerRegistered(handler: (podId: string) => void): () => void;
+  /** Each time the server says that a pod is not there: it left, or a message for it could not be delivered. Returns the unsubscribe function. */
+  onPeerAbsent(handler: (podId: string) => void): () => void;
   onMessage(handler: (msg: any) => void): void;
   open(): Promise<void>;
-  send(msg: any): void;
+  /** For one peer (`msg.to`): false if the message did not leave, because the transport is not registered now. */
+  send(msg: any): boolean | undefined;
   close(): Promise<void>;
 }
 

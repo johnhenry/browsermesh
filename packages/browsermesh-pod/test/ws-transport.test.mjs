@@ -322,6 +322,44 @@ describe('WebSocketTransport — peers the server names are hints', { timeout: 5
     assert.ok(!alice.knownPeers.has('bob'))
   })
 
+  it('onPeerRegistered tells each time a pod registers, also a known one, and not of itself; send() says when nothing left', async () => {
+    const { signaling, mk } = await pair()
+    const alice = mk('alice')
+    alice.onMessage(() => {})
+    const told = []
+    const stop = alice.onPeerRegistered((id) => told.push(id))
+    assert.equal(alice.send({ type: 'x', to: 'bob' }), false)
+    await alice.open()
+    assert.equal(alice.send({ type: 'x', to: 'bob' }), true)
+    for (const podId of ['ghost', 'ghost', 'alice', '', 7]) signaling.pushTo('alice', { type: 'peer-joined', podId })
+    signaling.pushTo('alice', { type: 'peers', peers: ['listed'] })
+    await wait(20)
+    assert.deepEqual(told, ['ghost', 'ghost'])
+    assert.ok(alice.knownPeers.has('listed'))
+    stop()
+    signaling.pushTo('alice', { type: 'peer-joined', podId: 'ghost' })
+    await wait(20)
+    assert.equal(told.length, 2)
+  })
+
+  it('onPeerAbsent tells each time the server says that a pod is not there, and not of itself', async () => {
+    const { signaling, mk } = await pair()
+    const alice = mk('alice')
+    alice.onMessage(() => {})
+    const told = []
+    const stop = alice.onPeerAbsent((id) => told.push(id))
+    await alice.open()
+    signaling.pushTo('alice', { type: 'peer-left', podId: 'ghost' })
+    signaling.pushTo('alice', { type: 'error', message: 'peer not found', target: 'bob' })
+    for (const target of ['alice', '', undefined, 7]) signaling.pushTo('alice', { type: 'error', message: 'no', target })
+    await wait(20)
+    assert.deepEqual(told, ['ghost', 'bob'])
+    stop()
+    signaling.pushTo('alice', { type: 'peer-left', podId: 'ghost' })
+    await wait(20)
+    assert.equal(told.length, 2)
+  })
+
   it('a message sent to a named peer is sent to it, hinted or not', async () => {
     const { mk } = await pair()
     const alice = mk('alice')
