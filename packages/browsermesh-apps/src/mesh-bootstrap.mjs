@@ -1054,7 +1054,7 @@ export async function createMeshNode(options = {}) {
   let effectiveSignalingTransport = signalingTransport
   let dht = null
   if (enableDht) {
-    effectiveSignalingTransport = shareTransport(signalingTransport)
+    effectiveSignalingTransport = shareTransport(signalingTransport, { hold: true }) // until the WebRTC factory below listens too
     dht = createMeshDht({
       localPodId: podId,
       transport: effectiveSignalingTransport,
@@ -1212,6 +1212,7 @@ export async function createMeshNode(options = {}) {
       return undefined
     },
   })
+  if (enableDht) effectiveSignalingTransport.release()
   transportNegotiator.registerAdapter('webrtc', webrtcFactory)
 
   if (!skipBoot) {

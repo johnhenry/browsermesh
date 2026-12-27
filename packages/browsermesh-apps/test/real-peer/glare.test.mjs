@@ -58,6 +58,33 @@ describeIfReal('two peers that dial each other at once', () => {
 
   const dial = (from, to) => from.connectToPeer(to.podId, { webrtc: to.podId }, { answerTimeoutMs: WEBRTC_TIMEOUT_MS, openTimeoutMs: WEBRTC_TIMEOUT_MS })
 
+  it('a dial that arrives before the other node is made connects, with and without a DHT on the same transport (#699)', async () => {
+    Object.assign(globalThis, { RTCPeerConnection: ndc.RTCPeerConnection, RTCIceCandidate: ndc.RTCIceCandidate, RTCSessionDescription: ndc.RTCSessionDescription })
+    const { createMeshNode } = await import('@johnhenry/browsermesh-apps')
+    const { WebSocketTransport } = await import('@johnhenry/browsermesh-pod')
+    const { MeshIdentityManager } = await import('@johnhenry/browsermesh-core')
+    const { createFakeWebSocketNetwork } = await import('../../../browsermesh-pod/test/helpers/fake-websocket.mjs')
+    for (const enableDht of [false, true]) {
+      const net = createFakeWebSocketNetwork()
+      net.registerServer('ws://signal.test', net.createSignalingServer())
+      const member = async () => {
+        const identityManager = new MeshIdentityManager({})
+        const { podId } = await identityManager.create('x')
+        const signalingTransport = new WebSocketTransport({ url: 'ws://signal.test', podId, protocol: 'signaling', WebSocket: net.FakeWebSocket })
+        await signalingTransport.open()
+        const node = async () => { const n = await createMeshNode({ identityManager, identity: { podId }, signalingTransport, discoveryStrategies: [], skipDiscovery: true, enableDht, iceServers: [] }); open.push(n); return n }
+        return { podId, node }
+      }
+      const [early, late] = [await member(), await member()]
+      const a = await early.node()
+      const dialled = a.connectToPeer(late.podId, { webrtc: late.podId })
+      await new Promise((r) => setTimeout(r, 300))
+      const b = await late.node()
+      assert.ok((await dialled).transport, `DHT ${enableDht}`)
+      await waitFor(() => b.hasActiveSession(a.podId), WEBRTC_TIMEOUT_MS, 'a session at the late node')
+    }
+  })
+
   it('three times over: both dials resolve, one connection each, and a message is delivered once', async () => {
     for (let round = 0; round < 3; round++) {
       const { a, b } = await pair()

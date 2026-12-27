@@ -93,15 +93,19 @@ const DEFAULT_STORE_LIFETIME_MS = 24 * 3600 * 1000
  * messages depending on construction order.
  *
  * @param {{send: Function, onMessage: Function, open?: Function, close?: Function}} rawTransport
- * @returns {{send: Function, onMessage: Function, open?: Function, close?: Function}}
+ * @param {object} [opts]
+ * @param {boolean} [opts.hold=false] - Do not take over `rawTransport` with the first listener, but with `release()`, when all of
+ *   them are there. A transport that keeps early messages for its first handler gives them all to that one.
+ * @returns {{send: Function, onMessage: Function, release: Function, open?: Function, close?: Function}}
  *   A transport-shaped object safe for multiple independent `onMessage()`
  *   subscribers. `onMessage()` returns an unsubscribe function.
  */
-export function shareTransport(rawTransport) {
+export function shareTransport(rawTransport, { hold = false } = {}) {
   const listeners = new Set()
+  let held = hold
   let subscribed = false
   const ensureSubscribed = () => {
-    if (subscribed) return
+    if (subscribed || held) return
     subscribed = true
     rawTransport.onMessage((msg) => {
       for (const cb of [...listeners]) cb(msg)
@@ -116,6 +120,10 @@ export function shareTransport(rawTransport) {
       ensureSubscribed()
       listeners.add(cb)
       return () => listeners.delete(cb)
+    },
+    release: () => {
+      held = false
+      if (listeners.size) ensureSubscribed()
     },
     ...(typeof rawTransport.open === 'function' ? { open: () => rawTransport.open() } : {}),
     ...(typeof rawTransport.close === 'function' ? { close: () => rawTransport.close() } : {}),

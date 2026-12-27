@@ -50,6 +50,12 @@ export const SIGNALING_PROTOCOL = 2
 export const DEFAULT_CHALLENGE_WAIT_MS = 2000
 
 /**
+ * What is kept of the messages that arrive before the first `onMessage()` handler is set, in all and from one source. Whoever is on
+ * the same server can send them, so there is little of it, and one source cannot take the place of the others.
+ */
+const EARLY = Object.freeze({ count: 128, bytes: 262144, sourceCount: 32, sourceBytes: 65536, ageMs: 30000 })
+
+/**
  * A registration the signalling server refused, or one this transport could
  * not complete. `code` is the server's own where it sent one
  * (`protocol-unsupported`, `bad-nonce`, `challenge-expired`, `bad-pod-id`,
@@ -115,6 +121,9 @@ export class WebSocketTransport {
   #ws = null
   #sigWs = null
   #handler = null
+  /** Messages that arrived before the first handler, in order; `null` from the moment that it has them. @type {Array<{ msg: object, bytes: number, at: number }>|null} */
+  #early = []
+  #earlyDropped = 0
   #ready = false
   #closed = true
   #hintedPeers = new Set()
@@ -289,10 +298,16 @@ export class WebSocketTransport {
   }
 
   /**
+   * Set the one handler of incoming messages.
+   *
+   * The server delivers from the moment this transport has registered. What arrives before the first handler is set is kept, up to
+   * 128 messages and 256 KiB (32 messages and 64 KiB from one source) and for 30 s, and handed to it in order, right after the
+   * code that sets it has run. What does not fit is dropped and logged.
    * @param {(msg: object) => void} handler
    */
   onMessage(handler) {
     this.#handler = handler
+    if (handler && this.#early) queueMicrotask(() => this.#handOverEarly())
   }
 
   /**
@@ -391,6 +406,7 @@ export class WebSocketTransport {
   /** Close both connections and clear any pending reconnect timers. */
   async close() {
     this.#closed = true
+    if (this.#early) this.#early = []
     this.#clearTimer(this.#primaryReconnect)
     this.#clearTimer(this.#sigReconnect)
     this.#ready = false
@@ -787,7 +803,7 @@ export class WebSocketTransport {
   }
 
   #deliver(source, envelope, sourceVerified = false) {
-    if (!this.#handler || !envelope || typeof envelope !== 'object') return
+    if ((!this.#handler && !this.#early) || !envelope || typeof envelope !== 'object') return
     // `source` is written by the relay. It is passed on as `relaySource` for
     // diagnostics and is never used as the sender's identity: the envelope's
     // own `from` is a claim too, and a pod checks it against a signature.
@@ -795,6 +811,33 @@ export class WebSocketTransport {
     // (it checked the pod id against a key); both are set after the envelope
     // is spread, so nothing the sender wrote can stand in for them.
     const msg = { ...envelope, relaySource: source, relaySourceVerified: sourceVerified === true }
-    this.#handler(msg)
+    if (this.#early) this.#keepEarly(msg)
+    else this.#handler(msg)
+  }
+
+  #keepEarly(msg) {
+    const now = Date.now()
+    this.#early = this.#early.filter((e) => now - e.at < EARLY.ageMs)
+    const bytes = new TextEncoder().encode(JSON.stringify(msg)).length
+    const same = this.#early.filter((e) => e.msg.relaySource === msg.relaySource)
+    const sum = (list) => list.reduce((n, e) => n + e.bytes, bytes)
+    if (this.#early.length >= EARLY.count || sum(this.#early) > EARLY.bytes || same.length >= EARLY.sourceCount || sum(same) > EARLY.sourceBytes) {
+      // Logged once here and counted at the end: a line for each would let the sender fill the log.
+      if (this.#earlyDropped++ === 0) this.#onLog('[ws-transport] dropping messages: no onMessage() handler is set, and no more are kept')
+      return
+    }
+    this.#early.push({ msg, bytes, at: now })
+  }
+
+  #handOverEarly() {
+    if (!this.#handler || !this.#early) return
+    const kept = this.#early
+    this.#early = null
+    if (this.#earlyDropped) this.#onLog(`[ws-transport] dropped ${this.#earlyDropped} message(s) that arrived before an onMessage() handler was set`)
+    const now = Date.now()
+    for (const { msg, at } of kept) {
+      if (now - at >= EARLY.ageMs) continue
+      try { this.#handler?.(msg) } catch (err) { this.#onLog(`[ws-transport] message handler failed: ${err?.message ?? err}`) }
+    }
   }
 }

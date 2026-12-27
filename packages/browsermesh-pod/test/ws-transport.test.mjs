@@ -790,3 +790,99 @@ describe('WebSocketTransport — discovery is independent of frame order', { tim
     assert.ok(alice.knownPeers.has('bob'))
   })
 })
+
+describe('WebSocketTransport — messages before the first handler (#699)', () => {
+  async function registered(opts = {}) {
+    const net = createFakeWebSocketNetwork()
+    const relay = net.createRelayServer()
+    net.registerServer('ws://relay.test', relay)
+    const log = []
+    const t = track(new WebSocketTransport({ url: 'ws://relay.test', podId: 'p1', WebSocket: net.FakeWebSocket, onLog: (m) => log.push(m), ...opts }))
+    await t.open()
+    const from = (source, n, extra = {}) => relay.pushTo('p1', { type: 'relayed', source, envelope: { type: 'x', n, ...extra } })
+    return { t, log, from }
+  }
+  const take = async (t) => { const got = []; t.onMessage((m) => got.push(m)); await wait(5); return got }
+
+  it('hands them over in order, before what comes later, and marked as any other', async () => {
+    const { t, log, from } = await registered()
+    for (const n of [1, 2, 3]) from('a', n)
+    await wait(5)
+    const got = []
+    t.onMessage(() => assert.fail('replaced in the same step'))
+    t.onMessage((m) => got.push(m))
+    from('a', 4)
+    assert.deepEqual(got, [], 'not while the caller is still setting up')
+    await wait(5)
+    assert.deepEqual(got.map((m) => m.n), [1, 2, 3, 4])
+    assert.deepEqual(got[0], { type: 'x', n: 1, relaySource: 'a', relaySourceVerified: false })
+    from('a', 5)
+    await wait(5)
+    assert.equal(got.at(-1).n, 5)
+    assert.deepEqual(log.filter((m) => /dropp/.test(m)), [])
+  })
+
+  it('keeps 128 messages, 32 from one source, and logs what it drops with two lines', async () => {
+    const { t, log, from } = await registered()
+    for (let n = 0; n < 500; n++) from('loud', n)
+    await wait(5)
+    for (let k = 0; k < 10; k++) for (let n = 0; n < 20; n++) from(`s${k}`, n)
+    await wait(5)
+    const got = await take(t)
+    assert.equal(got.length, 128)
+    assert.deepEqual(got.filter((m) => m.relaySource === 'loud').map((m) => m.n), Array.from({ length: 32 }, (_, n) => n))
+    assert.equal(got.filter((m) => m.relaySource === 's0').length, 20)
+    const lines = log.filter((m) => /dropp/.test(m))
+    assert.equal(lines.length, 2)
+    assert.match(lines[1], /dropped 572 message/)
+  })
+
+  it('keeps 256 KiB, 64 KiB from one source, counted in bytes', async () => {
+    const { t, from } = await registered()
+    const text = 'é'.repeat(15_000) // 30 000 bytes
+    for (let k = 0; k < 10; k++) for (let n = 0; n < 4; n++) from(`s${k}`, n, { text })
+    from('big', 0, { text: 'x'.repeat(70_000) })
+    from('small', 0)
+    await wait(5)
+    const got = await take(t)
+    assert.equal(got.filter((m) => m.relaySource === 's0').length, 2)
+    assert.equal(got.filter((m) => m.text).length, 8)
+    assert.equal(got.some((m) => m.relaySource === 'big'), false)
+    assert.equal(got.at(-1).relaySource, 'small')
+  })
+
+  it('drops what is older than 30 s, and all of it when it is closed', async (ctx) => {
+    ctx.mock.timers.enable({ apis: ['Date'] })
+    const { t, from } = await registered()
+    from('a', 1)
+    await wait(5)
+    ctx.mock.timers.tick(20_000)
+    from('a', 2)
+    await wait(5)
+    ctx.mock.timers.tick(10_000)
+    assert.deepEqual((await take(t)).map((m) => m.n), [2])
+
+    const other = await registered()
+    other.from('a', 1)
+    await wait(5)
+    await other.t.close()
+    await other.t.open()
+    assert.deepEqual(await take(other.t), [])
+  })
+
+  it('a handler that throws gets the others all the same, and nothing is kept once it was set', async () => {
+    const { t, log, from } = await registered()
+    from('a', 1)
+    from('a', 2)
+    await wait(5)
+    const got = []
+    t.onMessage((m) => { got.push(m.n); throw new Error('no') })
+    await wait(5)
+    assert.deepEqual(got, [1, 2])
+    assert.equal(log.filter((m) => /handler failed: no/.test(m)).length, 2)
+    t.onMessage(null)
+    from('a', 3)
+    await wait(5)
+    assert.deepEqual(await take(t), [])
+  })
+})
