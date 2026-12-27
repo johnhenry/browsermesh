@@ -6,7 +6,7 @@
 import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createWebRTCTransportFactory, GLARE_RESEND_MS, OFFER_RETRY_MS } from '../src/webrtc-negotiator.mjs'
+import { createWebRTCTransportFactory, GLARE_RESEND_MS, OFFER_RETRY_MS, REPEAT_DELAY_MS } from '../src/webrtc-negotiator.mjs'
 import { MeshSignalingChannel } from '../src/signaling.mjs'
 import { shareTransport } from '../src/mesh-dht.mjs'
 
@@ -88,7 +88,7 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
     await turns()
     assert.equal(w.sent.length, 2)
     w.register({ name: 'A', connects: true })
-    await turns()
+    await later(REPEAT_DELAY_MS)
     assert.equal((await dial).state, 'connected')
     const once = ['webrtc-offer offer 1', 'webrtc-ice candidate 1']
     assert.deepEqual(w.sent, [...once, ...once])
@@ -117,32 +117,36 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
     const dial = w.dial('far')
     await turns()
     w.register({ name: 'B', connects: true })
-    await turns()
+    await later(REPEAT_DELAY_MS)
     assert.equal((await dial).state, 'connected')
     assert.deepEqual(w.sent, ['webrtc-offer offer 1', 'webrtc-offer offer 1', 'webrtc-offer offer 2'])
   })
 
-  it('a page that answered, was reloaded and dials itself: both come to one connection', async () => {
+  it('a page that answered, was reloaded and dials itself at once gets an answer, and no copy of our offer', async () => {
     const w = setup('aaa') // below 'far'
     w.page = { name: 'A', connects: false }
     const dial = w.dial('far')
     await turns()
-    w.register({ name: 'B', connects: true })
+    w.page = null // it has its own offer out
+    w.register(null)
     w.offerFrom()
-    await turns()
+    await later(5000)
     assert.equal((await dial).state, 'connected')
-    assert.equal(w.sent.at(-1), 'webrtc-offer offer 2', 'it answered the copy of our offer, so both had given way')
+    assert.deepEqual(w.sent, ['webrtc-offer offer 1', 'webrtc-answer to theirs'])
+  })
 
-    const v = setup('zzz') // above it
-    v.page = { name: 'A', connects: false }
-    const other = v.dial('far')
+  it('no copy goes to a page that answers in the meantime: it had the offer', async () => {
+    const w = setup()
+    const dial = w.dial('far')
     await turns()
-    v.page = null // it has its own offer out, which wins
-    v.register(null)
-    v.offerFrom()
-    await turns()
-    assert.equal((await other).state, 'connected')
-    assert.deepEqual(v.sent, ['webrtc-offer offer 1', 'webrtc-offer offer 1', 'webrtc-answer to theirs'])
+    w.absent()
+    w.register(null)
+    w.answer('offer 1', w.page = { name: 'A', connects: false })
+    await later(5000)
+    assert.deepEqual(w.sent, ['webrtc-offer offer 1'])
+    w.page.connects = true
+    w.open()
+    assert.equal((await dial).state, 'connected')
   })
 
   it('a page that only lost its connection to the server gives the same answer, and nothing changes', async () => {
@@ -151,7 +155,7 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
     const dial = w.dial('far')
     await turns()
     w.register(null)
-    await turns()
+    await later(REPEAT_DELAY_MS)
     assert.deepEqual(w.sent, ['webrtc-offer offer 1', 'webrtc-offer offer 1'])
     w.page.connects = true
     w.open()

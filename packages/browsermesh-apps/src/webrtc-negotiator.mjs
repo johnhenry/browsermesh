@@ -88,6 +88,12 @@ export const GLARE_RESEND_MS = 1500
  */
 export const OFFER_RETRY_MS = 1000
 
+/**
+ * How long a dial waits, after a page has registered that cannot have its offer, before it sends the offer again. A page that dials by
+ * itself when it is back needs no copy: its own offer is here by then, also where this side was asleep and both come at once.
+ */
+export const REPEAT_DELAY_MS = 200
+
 /** What tells the answer of one RTCPeerConnection from that of another: its DTLS certificate and ICE user name. */
 const answerId = (sdp) => String(sdp).match(/^a=(?:fingerprint|ice-ufrag):.*$/gim)?.join('\n') ?? String(sdp)
 
@@ -512,6 +518,7 @@ export function createWebRTCTransportFactory({
     let sentOffer = null
     let answered = false
     let resendTimer = null
+    let repeatTimer = null
     let unsent = false
     let gone = false // the peer was not there, since the offer went out
     /** The offer, and the candidates there are so far. */
@@ -563,7 +570,10 @@ export function createWebRTCTransportFactory({
     const unsubscribeAbsent = signaling.onPeerAbsent?.((podId) => { if (podId === remotePodId) gone = true })
     const unsubscribeRegistered = signaling.onPeerRegistered?.((podId) => {
       if (podId !== remotePodId || !mayRepeat() || !(answered || gone)) return
-      sendAgain()
+      clearTimeout(repeatTimer)
+      const had = answered
+      repeatTimer = setTimeout(() => { if (mayRepeat() && answered === had) sendAgain() }, REPEAT_DELAY_MS)
+      repeatTimer.unref?.()
     })
 
     let opened = null // settles for the whole dial, whatever offer the connection opens on
@@ -646,6 +656,7 @@ export function createWebRTCTransportFactory({
       unsubscribeAbsent?.()
       unsubscribeRegistered?.()
       clearInterval(again)
+      clearTimeout(repeatTimer)
       clearTimeout(answerTimer)
       clearTimeout(resendTimer)
       if (dialing.get(key) === dial) dialing.delete(key)
