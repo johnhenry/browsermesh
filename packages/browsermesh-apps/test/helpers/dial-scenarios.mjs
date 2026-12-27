@@ -76,7 +76,19 @@ export function* scenarios() {
       for (const own of [0, 60, 1450]) yield { ...base, family: 'reload and dial', name: `${what}, and dials ${own} ms after`, events: [[0, 'dial', a], [at, 'reload', b, away], [at + away + own, 'dial', b]] }
     }
 
-    // The same side dials twice (issue #697).
+    // The same side dials twice (issue #697): alone, and with all that can happen meanwhile.
     for (const latency of [5, 50]) for (const offset of [0, 1, 20, 60, 100, 150, 1000]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, ${latency} ms`, latency, events: [[0, 'dial', a], [offset, 'dial', a]] }
+    for (const offset of [0, 20, 60, 150, 400, 1000]) {
+      const both = [[0, 'dial', a], [offset, 'dial', a]]
+      for (const pairMs of [30, 2000, 6000]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, ${pairMs} ms to pair`, pairMs, events: both }
+      // After the first dial is through, the second is one of a connected pair: that is another matter.
+      if (offset < 400) for (const own of [0, 30, 70, 120, 500]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, and ${b} dials at ${own} ms`, events: [...both, [own, 'dial', b]] }
+      for (const busy of [1600, 4000]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, and ${b} sleeps ${busy} ms`, events: [[-10, 'busy', b, busy], ...both] }
+      for (const at of [60, 128, 200]) for (const away of [100, 1000]) yield { family: 'dialled twice', name: `${a}, ${offset} ms apart, and ${b} reloads at ${at} ms for ${away} ms`, events: [...both, [at, 'reload', b, away]] }
+    }
+    // The server says nothing of who comes and goes (#698), and the second call is made because the peer is back.
+    for (const latency of [5, 50]) for (const at of [2, 60, 130, 200]) for (const away of [300, 1000, 3000]) for (const after of [5, 50, 2000]) {
+      yield { family: 'dialled again', name: `${a} dials ${b} that reloads at ${at} ms for ${away} ms, and again ${after} ms after, ${latency} ms`, latency, silent: true, pairMs: 100, openMs: 50, events: [[0, 'dial', a], [at, 'reload', b, away], [at + away + after, 'dial', a]] }
+    }
   }
 }
