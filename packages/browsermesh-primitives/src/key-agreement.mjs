@@ -38,6 +38,7 @@
 
 import { encodeBase64url, decodeBase64url } from './identity.mjs';
 import { verifyWithRawPublicKey, podIdFromRawKey } from './session.mjs';
+import { generateKeyPair } from './internal/generate-key-pair.mjs';
 
 export const KEY_STATEMENT_VERSION = 1;
 export const STATEMENT_DOMAIN = 'browsermesh/key-agreement/v1\n';
@@ -70,7 +71,7 @@ const isB64 = (s, bytes) => typeof s === 'string' && s.length === b64len(bytes) 
 /** Whether this environment's WebCrypto can do X25519 (Node 18.4+, Chromium 133+, Firefox 130+, Safari 17+ per MDN). Never throws. */
 export async function supportsKeyAgreement() {
   try {
-    await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+    await generateKeyPair({ name: 'X25519' }, false, ['deriveBits']);
     return true;
   } catch {
     return false;
@@ -85,7 +86,7 @@ export async function supportsKeyAgreement() {
 export async function generateAgreementKeyPair() {
   let pair;
   try {
-    pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+    pair = await generateKeyPair({ name: 'X25519' }, true, ['deriveBits']);
   } catch (err) {
     throw new KeyAgreementError('unsupported', `X25519 is not available here: ${err?.message ?? err}`);
   }
@@ -200,7 +201,7 @@ function aadBytes(aad) {
 export async function sealToStatement(verified, { aad, plaintext, maxBytes = DEFAULT_MAX_SEALED_BYTES }) {
   if (!(plaintext instanceof Uint8Array) || !(aad instanceof Uint8Array)) throw new KeyAgreementError('bad-argument', 'aad and plaintext are bytes');
   if (plaintext.length > maxBytes) throw new KeyAgreementError('too-large', `the message is ${plaintext.length} bytes; the limit is ${maxBytes}`);
-  const ephemeral = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+  const ephemeral = await generateKeyPair({ name: 'X25519' }, true, ['deriveBits']);
   const epk = new Uint8Array(await crypto.subtle.exportKey('raw', ephemeral.publicKey));
   const recipient = await crypto.subtle.importKey('raw', verified.ka, { name: 'X25519' }, false, []);
   const shared = await crypto.subtle.deriveBits({ name: 'X25519', public: recipient }, ephemeral.privateKey, 256);

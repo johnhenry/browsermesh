@@ -21,7 +21,8 @@ export declare function derivePodId(publicKey: CryptoKey): Promise<string>;
 
 /**
  * Probe for WebCrypto Ed25519 support by asking for a key. Resolves true or
- * false, never throws, and caches the answer. Call this before
+ * false, never throws, and caches the answer. A false is not cached if the
+ * browser only refused to make the keys (`OperationError`, five times). Call this before
  * `PodIdentity.generate()` if you need to degrade gracefully rather than
  * catch a NotSupportedError from four frames down.
  */

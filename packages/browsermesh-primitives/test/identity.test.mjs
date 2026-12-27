@@ -20,6 +20,23 @@ function stubGlobalCrypto(replacement) {
   return () => Object.defineProperty(globalThis, 'crypto', original);
 }
 
+/** WebCrypto that refuses the first `refused` keys with an error of this name. */
+function refusing(refused, name = 'OperationError') {
+  const fake = { asked: 0 };
+  const subtle = new Proxy(crypto.subtle, {
+    get(target, key) {
+      if (key !== 'generateKey') return target[key].bind(target);
+      return async (...args) => {
+        fake.asked += 1;
+        if (fake.asked <= refused) throw new DOMException('refused', name);
+        return target.generateKey(...args);
+      };
+    },
+  });
+  fake.restore = stubGlobalCrypto({ subtle, getRandomValues: crypto.getRandomValues.bind(crypto) });
+  return fake;
+}
+
 describe('Ed25519 support probe', () => {
   it('reports true where WebCrypto really implements Ed25519', async () => {
     _resetEd25519Probe();
@@ -64,6 +81,52 @@ describe('Ed25519 support probe', () => {
     const b = probeEd25519Support();
     assert.equal(a, b, 'the in-flight probe should be shared, not re-run');
     await a;
+  });
+
+  it('tries again when a key is refused', async (t) => {
+    _resetEd25519Probe();
+    const fake = refusing(4);
+    t.after(() => { fake.restore(); _resetEd25519Probe(); });
+    assert.equal(await probeEd25519Support(), true);
+    assert.equal(supportsEd25519(), true);
+    assert.equal(fake.asked, 5);
+  });
+
+  it('does not keep a false that comes only from refused keys', async (t) => {
+    _resetEd25519Probe();
+    const fake = refusing(5);
+    t.after(() => { fake.restore(); _resetEd25519Probe(); });
+    assert.equal(await probeEd25519Support(), false);
+    assert.equal(fake.asked, 5);
+    assert.equal(await probeEd25519Support(), true);
+    assert.equal(supportsEd25519(), true);
+  });
+
+  it('asks once when the algorithm is not supported, and keeps the answer', async (t) => {
+    _resetEd25519Probe();
+    const fake = refusing(1, 'NotSupportedError');
+    t.after(() => { fake.restore(); _resetEd25519Probe(); });
+    assert.equal(await probeEd25519Support(), false);
+    assert.equal(await probeEd25519Support(), false);
+    assert.equal(supportsEd25519(), false);
+    assert.equal(fake.asked, 1);
+  });
+
+  it('PodIdentity.generate tries again when a key is refused, and keeps the cause when all are', async (t) => {
+    const fake = refusing(4);
+    t.after(() => fake.restore());
+    assert.ok((await PodIdentity.generate()).podId);
+    assert.equal(fake.asked, 5);
+    fake.restore();
+    const none = refusing(Infinity);
+    t.after(() => none.restore());
+    await assert.rejects(PodIdentity.generate(), (err) => err.cause.name === 'OperationError' && /refused/.test(err.message));
+    assert.equal(none.asked, 5);
+    none.restore();
+    const lacking = refusing(Infinity, 'NotSupportedError');
+    t.after(() => lacking.restore());
+    await assert.rejects(PodIdentity.generate(), (err) => err.cause.name === 'NotSupportedError');
+    assert.equal(lacking.asked, 1);
   });
 });
 

@@ -2,7 +2,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   PodIdentity, MemoryRevocationStore, retireIdentity, receiveRevocation,
-  generateAgreementKeyPair, createKeyStatement, verifyKeyStatement, sealToStatement, openSealed,
+  supportsKeyAgreement, generateAgreementKeyPair, createKeyStatement, verifyKeyStatement, sealToStatement, openSealed,
   KeyAgreementError, MAX_STATEMENT_LIFETIME_MS,
 } from '../src/index.mjs'
 
@@ -143,5 +143,23 @@ describe('sealing to a statement', () => {
     const keys = new Map([[v.kid, r.agreement]])
     assert.equal(await code(openSealed(box, { privateKeys: keys, aad, maxBytes: 999 })), 'too-large')
     assert.equal(await code(openSealed({ ...box, ct: 'A'.repeat(4_000_000) }, { privateKeys: keys, aad })), 'too-large')
+  })
+})
+
+describe('a browser that refuses some keys', () => {
+  it('makes agreement keys and seals to a statement', async (t) => {
+    let asked = 0
+    const generateKey = crypto.subtle.generateKey
+    t.mock.method(crypto.subtle, 'generateKey', function (...args) {
+      asked += 1
+      return asked % 5 === 0 ? generateKey.apply(this, args) : Promise.reject(new DOMException('refused', 'OperationError'))
+    })
+    assert.equal(await supportsKeyAgreement(), true)
+    const { privateKey, publicKeyRaw } = await generateAgreementKeyPair()
+    assert.equal(asked, 10)
+    const aad = new Uint8Array([1])
+    const box = await sealToStatement({ ka: publicKeyRaw, kid: 'k' }, { aad, plaintext: new Uint8Array([7]) })
+    assert.equal(asked, 15)
+    assert.ok(privateKey && box.ct)
   })
 })

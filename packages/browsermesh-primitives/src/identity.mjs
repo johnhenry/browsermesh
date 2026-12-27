@@ -1,4 +1,5 @@
 import { openSSHPublicKeyFromRaw, authorizedKeysLine } from './ssh-keys.mjs';
+import { generateKeyPair, isRefusedKey } from './internal/generate-key-pair.mjs';
 
 /**
  * Encode a Uint8Array as a base64url string (no padding).
@@ -35,7 +36,8 @@ let _ed25519Probe = null;
 
 /**
  * Probe for WebCrypto Ed25519 support by asking for a key. Resolves true or
- * false, never throws, and caches the answer.
+ * false, never throws, and caches the answer. A false is not cached if the
+ * browser only refused to make the keys (`OperationError`, five times).
  *
  * This library has no software fallback for Ed25519, so a false here means the
  * whole identity layer is unavailable in this environment. WebCrypto Ed25519
@@ -54,14 +56,16 @@ export function probeEd25519Support() {
       return false;
     }
     try {
-      await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']);
+      await generateKeyPair({ name: 'Ed25519' }, false, ['sign', 'verify']);
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      return isRefusedKey(err) ? null : false;
     }
   })().then((ok) => {
     _ed25519Supported = ok;
-    return ok;
+    // Only refused keys: that says nothing about the browser, so the next call asks again.
+    if (ok === null) _ed25519Probe = null;
+    return ok === true;
   });
   return _ed25519Probe;
 }
@@ -349,7 +353,7 @@ export class PodIdentity {
   static async generate({ extractable = true } = {}) {
     let keyPair;
     try {
-      keyPair = await crypto.subtle.generateKey(
+      keyPair = await generateKeyPair(
         { name: 'Ed25519' },
         !!extractable,
         ['sign', 'verify']
