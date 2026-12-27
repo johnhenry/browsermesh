@@ -84,6 +84,19 @@ describe('WebRTC dials at many timings', () => {
     assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
   })
 
+  it('a page that is busy as the fresh offer comes does not find another one waiting beside it', async () => {
+    const wrong = []
+    for (const scenario of families.get('dials and is busy as the fresh offer comes')) {
+      for (const higher of ['new', 'old']) {
+        for (const seed of SEEDS) {
+          const r = await runScenario({ ...scenario, seed }, { lower: 'new', higher })
+          if (!r.connected || r.together.length || (higher === 'new' && !fine(r))) wrong.push(`${scenario.name} (higher ${higher}, seed ${seed}, ${r.together.length} together): ${tell(r)}`)
+        }
+      }
+    }
+    assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
+  })
+
   it('0.36.0 does not get there, so the comparison means something', async () => {
     for (const scenario of families.get('reload')) {
       const r = await runScenario(scenario, { lower: 'old', higher: 'old' })

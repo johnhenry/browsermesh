@@ -189,7 +189,9 @@ describe('a dial whose peer is not there, or starts over', { timeout: 10_000 }, 
     reloaded.register(null)
     await later(REPEAT_DELAY_MS)
     reloaded.offerFrom()
-    await later(GLARE_RESEND_MS)
+    await later(6500)
+    assert.equal(reloaded.sent.length, 2, 'the fresh offer may still wait at a page that is busy')
+    await later(500)
     assert.deepEqual(reloaded.sent, ['webrtc-offer offer 1', 'webrtc-offer offer 2', 'webrtc-offer offer 3'])
   })
 

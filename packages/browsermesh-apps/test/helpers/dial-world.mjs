@@ -222,7 +222,10 @@ class Server {
       const copies = this.world.copies?.(message.type, node) ?? 1
       for (let i = 0; i < copies; i += 1) if (to) this.#down(to, () => {
         to.log(`gets ${message.type}`)
-        if (message.type === 'webrtc-offer') to.offeredAt = clock.now
+        if (message.type === 'webrtc-offer') {
+          if (to.offeredAt === clock.now) this.world.together.push(to.version)
+          to.offeredAt = clock.now
+        }
         to.receive?.(JSON.parse(text))
       }, message.type)
     }, null)
@@ -311,7 +314,7 @@ export async function runScenario({ events, latency = 50, candidatesLate = 0, pa
   random = generator(seed)
   const lower = podIdentity('one')
   const world = {
-    silent, shared: 0, pcs: [], lives: [], dials: [], collided: [], log: [], sent: [], candidatesLate, pairMs, openMs, delay, copies,
+    silent, shared: 0, pcs: [], lives: [], dials: [], collided: [], together: [], log: [], sent: [], candidatesLate, pairMs, openMs, delay, copies,
     latency: typeof latency === 'number' ? { lower: latency, higher: latency } : latency,
     ids: { lower, higher: podIdentity('two', false, lower.podId) },
     now: {},
@@ -347,6 +350,8 @@ export async function runScenario({ events, latency = 50, candidatesLate = 0, pa
     shared: world.shared,
     // The releases of the nodes that began a dial while they were answering an offer of the peer.
     collided: world.collided,
+    // The releases of the nodes that got two offers at once: 0.36.0 cannot take that in the real stack, and mostly can in this model.
+    together: world.together,
     offers: world.sent.filter((m) => m.type === 'webrtc-offer').length,
     log: world.log,
   }
