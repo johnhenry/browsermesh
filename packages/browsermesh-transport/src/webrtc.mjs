@@ -1611,6 +1611,7 @@ export class WebRTCPeerConnection {
     this.#bulkChannel = null
     this.#extraChannels.clear()
     this.#pc = null
+    for (const stop of this.#steps) stop()
     if (this.#left?.open) { this.#end(left); return }
     this.#letGo()
     this.#left = left

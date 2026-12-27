@@ -2252,6 +2252,18 @@ describe('an offer after an attempt that came to nothing', () => {
     })
   })
 
+  it('an offer that a newer one overtakes rejects and says so, also when its connection is closed for it (#701)', async () => {
+    await track(async (conn, made) => {
+      await conn.createOffer()
+      _lastMockDC.onopen()
+      const overtaken = conn.createOffer()
+      made[1].setLocalDescription = () => new Promise(() => {}) // what a closed connection does in a browser
+      const last = conn.createOffer()
+      await assert.rejects(overtaken, { superseded: true })
+      assert.equal((await last).type, 'offer')
+    })
+  })
+
   it('of those whose close is still on its way to the peer, one is there at a time (#701)', async () => {
     class Connected extends MockRTCPeerConnection {
       connectionState = 'connected'
