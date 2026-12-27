@@ -254,6 +254,31 @@ describe('many admins', { concurrency: true }, () => {
     assert.ok(links.bytes < 2.5 * logBytes, `${links.bytes} bytes, the log has ${logBytes}`)
   })
 
+  for (const [what, junk] of [['nothing', false], ['pages that are not valid', true]]) {
+    it(`an admin that opened its store again gets the log from another one when the first sends ${what}`, { timeout: 60_000 }, async (t) => {
+      let bad = null
+      const { links, admins } = await createAdmins(t, 4, {
+        records: 200,
+        drop(from, to, data) {
+          if (from !== bad?.from || to !== bad.to || !data.orSet || data.orSet.elements.length === 0) return false
+          if (junk) links.fake(from, to, { ...data, orSet: { elements: data.orSet.elements.map(({ element }) => ({ element: element.replace('extra-', 'other-'), tags: [] })), tombstones: [] } })
+          return true
+        },
+      })
+      const again = admins[3]
+      await again.handle.teardown()
+      const { wallet } = again.node
+      const verify = wallet.verify.bind(wallet)
+      wallet.verify = async (...args) => { await sleep(10); return verify(...args) }
+      bad = { from: admins[0].podId, to: again.podId }
+      const start = performance.now()
+      again.open()
+      for (const { podId } of admins.slice(0, 3)) { links.disconnect(podId, again.podId); links.connect(podId, again.podId) }
+      await waitFor(() => knows('someone', 'extra-199')(again), 'it has the log', 40_000)
+      t.diagnostic(`after ${Math.round(performance.now() - start)} ms`)
+    })
+  }
+
   it('what is over the limit of one transfer comes in several', { timeout: 120_000 }, async (t) => {
     const { links, admins: [alice, bob] } = await createAdmins(t, 2)
     links.disconnect(alice.podId, bob.podId)

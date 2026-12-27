@@ -316,8 +316,8 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
    * In `stores`, `theirs` is the digest that the store told last, `fetched` the last one of which everything was fetched.
    * @typedef {{id: string, theirs: string|null, fetched: string|null, tries: number, notBefore: number}} Store
    * `start`: of the fetch, `last`: when something new came, `bytes`: how much since `since`. `checking`: since when a page from there is
-   * being checked, `null` if none is, `pages`: how many; `last` and `since` stand still meanwhile. `empty`: pages in a row that had nothing new, `hasNew`: whether the last one has.
-   * @typedef {{id: string, store: Store, backwards: boolean, start: number, last: number, since: number, bytes: number, isSlow: boolean, checking: number|null, pages: number, empty: number, hasNew: boolean,
+   * being checked, `null` if none is, `pages`: how many; `isFirst`: nothing new has come yet; `last` and `since` stand still meanwhile. `empty`: pages in a row that had nothing new, `hasNew`: whether the last one has.
+   * @typedef {{id: string, store: Store, backwards: boolean, start: number, last: number, since: number, bytes: number, isSlow: boolean, checking: number|null, pages: number, isFirst: boolean, empty: number, hasNew: boolean,
    *   timer: any, settle: (ok: boolean, stop?: boolean) => void}} Fetch
    * @type {Map<string, {node: string, stores: Map<string, Store>, turn: number, fruitless: number, notBefore: number, fetch: Fetch|null, answered: number}>}
    */
@@ -504,7 +504,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
         resolve(ok)
       }
       /** @type {Fetch} */
-      const fetch = { id, store, backwards, start, last: start, since: start, bytes: 0, isSlow: false, checking: null, pages: 0, empty: 0, hasNew: false, timer: null, settle }
+      const fetch = { id, store, backwards, start, last: start, since: start, bytes: 0, isSlow: false, checking: null, pages: 0, isFirst: true, empty: 0, hasNew: false, timer: null, settle }
       node.fetch = fetch
       watch(fetch)
       send(node.node, { want: { id, store: store.id, have: encodeTable(grantLog.table()), ...(backwards ? { backwards } : {}) } }).catch((err) => { reject(err); settle(false) })
@@ -526,7 +526,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       fetch.since = at
       fetch.bytes = 0
     }
-    const slowAt = fetch.last + (fetch.last === fetch.start ? FIRST_MS : SLOW_MS)
+    const slowAt = fetch.last + (fetch.isFirst ? FIRST_MS : SLOW_MS)
     if (at >= slowAt || now - fetch.start >= MAX_TURN_MS) fetch.isSlow = true
     const next = [fetch.start + MAX_TURN_MS, fetch.start + MAX_FETCH_MS, ...(at === now ? [slowAt, fetch.since + TURN_MS, fetch.last + IDLE_MS] : [])].filter((time) => time > now)
     fetch.timer = setTimeout(watch, Math.min(...next) - now + 1, fetch)
@@ -596,6 +596,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       const now = performance.now()
       if (isNew() && quietSince !== null) quietSince = now
       fetch.hasNew = true
+      fetch.isFirst = false
       fetch.last = now
       fetch.bytes += bytes
       if (now - fetch.start < MAX_TURN_MS && fetch.bytes >= MIN_TURN_BYTES) fetch.isSlow = false
