@@ -592,13 +592,18 @@ describe('signed session descriptions: WebRTCPeerConnection', () => {
     const first = await a.createOffer()
     const second = await a.createOffer({ replace: true })
     const verify = crypto.subtle.verify.bind(crypto.subtle)
-    let slow = true
+    // The check of the first offer, told by its signature: which of the two gets to verify() first is up to the thread pool.
+    let release
+    const answered = new Promise((resolve) => { release = resolve })
+    let held = 0
     t.mock.method(crypto.subtle, 'verify', async (...args) => {
-      if (slow) { slow = false; await new Promise((resolve) => setTimeout(resolve, 100)) }
+      if (Buffer.from(args[2]).toString('base64url') === first.auth.sig) { held += 1; await answered }
       return verify(...args)
     })
     const early = assert.rejects(b.handleOffer(first), { superseded: true })
     const answer = await b.handleOffer(second)
+    assert.equal(held, 1)
+    release()
     await early
     await a.handleAnswer(answer) // it is signed for the second offer
     a.close(); b.close()
