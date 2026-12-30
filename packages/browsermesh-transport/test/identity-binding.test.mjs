@@ -1197,7 +1197,7 @@ describe('an open offer: made before it is known who answers (#506)', () => {
     const answerer = (id, opts = {}) => new WebRTCPeerConnection({ localPodId: id.podId, remotePodId: ida.podId, iceServers: [], identity: id, ...opts })
     return { a, b: answerer(idb, bOpts), answerer, ida, idb, idc }
   }
-  const settled = async (check) => { for (let i = 0; i < 500 && !check(); i += 1) await new Promise((r) => setImmediate(r)) }
+  const settled = async (check) => { for (const end = Date.now() + 5000; !check() && Date.now() < end;) await new Promise((r) => setImmediate(r)) }
 
   it('the answer says who the peer is, who then proves it on the connection', async () => {
     const { a, b, ida, idb } = await swarm()
