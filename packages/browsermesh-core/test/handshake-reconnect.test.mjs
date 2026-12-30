@@ -1266,6 +1266,7 @@ describe('HandshakeCoordinator: the server says that the peer was away and has r
       w.say(LO, 'registered')
       await run(1000)
     }
+    await run(300) // the last one comes 2 s after the one before it
     assert.equal(count(w, 'offer'), 5)
     assert.equal(w.lo.live().length, 1)
     await run(1000)
@@ -1275,6 +1276,52 @@ describe('HandshakeCoordinator: the server says that the peer was away and has r
     w.say(LO, 'registered')
     await run(5000)
     assert.equal(count(w, 'offer'), 5)
+  })
+
+  for (const [name, dial, other, kind] of [['lo offers', 'lo', HI, 'offer'], ['hi asks for an offer', 'hi', LO, 'ask']]) {
+    it(`${name}, and the peer registers again five times a second: after two repeats there are pauses`, async () => {
+      const w = start({ drop: () => true })
+      const me = dial === 'lo' ? LO : HI
+      const o = outcome(w[dial].coord.connectToPeer(other, { timeout: 20_000 }))
+      await flush()
+      const at = []
+      for (let i = 0; i < 100; i++) {
+        const before = count(w, kind)
+        w.say(me, 'absent')
+        w.say(me, 'registered')
+        await run(200)
+        if (count(w, kind) > before) at.push(i)
+      }
+      assert.ok(at.length >= 5 && at.length <= 7, `${at.length} repeats`)
+      assert.ok(at[1] <= 3, 'the first two are quick')
+      await run(1000)
+      assert.equal(o.error?.code, 'CONNECTION_TIMEOUT')
+      assert.equal(w[dial].live().length, 0)
+    })
+  }
+
+  it('hi has answered, and lo loses its own signalling: the attempt goes on, and connects', async () => {
+    const w = start({ names: true })
+    w.hi.refuse = () => true
+    const o = outcome(w.lo.coord.connectToPeer(HI))
+    await flush()
+    let hold = true
+    const answer = { type: 'answer', to: w.sent[0].data.offer.sdp, answers: w.lo.made[0].offeredIceUfrag, closed: () => hold }
+    w.deliver(HI, LO, 'answer', { answer })
+    await run(100)
+    w.say(LO, 'absent')
+    w.say(LO, 'registered')
+    w.lo.signalingClient.connected = false
+    await run(6000)
+    assert.equal(o.error, undefined)
+    assert.equal(w.lo.made[0].state, 'connecting')
+    hold = false
+    clearTimeout(w.lo.made[0].timer)
+    w.lo.made[0].used = undefined
+    w.deliver(HI, LO, 'answer', { answer })
+    await flush()
+    assert.equal(o.session?.transport, w.lo.made[0])
+    assert.equal(count(w, 'offer'), 1)
   })
 
   it('a direct endpoint does not need the server: its attempt goes on', async () => {
