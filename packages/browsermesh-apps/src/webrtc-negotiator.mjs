@@ -109,6 +109,9 @@ const STALLED_MS = 5000
  */
 const SLOWEST_REPLY_MS = 1500
 
+/** How often the peer is asked again after it said, for such a call, that it still makes the connection: it may be loaded again since. */
+const ASK_AGAIN_MS = 2000
+
 /**
  * How old an offer that won a glare, and that was not the first of its dial, must be before a fresh one replaces it. An answer to it is
  * lost then, so this is longer than there and back at 3 s each way; and it leaves the fresh one half of the usual 15 s for an answer.
@@ -720,7 +723,9 @@ export function createWebRTCTransportFactory({
     // to repeat, and a fresh one ends a connection that may only be slow: so it asks the peer, which knows whether it still makes that
     // connection (#706). One that does not reply in time (it is gone or far, or a release before `glare: 3`) gets the fresh offer then.
     call.joined = () => {
-      if (joinTimer) return
+      if (joinTimer && !asksAgain) return
+      clearTimeout(joinTimer)
+      asksAgain = false
       const last = since
       const age = () => Date.now() - last
       const after = (ms, then) => {
@@ -731,20 +736,30 @@ export function createWebRTCTransportFactory({
         joinTimer.unref?.()
       }
       if (!gaveWay) { after(GLARE_RESEND_MS - age(), () => (answered ? sendAgain() : offerAnew())); return }
-      const wait = Math.max(0, STALLED_MS - age(), replyMs !== null && replyMs <= SLOWEST_REPLY_MS ? replyMs * 1.5 + 250 : 0)
+      /** The longest that a reply takes, or 0 if that is not known or too long. */
+      const inTime = () => (replyMs !== null && replyMs <= SLOWEST_REPLY_MS ? replyMs * 1.5 + 250 : 0)
+      const wait = Math.max(0, STALLED_MS - age(), inTime())
       if (wait > 0 && age() >= GLARE_RESEND_MS) ask() // else it is still to ask by itself
+      after(wait, () => offerAnew())
+      const askAgain = () => after(ASK_AGAIN_MS, () => { ask(); askAgain() })
       onReply = (goesOn) => {
         if (!joinTimer || since !== last) return
+        if (!goesOn) { clearTimeout(joinTimer); joinTimer = null; offerAnew(); return }
+        // The peer may be loaded again after it said so. Before the 5 s are over it is asked once more, in time for the reply; then
+        // every now and then, and only a peer that says no gets a fresh offer.
+        if (!inTime() || asksAgain) return
         clearTimeout(joinTimer)
-        joinTimer = null
-        if (!goesOn) offerAnew()
+        asksAgain = true
+        const left = STALLED_MS - age() - inTime()
+        if (left > 0) after(left, () => call.joined())
+        else askAgain()
       }
-      after(wait, () => offerAnew())
     }
 
     // A dial that gave way and does not get on asks once by itself, also to learn how long a reply takes (`replyMs`).
     let askTimer = null
     let asked = 0
+    let asksAgain = false // `joinTimer` is only for the next question, and another call does not wait for that
     let replyMs = null
     let onReply = () => {}
     const ask = () => {
