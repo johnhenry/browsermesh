@@ -95,11 +95,9 @@ WebSocket-specific code in it.
 
 ### Wire framing
 
-Each chunk is one frame, one `adapter.send()` call. Mirrors the binary
-framing style already used in this monorepo
-(`browsermesh-transport/src/wisp-client.mjs`'s `encodeFrame`/`decodeFrame`:
-fixed-size header via `DataView`, little-endian) rather than
-`JSON.stringify`-ing an object per chunk:
+Each chunk is one frame, one `adapter.send()` call: a fixed-size binary
+header, little-endian, followed by the raw payload, rather than a
+`JSON.stringify`-ed object per chunk:
 
 ```
 [version:u8][priority:u8][msgId:u32][seq:u32][total:u32][payload:...]

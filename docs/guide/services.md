@@ -96,10 +96,9 @@ import { MeshTransport, WebSocketTransport, StreamMultiplexer } from '@johnhenry
 | cross-origin | `CrossOriginBridge`, `CrossOriginHandshake`, `RateLimiter` |
 | wsh-bridge | `MeshWshBridge` |
 | wsh (subpath `./wsh`) | `WshPeerLinks`, `WshLink`, `WshPodTransport`, `createWshTransportFactory`, `WshServices`, `WshRelay` |
-| wisp | `WispTransport` (deprecated; not the standard Wisp protocol, see below) |
 | channel-relay | `ChannelRelay` |
 
-**`WispTransport` does not speak the standard [Wisp protocol](https://github.com/MercuryWorkshop/wisp-protocol).** It uses its own framing (a different `CONNECT` payload and close reasons), so it cannot talk to a standard Wisp server or client ([issue #489](https://github.com/johnhenry/browsermesh/issues/489)). The Wisp that [`browsermesh-egress`](egress.md) names is the real protocol, not this. **`WispTransport` is deprecated:** it works as before, nothing in browsermesh uses it, and it will be removed in a later breaking minor of `browsermesh-transport`.
+`transport` had a `WispTransport` until 0.18. It never spoke the standard [Wisp protocol](https://github.com/MercuryWorkshop/wisp-protocol) and is gone ([issue #519](https://github.com/johnhenry/browsermesh/issues/519)); the real protocol is in [`browsermesh-egress`](egress.md#wisp) and in `@johnhenry/wsh/wisp`.
 
 ### What `send()` puts on the wire
 
