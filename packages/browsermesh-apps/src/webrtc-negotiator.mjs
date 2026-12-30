@@ -73,8 +73,9 @@ const DEFAULT_CONNECTION_ID = 'default'
  * offer wins". An offer without it comes from a release that does not, and is assumed to yield (see the offer handler).
  * From 2 the sender also knows `answered` in an offer: the ICE user name of the offer that its maker had answered before it made
  * this one. The connection of that offer has ended with that, so this one is taken, whoever wins otherwise (#703).
+ * From 3 the sender replies to an answer with `asks` (a number that the reply repeats) whether the dial of the offer it is for still goes on (#706).
  */
-export const GLARE_VERSION = 2
+export const GLARE_VERSION = 3
 
 const offerId = (sdp) => /^a=ice-ufrag:(\S+)/m.exec(sdp ?? '')?.[1] ?? null
 
@@ -101,6 +102,15 @@ export const REPEAT_DELAY_MS = 200
 
 /** How long the connection of a peer's offer, that a dial gave way to, may take before another call for that peer makes a new one. */
 const STALLED_MS = 5000
+
+/**
+ * The slowest reply of the peer that such a call waits for beyond that time. Where the way there and back takes longer, or is not known,
+ * the call does not wait for one longer than it would without asking: a fresh offer needs the time itself.
+ */
+const SLOWEST_REPLY_MS = 1500
+
+/** How often the peer is asked again after it said, for such a call, that it still makes the connection: it may be loaded again since. */
+const ASK_AGAIN_MS = 2000
 
 /**
  * How old an offer that won a glare, and that was not the first of its dial, must be before a fresh one replaces it. An answer to it is
@@ -392,7 +402,7 @@ export function createWebRTCTransportFactory({
 
   /**
    * key -> the offer of the peer that this side answered last, until its connection is open or closed.
-   * @type {Map<string, { from: string, id: string|null, knows: boolean, candidates: object[], again: () => void }>}
+   * @type {Map<string, { from: string, id: string|null, knows: boolean, replies: boolean, candidates: object[], again: (more?: object) => void, told: (reply: { asks: number, goesOn: boolean }) => void }>}
    */
   const lastAnswered = new Map()
   // The peer lost the server, and the answer may have gone out meanwhile. One that started over, or has the answer, ignores it: from
@@ -468,11 +478,15 @@ export function createWebRTCTransportFactory({
       // A renegotiation (an ICE restart) keeps the channel and everything over it: the peer did not start over.
       restarted = held && answer?.renegotiation !== true
       if (!restarted) early?.release?.()
-      const send = () => signaling.send('webrtc-answer', fromPodId, answer, connectionId)
+      const send = (more) => signaling.send('webrtc-answer', fromPodId, more ? { ...answer, ...more } : answer, connectionId)
       send()
       log('webrtc-negotiator:answered', { from: fromPodId, connectionId })
       if (!conn.isOpen && answer?.renegotiation !== true) {
-        const last = { from: fromPodId, id: offerId(offer.sdp), knows: Number(offer.glare) >= 2 && typeof answer?.answers === 'string', candidates: turn.candidates, again: () => { try { send() } catch { return /* the signalling transport is down */ } for (const c of turn.candidates) sendCandidate(fromPodId, c, connectionId) } }
+        const knows = Number(offer.glare) >= 2 && typeof answer?.answers === 'string'
+        const last = {
+          from: fromPodId, id: offerId(offer.sdp), knows, replies: knows && Number(offer.glare) >= 3, candidates: turn.candidates, told: () => {},
+          again: (more) => { try { send(more) } catch { return /* the signalling transport is down */ } for (const c of turn.candidates) sendCandidate(fromPodId, c, connectionId) },
+        }
         lastAnswered.set(key, last)
         waitForOpen(conn, defaultOpenTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS).catch(() => {}).then(() => { if (lastAnswered.get(key) === last) lastAnswered.delete(key) })
       }
@@ -503,8 +517,21 @@ export function createWebRTCTransportFactory({
     }
   })
 
+  // The peer gave way to an offer of this side, and asks whether the connection of it is still being made: a page that was loaded again
+  // knows nothing of it. The reply goes the way of the candidates, which every signalling server passes on.
+  signaling.onAnswer((fromPodId, answer, connectionId = DEFAULT_CONNECTION_ID) => {
+    if (!Number.isInteger(answer?.asks) || typeof answer.answers !== 'string') return
+    const goesOn = offering.get(iceKey(fromPodId, connectionId))?.id === answer.answers || meshManager.getConnection(fromPodId, connectionId)?.isOpen === true
+    sendCandidate(fromPodId, { candidate: '', offer: answer.answers, asks: answer.asks, goesOn }, connectionId)
+  })
+
   // ICE candidates arriving from either side of any connection.
   signaling.onIce((fromPodId, candidate, connectionId = DEFAULT_CONNECTION_ID) => {
+    if (typeof candidate?.goesOn === 'boolean') { // no candidate, but the reply to a question of this side
+      const last = lastAnswered.get(iceKey(fromPodId, connectionId))
+      if (last && last.id === candidate.offer) last.told(candidate)
+      return
+    }
     const conn = meshManager.getConnection(fromPodId, connectionId)
     if (!conn) {
       log('webrtc-negotiator:ice-no-connection', { from: fromPodId, connectionId })
@@ -693,17 +720,61 @@ export function createWebRTCTransportFactory({
 
     // Another call for this peer: whoever makes it may know that the peer is back, where no server says so. If the dial does not get on
     // for the time that an answer may take, it does what it does when the server says it (see above). If it gave way, there is no offer
-    // to repeat, and a fresh one ends a connection that may only be slow: that waits longer.
+    // to repeat, and a fresh one ends a connection that may only be slow: so it asks the peer, which knows whether it still makes that
+    // connection (#706). One that does not reply in time (it is gone or far, or a release before `glare: 3`) gets the fresh offer then.
     call.joined = () => {
-      if (joinTimer) return
+      if (joinTimer && !asksAgain) return
+      clearTimeout(joinTimer)
+      asksAgain = false
       const last = since
-      joinTimer = setTimeout(() => {
-        joinTimer = null
-        if (since !== last || conn.isOpen || !(gaveWay || mayRepeat())) return
-        if (answered && !gaveWay) sendAgain()
-        else offerAnew()
-      }, Math.max(0, (gaveWay ? STALLED_MS : GLARE_RESEND_MS) - (Date.now() - last)))
-      joinTimer.unref?.()
+      const age = () => Date.now() - last
+      const after = (ms, then) => {
+        joinTimer = setTimeout(() => {
+          joinTimer = null
+          if (since === last && !conn.isOpen && (gaveWay || mayRepeat())) then()
+        }, Math.max(0, ms))
+        joinTimer.unref?.()
+      }
+      if (!gaveWay) { after(GLARE_RESEND_MS - age(), () => (answered ? sendAgain() : offerAnew())); return }
+      /** The longest that a reply takes, or 0 if that is not known or too long. */
+      const inTime = () => (replyMs !== null && replyMs <= SLOWEST_REPLY_MS ? replyMs * 1.5 + 250 : 0)
+      const wait = Math.max(0, STALLED_MS - age(), inTime())
+      if (wait > 0 && age() >= GLARE_RESEND_MS) ask() // else it is still to ask by itself
+      after(wait, () => offerAnew())
+      const askAgain = () => after(ASK_AGAIN_MS, () => { ask(); askAgain() })
+      onReply = (goesOn) => {
+        if (!joinTimer || since !== last) return
+        if (!goesOn) { clearTimeout(joinTimer); joinTimer = null; offerAnew(); return }
+        // The peer may be loaded again after it said so. Before the 5 s are over it is asked once more, in time for the reply; then
+        // every now and then, and only a peer that says no gets a fresh offer.
+        if (!inTime() || asksAgain) return
+        clearTimeout(joinTimer)
+        asksAgain = true
+        const left = STALLED_MS - age() - inTime()
+        if (left > 0) after(left, () => call.joined())
+        else askAgain()
+      }
+    }
+
+    // A dial that gave way and does not get on asks once by itself, also to learn how long a reply takes (`replyMs`).
+    let askTimer = null
+    let asked = 0
+    let asksAgain = false // `joinTimer` is only for the next question, and another call does not wait for that
+    let replyMs = null
+    let onReply = () => {}
+    const ask = () => {
+      const theirs = lastAnswered.get(key)
+      if (!gaveWay || conn.isOpen || !theirs?.replies) return
+      const at = Date.now()
+      const asks = asked += 1
+      theirs.told = (reply) => {
+        if (reply.asks !== asks) return
+        theirs.told = () => {}
+        replyMs = Date.now() - at
+        log('webrtc-negotiator:asked', { remotePodId, connectionId, goesOn: reply.goesOn, replyMs })
+        if (!conn.isOpen) onReply(reply.goesOn)
+      }
+      theirs.again({ asks })
     }
 
     let opened = null // settles for the whole dial, whatever offer the connection opens on
@@ -719,7 +790,14 @@ export function createWebRTCTransportFactory({
         unsent = false
         dial.candidates = []
         gaveWay = false
-        const gaveWayPromise = new Promise((resolve) => { giveWay = () => { gaveWay = true; since = Date.now(); resolve('gave-way') } })
+        const gaveWayPromise = new Promise((resolve) => { giveWay = () => {
+          gaveWay = true
+          since = Date.now()
+          clearTimeout(askTimer)
+          askTimer = setTimeout(ask, GLARE_RESEND_MS)
+          askTimer.unref?.()
+          resolve('gave-way')
+        } })
         if (theirs) giveWay()
         theirs = false
         if (!gaveWay && lastAnswered.has(key)) {
@@ -787,6 +865,7 @@ export function createWebRTCTransportFactory({
       clearInterval(again)
       clearTimeout(repeatTimer)
       clearTimeout(joinTimer)
+      clearTimeout(askTimer)
       clearTimeout(resendTimer)
       if (calls.get(key) === call) calls.delete(key)
       if (dialing.get(key) === dial) dialing.delete(key)

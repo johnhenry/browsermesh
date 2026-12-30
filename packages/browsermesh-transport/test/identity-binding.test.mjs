@@ -930,6 +930,21 @@ describe('identity binding: a connection that changes', () => {
     a.close(); old.close()
   })
 
+  it('a connection that is open, and on which the proof is still to come, is not closed for a newer offer (#701)', async () => {
+    const ida = await PodIdentity.generate()
+    const a = new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: 'slow', iceServers: [], identity: ida })
+    const slow = new WebRTCPeerConnection({ localPodId: 'slow', remotePodId: ida.podId, iceServers: [] }) // its proof never comes
+    await a.handleAnswer(await slow.handleOffer(await a.createOffer()))
+    await turns()
+    assert.deepEqual([slow.isOpen, a.isOpen], [true, false])
+    await a.createOffer()
+    const last = await a.createOffer()
+    await turns()
+    assert.equal(slow.state, 'connected', 'it would count itself as closed for good')
+    await slow.handleOffer(last)
+    a.close(); slow.close()
+  })
+
   for (const older of [false, true]) {
     const who = older ? 'an older peer (unsigned descriptions)' : 'a peer that signs'
     it(`${who}: a renegotiation offer with another certificate is refused, and the connection stays as it was`, async () => {

@@ -112,4 +112,30 @@ export function* scenarios() {
       yield { family: 'dialled again', name: `${a} dials ${b} that reloads at ${at} ms for ${away} ms, and again ${after} ms after, ${latency} ms`, latency, silent: true, pairMs: 100, openMs: 50, events: [[0, 'dial', a], [at, 'reload', b, away], [at + away + after, 'dial', a]] }
     }
   }
+
+  // The same, and the page of the lower id is loaded again after it said that it still makes the connection. It only listens then, or it
+  // dials too; the server says that it is back, or it does not.
+  for (const latency of [0, 50, 300, 1000]) for (const crossed of [0, 0.5]) for (const again of [300, 3000]) for (const at of [1600, 2500, 4000, 6500]) for (const away of [100, 1500]) {
+    for (const [silent, own] of [[true, null], [true, 60], [false, null]]) for (const pairMs of [3000, 9000]) {
+      const back = at + away
+      yield { family: 'reloaded after its reply', name: `lower reloads at ${at} ms for ${away} ms${own === null ? '' : ` and dials ${own} ms after`}, again at ${again} ms, ${latency} ms, ${pairMs} ms to pair, crossed at ${crossed}${silent ? ', silent' : ''}`, latency, silent, pairMs, openMs: 100, events: [[0, 'dial', 'higher'], [Math.round(crossed * latency), 'dial', 'lower'], [again, 'dial', 'higher'], [at, 'reload', 'lower', away], ...(own === null ? [] : [[back + own, 'dial', 'lower']])] }
+    }
+  }
+
+  // Both dial, the higher id gives way, and is dialled for again (issue #706): while the connection is only slow, and after the other page
+  // was loaded again, which no server says. `crossed`: both offers were out at once.
+  for (const latency of [0, 50, 300, 1000]) for (const crossed of [0, 0.5]) for (const again of [500, 3000, 5500]) {
+    // At 1 s each way a reply takes 4 s, and not every dial gets there in its time.
+    const far = latency === 1000 ? ', 1 s each way' : ''
+    const both = [[0, 'dial', 'higher'], [Math.round(crossed * latency), 'dial', 'lower']]
+    for (const slow of [{ pairMs: 6000 }, { pairMs: 9000 }, { candidatesLate: 7000 }]) {
+      const [[what, ms]] = Object.entries(slow)
+      yield { family: `slow, and dialled again${far}`, name: `${what} ${ms}, ${latency} ms, crossed at ${crossed}, again at ${again} ms`, latency, ...slow, openMs: 100, events: [...both, [again, 'dial', 'higher']] }
+    }
+    for (const away of [300, 3000]) for (const own of [null, 60, 1450]) {
+      const at = Math.round((crossed + 2.5) * latency) + 15
+      const back = at + away
+      yield { family: `gave way, and dialled again${far}`, name: `lower reloads at ${at} ms for ${away} ms${own === null ? '' : ` and dials ${own} ms after`}, again ${again} ms after that, ${latency} ms, crossed at ${crossed}`, latency, silent: true, pairMs: 2500, openMs: 100, events: [...both, [at, 'reload', 'lower', away], ...(own === null ? [] : [[back + own, 'dial', 'lower']]), [back + again, 'dial', 'higher']] }
+    }
+  }
 }
