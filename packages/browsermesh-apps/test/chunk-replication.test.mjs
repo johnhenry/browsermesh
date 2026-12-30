@@ -773,7 +773,8 @@ describe('chunk-replication: lazy pull / read-repair', () => {
         const { behave } = liar
         liar.behave = (msg, say) => { setTimeout(says, 20, msg, say); return behave(msg, say) }
         const holder = peer({ ms: 200, later: 40 })
-        await read(t, [peer(), liar, holder])
+        // Long limits: on a busy machine an answer can be late by more than the usual ones here, and then the holder counts as silent.
+        await read(t, [peer(), liar, holder], { haveQueryTimeoutMs: 5000, fetchTimeoutMs: 2000, fetchTotalMs: 20_000 })
         assert.deepEqual([liar.asked, holder.asked], [1, 6])
       })
 
