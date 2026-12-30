@@ -110,6 +110,19 @@ describe('WebRTC dials at many timings', () => {
     assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
   })
 
+  it('a page that is loaded again after its reply is found, as it is where nobody can be asked', async () => {
+    let asked = 0
+    const wrong = []
+    for (const scenario of families.get('reloaded after its reply')) {
+      const without = await runScenario(scenario, { lower: 'old', higher: 'new' }) // 0.36.0 is not asked
+      const r = await runScenario(scenario, { lower: 'new', higher: 'new' })
+      asked += r.asked
+      if (fine(without) && !fine(r)) wrong.push(`${scenario.name}: ${tell(r)}`)
+    }
+    assert.ok(asked > 500, `the timings meet the case: ${asked}`)
+    assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
+  })
+
   // Issue #700. Here the runs count too in which 0.36.0 begins its dial while it answers, and its own dial may fail; the pair connects.
   // Not asked where the page on 0.36.0 has the lower id: there each side can give way to the offer of the other, whatever this one does.
   it('a page that is loaded again dials as the fresh offer comes, and never connects to one offer twice', async () => {

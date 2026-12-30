@@ -491,11 +491,33 @@ describe('two calls for the same peer (#697)', { timeout: 10_000 }, () => {
       await later(1000)
       assert.deepEqual(w.sent, asks(1), 'one question for both')
       w.reply('T1', 1, true)
-      await later(8000)
-      assert.equal(w.offers, 0)
+      await later(3500)
+      assert.deepEqual(w.sent, [...asks(1), ...asks(2)], 'once more before the 5 s are over')
+      w.reply('T1', 2, true)
+      await later(6000)
+      assert.deepEqual(w.sent, [1, 2, 3, 4, 5].flatMap(asks), 'and then every 2 s')
+      assert.equal(w.offers, 0, 'no reply is no longer a reason for a fresh offer')
       w.connect()
       await turns()
       assert.deepEqual([first.is, second.is], ['connected', 'connected'])
+    })
+
+    it('a page that is loaded again after it said so gets the fresh offer', async () => {
+      for (const when of ['before the 5 s are over', 'later', 'and does not reply']) {
+        const { w, first } = await gaveWay()
+        const second = settled(w.dial('far'))
+        await later(1000)
+        w.reply('T1', 1, true)
+        await later(3500)
+        if (when === 'later') { w.reply('T1', 2, true); await later(2000) }
+        assert.equal(w.offers, 0)
+        w.page = { name: 'B', connects: true }
+        if (when === 'and does not reply') await later(500)
+        else w.reply('T1', when === 'later' ? 3 : 2, false)
+        await turns()
+        assert.equal(w.offers, 1, when)
+        assert.deepEqual([first.is, second.is], ['connected', 'connected'], when)
+      }
     })
 
     it('it asks again if the reply was there before it, and makes a fresh offer at once if the peer knows nothing of the connection', async () => {
