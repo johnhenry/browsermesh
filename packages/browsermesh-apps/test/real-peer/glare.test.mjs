@@ -143,6 +143,42 @@ describeIfReal('two peers that dial each other at once', () => {
     assert.equal(a.meshManager.connectionCount, 1)
   })
 
+  it('connected, and a new dial fails: both sides send on the connection before, and it can be restarted (#715)', async () => {
+    for (const side of ['a', 'b']) { // the one that made the connection dials again, and the one that answered
+      let lost = false
+      const nodes = await pair({ drop: (m) => lost && m.type === 'webrtc-offer' })
+      await dial(nodes.a, nodes.b)
+      await waitFor(() => nodes.b.hasActiveSession(nodes.a.podId), WEBRTC_TIMEOUT_MS, 'b to have a session')
+      const [x, y] = side === 'a' ? [nodes.a, nodes.b] : [nodes.b, nodes.a]
+      const got = []
+      x.onIncomingData((from, data) => got.push(typeof data === 'string' ? data : data.data))
+      y.onIncomingData((from, data) => got.push(typeof data === 'string' ? data : data.data))
+      const bothSend = async (text) => {
+        got.length = 0
+        await x.sendTo(y.podId, `${text} x`)
+        await y.sendTo(x.podId, `${text} y`)
+        await waitFor(() => got.length === 2, WEBRTC_TIMEOUT_MS, `${text}: a message each way`)
+      }
+      const conn = x.meshManager.getConnection(y.podId)
+      for (const times of ['once', 'twice']) {
+        lost = true
+        const failed = await x.connectToPeer(y.podId, { webrtc: y.podId }, { answerTimeoutMs: 400, openTimeoutMs: 400 })
+        assert.equal(failed.transport, null)
+        await bothSend(`failed ${times}`)
+      }
+      assert.deepEqual([conn.isOpen, conn.bound], [true, true])
+      lost = false
+      const offer = await x.meshManager.reconnectPeer(y.podId, { force: true })
+      assert.equal(offer.renegotiation, true)
+      await conn.handleAnswer(await y.meshManager.getConnection(x.podId).handleOffer(offer))
+      await bothSend('after the restart')
+      assert.equal(conn.isOpen, true)
+      await dial(x, y)
+      await waitFor(() => y.sendTo(x.podId, 'new').then(() => true, () => false), WEBRTC_TIMEOUT_MS, 'the other side to send on the new one')
+      assert.equal(conn.isOpen, true)
+    }
+  })
+
   it('after the connection closes, the node says the peer is not reachable, and a new dial works', async () => {
     const { a, b } = await pair()
     await dial(a, b)
