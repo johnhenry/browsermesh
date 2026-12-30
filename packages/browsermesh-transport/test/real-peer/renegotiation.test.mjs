@@ -275,6 +275,8 @@ describeIfReal('WebRTC renegotiation against real peers', () => {
           await within(from.createOffer(), 5000)
           assert.equal(from.abandonOffer(), true)
           await new Promise((r) => setTimeout(r, 100))
+          // An offer of the peer that cannot be used changes nothing about it (#740).
+          await assert.rejects(from.handleOffer({ type: 'offer', sdp: 'v=0\r\nnot an offer', renegotiation: true, glare: 3 }))
           for (let i = 0; i < 2; i += 1) {
             const offer = await within(from.reconnect({ force: true }), 5000)
             assert.equal(offer?.type, 'offer')
@@ -287,6 +289,69 @@ describeIfReal('WebRTC renegotiation against real peers', () => {
       }
     } finally {
       peers.alice.close(); peers.bob.close()
+    }
+  })
+
+  it('the offer of a restart is also kept over two offers that are given up, and when an unusable one comes while it is made (#740)', async () => {
+    const peers = pair()
+    try {
+      await connect(peers)
+      const received = collect(peers)
+      let round = 0
+      for (const [from, to] of [[peers.bob, peers.alice], [peers.alice, peers.bob]]) {
+        const works = async (what, given = null) => {
+          await new Promise((r) => setTimeout(r, 100))
+          const offer = given ?? await within(from.reconnect({ force: true }), 5000)
+          assert.equal(offer?.type, 'offer', what)
+          await from.handleAnswer(await to.handleOffer(offer))
+          await carries(peers, received, round += 1)
+        }
+        from.reconnect({ force: true }).catch(() => {})
+        for (let i = 0; i < 2; i += 1) {
+          await within(from.createOffer(), 5000)
+          assert.equal(from.abandonOffer(), true)
+        }
+        await works('two offers given up')
+        for (const turns of [0, 1, 3, 8, 20]) {
+          const cut = from.reconnect({ force: true })
+          for (let i = 0; i < turns; i += 1) await null
+          await from.handleOffer({ type: 'offer', sdp: 'v=0\r\nnot an offer', renegotiation: true, glare: 3 }).then(() => assert.fail('it was used'), () => {})
+          await works(`an unusable offer after ${turns} turns`, await cut) // `null` if it was not given out
+        }
+      }
+    } finally {
+      peers.alice.close(); peers.bob.close()
+    }
+  })
+
+  it('a restart whose offer could not be signed: the next one works (#740)', async () => {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    const [a, b] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    let fails = false
+    const signs = (identity) => ({
+      podId: identity.podId, rawPublicKey: () => identity.rawPublicKey(),
+      sign: async (data) => { if (fails) { fails = false; throw new Error('no key') } return identity.sign(data) },
+    })
+    const alice = new webrtc.WebRTCPeerConnection({ localPodId: a.podId, remotePodId: b.podId, iceServers: [], identity: signs(a) })
+    const bob = new webrtc.WebRTCPeerConnection({ localPodId: b.podId, remotePodId: a.podId, iceServers: [], identity: signs(b) })
+    const peers = { alice, bob }
+    alice.onIceCandidate((c) => { bob.addIceCandidate(c) }); bob.onIceCandidate((c) => { alice.addIceCandidate(c) })
+    try {
+      await connect(peers)
+      const received = collect(peers)
+      for (const [round, [from, to]] of [[bob, alice], [alice, bob]].entries()) {
+        fails = true
+        await assert.rejects(from.reconnect({ force: true }), /no key/)
+        // Also if a new dial is made and given up in between.
+        await from.createOffer()
+        assert.equal(from.abandonOffer(), true)
+        const offer = await within(from.reconnect({ force: true }), 5000)
+        assert.equal(offer?.type, 'offer')
+        await from.handleAnswer(await to.handleOffer(offer))
+        await carries(peers, received, round)
+      }
+    } finally {
+      alice.close(); bob.close()
     }
   })
 
