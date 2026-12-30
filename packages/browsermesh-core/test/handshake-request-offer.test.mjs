@@ -336,3 +336,23 @@ describe('HandshakeCoordinator: the signalling server refuses the registration (
     await assert.rejects(coord.connectToPeer(HI), (e) => e.code === 'REGISTRATION_REFUSED' && e.cause === signaler.lastAuthError && e.cause.code === 'auth-required')
   })
 })
+
+describe('SignalingClient: what the server says about other pods (#691)', () => {
+  it('onPeerAbsent() and onPeerRegistered() name the pod, until unsubscribed; a message for a pod that is not there counts as absent', async () => {
+    const { net } = network()
+    const a = await pod(net, LO)
+    const seen = []
+    const offs = [a.signaler.onPeerAbsent((podId) => seen.push(['absent', podId])), a.signaler.onPeerRegistered((podId) => seen.push(['registered', podId]))]
+    a.signaler.sendOffer(HI, { type: 'offer', sdp: 'o' })
+    await tick()
+    const b = await pod(net, HI)
+    await tick()
+    b.signaler.disconnect()
+    await tick()
+    assert.deepEqual(seen, [['absent', HI], ['registered', HI], ['absent', HI]])
+    for (const off of offs) off()
+    await pod(net, HI)
+    await tick()
+    assert.equal(seen.length, 3)
+  })
+})

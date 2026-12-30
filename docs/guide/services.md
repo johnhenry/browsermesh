@@ -65,6 +65,8 @@ Breaking across `core` 0.10 and 0.11, for anything that verifies a keyring recei
 
 A new connection can close by itself on the side that answers before it has opened, which happens rarely, in Node. Since `core` 0.16.3 that side says so, and the other one offers again at once. `SignalingClient` does this for you. A signalling client of your own needs two more methods for it, `sendOfferFailed(podId, iceUfrag)` and `onOfferFailed((data, fromPodId) => {})`. Both are optional: without them such a dial ends at its timeout.
 
+When a page is reloaded while the other side dials it, the dial makes a fresh offer, or asks for one, as soon as the signalling server says that the page has registered again. A signalling client of your own needs `onPeerAbsent((podId) => {})` and `onPeerRegistered((podId) => {})` for that, also optional.
+
 ### One seed, one identity per realm
 
 `MeshIdentityManager` and `IdentityWallet` can derive an identity per realm from one random 32-byte seed (`createSeed()`, `deriveRealmIdentity(realmId)`, `exportSeed(passphrase)`, `importSeed(record, passphrase)`), so one backup recovers all of them and realms cannot correlate you by key. The seed is extractable: any script in the page can read it while it is loaded. The derived keys are not. This unlinks keys, not IP addresses.
