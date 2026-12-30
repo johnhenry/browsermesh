@@ -220,7 +220,7 @@ const bm = {
    * sends is under way (`bm.rtc.delayMs` changes it). `againMs`: every renegotiation offer is delivered a second time, this much later.
    * `without`: the signalling leaves these fields of a description out.
    */
-  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, unsigned = false, keep = false, delayMs = 0, againMs = 0, without = [] }) {
+  async rtcRegister({ local, remote, identity = false, bindingTimeoutMs, requireSignedDescription = false, sendBuffer, closeOnPageHide, unsigned = false, keep = false, delayMs = 0, againMs = 0, without = [] }) {
     const { WebRTCPeerConnection } = await import('@johnhenry/browsermesh-transport')
     const st = { local, remote, ws: null, conn: null, inbox: [], events: [], listeners: new Set(), answered: 0, refusals: [], iceErrors: [], candidatesRefused: 0, candidates: [], delayMs }
     bm.rtc = st
@@ -241,6 +241,7 @@ const bm = {
         remotePodId: remote,
         iceServers: [],
         ...(sendBuffer ? { sendBuffer } : {}),
+        ...(closeOnPageHide === undefined ? {} : { closeOnPageHide }),
         ...(identity ? { identity: bm.rtcIdentity, ...(bindingTimeoutMs ? { bindingTimeoutMs } : {}), ...(requireSignedDescription ? { requireSignedDescription } : {}) } : {}),
       })
       conn.onIceCandidate((candidate) => { st.candidates.push(JSON.parse(JSON.stringify(candidate))); signal({ kind: 'ice', candidate }) })

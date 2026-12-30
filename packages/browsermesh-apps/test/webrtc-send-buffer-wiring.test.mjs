@@ -75,6 +75,26 @@ async function connection(node) {
 }
 
 for (const [name, build] of Object.entries(builders)) {
+  it(`${name}({ webrtcCloseOnPageHide }): on by default, and false reaches the connections (#576)`, async () => {
+    const page = new EventTarget()
+    const before = globalThis.addEventListener
+    globalThis.addEventListener = page.addEventListener.bind(page)
+    try {
+      for (const [extra, state] of [[{}, 'closed'], [{ webrtcCloseOnPageHide: false }, 'open']]) {
+        const node = await build(extra)
+        await connection(node)
+        const pc = lastPC
+        let closed = 'open'
+        const close = pc.close
+        pc.close = function () { closed = 'closed'; return close?.call(this) }
+        page.dispatchEvent(new Event('pagehide'))
+        assert.equal(closed, state)
+        node.meshManager.closeAll?.()
+        await node.signaling.close()
+      }
+    } finally { if (before === undefined) delete globalThis.addEventListener; else globalThis.addEventListener = before }
+  })
+
   describe(`${name}({ webrtcSendBuffer })`, () => {
     it('without the option every frame goes straight to the data channel', async () => {
       const node = await build()
