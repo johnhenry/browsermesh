@@ -1305,6 +1305,18 @@ describe('gatherCandidates() (#506)', () => {
     conn.close()
   })
 
+  it('waits for the candidates that the local description has, when the state says `complete` before their events come', async () => {
+    const { conn, pc, gathering, found } = await start()
+    pc.localDescription = { sdp: 'v=0\r\na=candidate:1\r\na=candidate:2\r\n' }
+    gathering('complete')
+    const all = conn.gatherCandidates()
+    found(1)
+    assert.equal(await Promise.race([all, new Promise((r) => setTimeout(r, 10, 'waits'))]), 'waits')
+    found(2)
+    assert.deepEqual(await all, { candidates: [candidate(1), candidate(2)], complete: true })
+    conn.close()
+  })
+
   it('gives those that are known when the time is over, and rejects when the connection is closed', async () => {
     const { conn, found } = await start()
     found(1)

@@ -1830,13 +1830,24 @@ export class WebRTCPeerConnection {
       return gathered
     }
     let gathered = start()
+    // `node-datachannel` gathers on another thread: its state can say `complete` before the events for the candidates have come. The
+    // local description has them all by then.
+    const finishIfAll = () => {
+      if (pc.iceGatheringState !== 'complete') return
+      const known = pc.localDescription?.sdp?.match(/^a=candidate:/gm)?.length ?? 0
+      if (gathered.candidates.length >= known) gathered.finish()
+    }
     pc.onicegatheringstatechange = () => {
-      if (pc.iceGatheringState === 'complete') gathered.finish()
-      else if (pc.iceGatheringState === 'gathering' && gathered.complete) gathered = start() // an ICE restart
+      if (pc.iceGatheringState === 'gathering' && gathered.complete) gathered = start() // an ICE restart
+      finishIfAll()
     }
     pc.onicecandidate = (event) => {
       if (!event.candidate) gathered.finish()
-      else if (event.candidate.candidate) gathered.candidates.push(plainCandidate(event.candidate)) // an empty one only ends a generation
+      else if (event.candidate.candidate) { // an empty one only ends a generation
+        if (gathered.complete) gathered = start()
+        gathered.candidates.push(plainCandidate(event.candidate))
+        finishIfAll()
+      }
       if (event.candidate) {
         for (const cb of this.#iceCandidateCbs) {
           try { cb(event.candidate) } catch (e) { silentCatch('webrtc', 'swallow', e) }
