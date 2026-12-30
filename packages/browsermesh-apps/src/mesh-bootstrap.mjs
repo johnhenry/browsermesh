@@ -1272,6 +1272,7 @@ export async function createMeshNode(options = {}) {
           onLog,
           identity: bindingIdentity,
           bindingTimeoutMs: webrtcBindingTimeoutMs,
+          closeOnPageHide: webrtcCloseOnPageHide,
           ...(webrtcSendBuffer !== undefined && webrtcSendBuffer !== null ? { sendBuffer: webrtcSendBuffer } : {}),
           ...fields,
         })
