@@ -91,9 +91,9 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
   }
 
   const pod = (me) => {
-    pods[me] = { on: { offer: new Set(), answer: new Set(), ask: new Set(), failed: new Set() }, made: [] }
+    pods[me] = { on: { offer: new Set(), answer: new Set(), ask: new Set(), failed: new Set(), absent: new Set(), registered: new Set() }, made: [] }
     const on = (kind) => (cb) => { pods[me].on[kind].add(cb); return () => pods[me].on[kind].delete(cb) }
-    const signalingClient = { connected: true, onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to) => deliver(me, to, 'ask', {}), onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => deliver(me, to, 'failed', { iceUfrag }) }
+    const signalingClient = { connected: true, onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to) => deliver(me, to, 'ask', {}), onPeerAbsent: on('absent'), onPeerRegistered: on('registered'), onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => deliver(me, to, 'failed', { iceUfrag }) }
     const transportFactory = {
       async negotiate(_me, other) { return new Transport(me, other) },
       async create(_type, { remotePodId }) { return new Transport(me, remotePodId) },
@@ -111,7 +111,9 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
     coord.on('connected', ({ transport }) => connected.push(transport))
     return Object.assign(self, { coord, signalingClient, accepted, connected, made: pods[me].made, live: () => pods[me].made.filter((t) => t.state === 'connecting' || t.state === 'connected') })
   }
-  return { lo: pod(LO), hi: pod(HI), sent, deliver }
+  /** What the signalling server says to `me` about the other pod. */
+  const say = (me, what) => { for (const cb of [...pods[me].on[what]]) cb(me === LO ? HI : LO) }
+  return { lo: pod(LO), hi: pod(HI), sent, deliver, say }
 }
 
 const offerTo = (w, id, extra) => w.deliver(LO, HI, 'offer', { offer: { type: 'offer', sdp: sdpOf(id) }, ...extra })
@@ -1146,5 +1148,193 @@ describe('HandshakeCoordinator: the peer went away while its offer was being ans
       assert.equal(o.error?.code, 'CONNECTION_TIMEOUT')
       mock.timers.reset()
     }
+  })
+})
+
+describe('HandshakeCoordinator: the server says that the peer was away and has registered again (#691)', () => {
+  const count = (w, kind) => w.sent.filter((m) => m.kind === kind).length
+  const outcome = (dial) => { const o = {}; dial.then((session) => { o.session = session }, (error) => { o.error = error }); return o }
+  const run = async (ms) => { for (let i = 0; i < ms; i += 100) { mock.timers.tick(100); await flush() } }
+  const start = (options) => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+    return world(options)
+  }
+  const isUp = (w, o) => {
+    assert.equal(o.session?.transport.state, 'connected')
+    assert.deepEqual([w.lo.live().length, w.hi.live().length], [1, 1])
+  }
+
+  it('lo offers, hi is reloaded before it answers: the dial, and one that joins it later, get a fresh offer and connect', async () => {
+    const w = start({ drop: (kind, n) => kind === 'offer' && n === 1 })
+    const first = outcome(w.lo.coord.connectToPeer(HI))
+    await run(300)
+    w.say(LO, 'absent')
+    await run(300)
+    assert.equal(count(w, 'offer'), 1, 'nothing goes out while nobody is there')
+    w.say(LO, 'registered')
+    const second = outcome(w.lo.coord.connectToPeer(HI))
+    await run(100)
+    assert.equal(count(w, 'offer'), 1)
+    await run(200)
+    assert.equal(count(w, 'offer'), 2)
+    isUp(w, first)
+    assert.equal(second.session, first.session)
+    await run(60_000)
+    assert.equal(count(w, 'offer'), 2)
+    isUp(w, first)
+  })
+
+  it('lo dials a pod that is not there yet: it connects when that pod comes', async () => {
+    const w = start({ drop: (kind, n) => kind === 'offer' && n === 1 })
+    const o = outcome(w.lo.coord.connectToPeer(HI))
+    await flush()
+    w.say(LO, 'absent') // the message could not be delivered
+    await run(10_000)
+    w.say(LO, 'registered')
+    await run(300)
+    isUp(w, o)
+  })
+
+  it('hi has answered and is reloaded: the attempt has 3 s from the answer, then lo offers again', async () => {
+    const w = start({ names: true })
+    w.hi.refuse = () => true
+    const o = outcome(w.lo.coord.connectToPeer(HI))
+    await flush()
+    // The page before the reload answers, and is gone before anything opens.
+    w.deliver(HI, LO, 'answer', { answer: { type: 'answer', to: w.sent[0].data.offer.sdp, answers: w.lo.made[0].offeredIceUfrag, closed: () => true } })
+    await run(100)
+    w.hi.refuse = () => false
+    w.say(LO, 'absent')
+    w.say(LO, 'registered')
+    await run(2700)
+    assert.equal(count(w, 'offer'), 1)
+    await run(400)
+    assert.equal(count(w, 'offer'), 2)
+    isUp(w, o)
+  })
+
+  it('hi has answered and lost only its signalling: the attempt connects, and stays', async () => {
+    const w = start({ names: true })
+    w.hi.refuse = () => true
+    const o = outcome(w.lo.coord.connectToPeer(HI))
+    await flush()
+    let hold = true
+    const answer = { type: 'answer', to: w.sent[0].data.offer.sdp, answers: w.lo.made[0].offeredIceUfrag, closed: () => hold }
+    w.deliver(HI, LO, 'answer', { answer })
+    await run(100)
+    w.say(LO, 'absent')
+    w.say(LO, 'registered')
+    await run(1000)
+    // The same connection comes up late: ICE and DTLS took long.
+    hold = false
+    clearTimeout(w.lo.made[0].timer)
+    w.lo.made[0].used = undefined
+    w.deliver(HI, LO, 'answer', { answer })
+    await flush()
+    assert.equal(o.session?.transport, w.lo.made[0])
+    await run(60_000)
+    assert.equal(count(w, 'offer'), 1)
+    assert.equal(w.lo.made[0].state, 'connected')
+  })
+
+  it('an offer that only crossed the registration is not repeated, nor anything for a connection that is up', async () => {
+    const w = start()
+    w.hi.refuse = () => true // it asks a person
+    const o = outcome(w.lo.coord.connectToPeer(HI, { timeout: 5000 }))
+    await flush()
+    w.say(LO, 'registered')
+    await run(5000)
+    assert.equal(count(w, 'offer'), 1)
+    assert.equal(o.error?.code, 'CONNECTION_TIMEOUT')
+    w.hi.refuse = () => false
+    const next = outcome(w.lo.coord.connectToPeer(HI))
+    await flush()
+    isUp(w, next)
+    for (const me of [LO, HI]) { w.say(me, 'absent'); w.say(me, 'registered') }
+    await run(10_000)
+    assert.equal(count(w, 'offer'), 2)
+    assert.equal(count(w, 'ask'), 0)
+    isUp(w, next)
+  })
+
+  it('a page that is reloaded again and again gets an offer each time, and the dial still ends on time', async () => {
+    const w = start({ drop: (kind) => kind === 'offer' })
+    const o = outcome(w.lo.coord.connectToPeer(HI, { timeout: 5000 }))
+    await flush()
+    for (let i = 0; i < 4; i++) {
+      w.say(LO, 'absent')
+      w.say(LO, 'registered')
+      await run(1000)
+    }
+    assert.equal(count(w, 'offer'), 5)
+    assert.equal(w.lo.live().length, 1)
+    await run(1000)
+    assert.equal(o.error?.code, 'CONNECTION_TIMEOUT')
+    assert.equal(w.lo.live().length, 0)
+    w.say(LO, 'absent')
+    w.say(LO, 'registered')
+    await run(5000)
+    assert.equal(count(w, 'offer'), 5)
+  })
+
+  it('a direct endpoint does not need the server: its attempt goes on', async () => {
+    const w = start({ drop: (kind) => kind === 'offer' })
+    outcome(w.lo.coord.connectToPeer(HI))
+    await flush()
+    w.lo.made[0].type = 'websocket'
+    w.say(LO, 'absent')
+    w.say(LO, 'registered')
+    await run(5000)
+    assert.equal(w.lo.made.length, 1)
+    assert.equal(w.lo.made[0].state, 'connecting')
+  })
+
+  it('hi dials, and lo is reloaded before it has offered: hi asks the new page once, for all its dials', async () => {
+    let away = true
+    const w = start({ drop: (kind) => kind === 'ask' && away })
+    const dials = [outcome(w.hi.coord.connectToPeer(LO)), outcome(w.hi.coord.connectToPeer(LO))]
+    await run(300)
+    const before = count(w, 'ask')
+    away = false
+    w.say(HI, 'absent')
+    w.say(HI, 'registered')
+    await run(300)
+    assert.equal(count(w, 'ask'), before + 1)
+    for (const o of dials) isUp(w, o)
+  })
+
+  it('hi is answering the offer of the page before the reload: it asks at once and not after 5 s', async () => {
+    const w = start()
+    offerTo(w, 'gone')
+    await flush()
+    const o = outcome(w.hi.coord.connectToPeer(LO))
+    await run(500)
+    assert.equal(count(w, 'ask'), 0)
+    w.say(HI, 'absent')
+    w.say(HI, 'registered')
+    await run(300)
+    assert.equal(count(w, 'ask'), 1)
+    isUp(w, o)
+    await run(20_000)
+    assert.equal(count(w, 'ask'), 1)
+  })
+
+  it('a new page that offers by itself is not asked, and without a dial nobody is', async () => {
+    const w = start()
+    offerTo(w, 'gone')
+    await flush()
+    w.say(HI, 'absent')
+    w.say(HI, 'registered')
+    await run(1000)
+    assert.equal(count(w, 'ask'), 0)
+    const o = outcome(w.hi.coord.connectToPeer(LO))
+    await flush()
+    w.say(HI, 'absent')
+    w.say(HI, 'registered')
+    const theirs = outcome(w.lo.coord.connectToPeer(HI))
+    await run(300)
+    assert.equal(count(w, 'ask'), 0)
+    isUp(w, o)
+    isUp(w, theirs)
   })
 })

@@ -667,6 +667,34 @@ export class SignalingClient {
   }
 
   /**
+   * Register callback for a pod that the signalling server announces (`peer-joined`): it came, or its page was reloaded. A server with
+   * peer discovery turned off announces nobody, and one where a new connection of a pod replaces an old one does not announce that pod.
+   * @param {(podId: string) => void} cb
+   * @returns {() => void} Unsubscribe
+   */
+  onPeerRegistered(cb) {
+    return this.on('peer-joined', ({ podId }) => this.#tellOf(podId, cb))
+  }
+
+  /**
+   * Register callback for a pod of which the server says that it is not there: it has left (`peer-left`), or a message to it could not
+   * be delivered. What was sent to it before may not have reached it, or only a page that is gone since.
+   * @param {(podId: string) => void} cb
+   * @returns {() => void} Unsubscribe
+   */
+  onPeerAbsent(cb) {
+    const offs = [
+      this.on('peer-left', ({ podId }) => this.#tellOf(podId, cb)),
+      this.on('error', ({ target }) => this.#tellOf(target, cb)), // only named when a message for that pod was not delivered
+    ]
+    return () => { for (const off of offs) off() }
+  }
+
+  #tellOf(podId, cb) {
+    if (typeof podId === 'string' && podId && podId !== this.#localPodId) cb(podId)
+  }
+
+  /**
    * Register callback for a connection that the server closed without accepting the registration.
    * @param {(error: Error) => void} cb - Receives `refusal`; its `undelivered` lists the pods to which an offer, or a request for
    *   one, was sent on that connection: they did not get it.
@@ -1187,6 +1215,9 @@ const OFFER_AGAIN_PAUSE_MS = 3000
 /** How long an answer may take before a dial that waits for it asks for another offer. Up to twice as long on a slow network, see `stuckAfter()`. */
 const STUCK_ANSWER_MS = 5000
 
+/** The time between the word that a peer has registered (again) and what is sent to it then: its page may begin to listen only after that. */
+const REGISTERED_PAUSE_MS = 200
+
 /** How often a pause looks whether signalling is still there. A signalling client does not have to tell when it closes. */
 const PAUSE_CHECK_MS = 100
 
@@ -1303,6 +1334,8 @@ export class HandshakeCoordinator {
    * @property {boolean} [askedAgain] - Offering side: the peer has asked for another offer since.
    * @property {boolean} [retried] - Offering side: it has offered once more, as a connection closed by itself. It does so only once.
    * @property {object} [deserted] - Offering side: the transport that the peer has given up, see `#handleOfferRequest()`.
+   * @property {boolean} [gone] - Offering side: the server has said since the last offer that the peer is not there.
+   * @property {object} [returned] - Offering side: the transport whose offer the page that is there now does not know, see `#handleRegistered()`.
    * @property {number} [askedAt] - Answering side: when a dial last asked for another offer, as the answer led to nothing.
    * @property {number} [askPause] - Answering side: the time from then to the next such request.
    * @property {(err: Error) => void} [abort] - Answering side: end the attempt that is under way.
@@ -1318,6 +1351,13 @@ export class HandshakeCoordinator {
    * @type {Map<string, Array<{ resolve: Function, reject: Function }>>}
    */
   #glareWaiters = new Map()
+
+  /**
+   * For each peer whose offer a dial waits for: how many dials, and whether the server has said since the last request that the peer is
+   * not there.
+   * @type {Map<string, { dials: number, gone: boolean, timer: any }>}
+   */
+  #asking = new Map()
 
   /** When a peer whose offer was answered in vain may be answered again. @type {Map<string, number>} */
   #answerFrom = new Map()
@@ -1370,6 +1410,8 @@ export class HandshakeCoordinator {
       this.#signalingClient.onRequestOffer?.((_data, fromPodId) => this.#handleOfferRequest(fromPodId))
       this.#signalingClient.onOfferFailed?.((data, fromPodId) => this.#handleOfferFailed(fromPodId, data?.iceUfrag))
       this.#signalingClient.onRegistrationRefused?.((error) => this.#handleRefusal(error))
+      this.#signalingClient.onPeerAbsent?.((podId) => this.#handleAbsent(podId))
+      this.#signalingClient.onPeerRegistered?.((podId) => this.#handleRegistered(podId))
       this.#signalingClient.onAnswer?.((data, fromPodId) => {
         const entry = this.#peerConnections.get(fromPodId)
         // An answer may name its offer. One to another offer, for example from before a reload, is not used by the transport.
@@ -1414,6 +1456,9 @@ export class HandshakeCoordinator {
    * pod that is online and only listening (`onIncomingConnection()`) can be
    * reached from either side. A remote release that does not know the request
    * ignores it, and the call times out unless that pod dials too.
+   *
+   * When the signalling server says during the call that the peer has left and registered again (its page was reloaded), the new
+   * page gets a fresh offer, or is asked for one. The same when the peer was not there and comes.
    *
    * @param {string} remotePodId - Target peer identifier
    * @param {object} [opts]
@@ -1471,12 +1516,7 @@ export class HandshakeCoordinator {
       this.#onLog(2, `Deferring to ${remotePodId} as designated offerer (glare tie-break)`)
       const askAndWait = () => {
         const waiting = this.#waitForPeerConnection(remotePodId, deadline - Date.now())
-        try {
-          this.#signalingClient.requestOffer?.(remotePodId)
-        } catch (e) {
-          // Not fatal: remotePodId may still dial us before the timeout.
-          this.#onLog(1, `Could not ask ${remotePodId} for an offer: ${e?.message ?? e}`)
-        }
+        this.#requestOffer(remotePodId)
         return waiting
       }
       const stopAsking = this.#askWhenStuck(remotePodId)
@@ -1504,6 +1544,7 @@ export class HandshakeCoordinator {
         throw timeoutError()
       }
       entry.transport = transport
+      entry.gone = false
       this.#forgetWhenClosed(remotePodId, entry, transport)
 
       // TransportFactory.negotiate() returns a transport that has been
@@ -1528,17 +1569,18 @@ export class HandshakeCoordinator {
           // The answer in use belonged to another offer, for example one that this pod sent before its page was reloaded, or the
           // connection closed by itself (once). An offer takes only one answer, so make a new one, in the time that is left.
           const left = entry.deadline - Date.now()
-          const early = !entry.retried && (err?.code === CLOSED_EARLY || (entry.deserted && entry.deserted === entry.transport))
-          if (!(early || err?.code === TWO_ANSWERS) || left <= 0 || this.#signalingClient.connected === false) throw err
+          const returned = Boolean(entry.returned && entry.returned === entry.transport)
+          const early = !returned && !entry.retried && (err?.code === CLOSED_EARLY || (entry.deserted && entry.deserted === entry.transport))
+          if (!(returned || early || err?.code === TWO_ANSWERS) || left <= 0 || this.#signalingClient.connected === false) throw err
           // The close of that transport has just taken this entry out. If somebody has dialled since, that dial goes on instead.
           const newer = this.#peerConnections.get(remotePodId)
           if (newer && newer !== entry) return this.#upTo(newer, left)
-          this.#onLog(2, `Offering to ${remotePodId} again: ${early ? 'the connection closed by itself' : 'the answer was not for our offer'}`)
+          this.#onLog(2, `Offering to ${remotePodId} again: ${returned ? 'it was away and has registered again' : early ? 'the connection closed by itself' : 'the answer was not for our offer'}`)
           Object.assign(entry, { transport: null, answered: false })
           this.#peerConnections.set(remotePodId, entry)
-          const pause = early || again === 0 ? 0 : Math.min(left, this.#random() * OFFER_AGAIN_PAUSE_MS)
+          const pause = returned || early || again === 0 ? 0 : Math.min(left, this.#random() * OFFER_AGAIN_PAUSE_MS)
           if (early) entry.retried = true
-          else again += 1
+          else if (!returned) again += 1
           for (const until = Date.now() + pause; Date.now() < until;) {
             await sleep(Math.min(PAUSE_CHECK_MS, until - Date.now()))
             if (this.#signalingClient.connected === false) throw err
@@ -1685,10 +1727,14 @@ export class HandshakeCoordinator {
    * While a dial waits for an answer that leads to nothing: the peer may be gone, for example because its page was reloaded, and be
    * back without knowing of the offer that is being answered. Ask it for a new one 5 s after the answer began (up to 10 s when
    * ICE is connected and took long, see `stuckAfter()`), and again after pauses of 10 s, 20 s and so on. A peer that is still at it offers again at most once for that.
+   * When the server says that it was away and has registered again, it is asked sooner, see `#handleRegistered()`.
    * @param {string} remotePodId
    * @returns {() => void} Stop
    */
   #askWhenStuck(remotePodId) {
+    const asking = this.#asking.get(remotePodId) ?? { dials: 0, gone: false, timer: null }
+    this.#asking.set(remotePodId, asking)
+    asking.dials += 1
     let timer
     const look = () => {
       const entry = this.#peerConnections.get(remotePodId)
@@ -1701,17 +1747,30 @@ export class HandshakeCoordinator {
           entry.askPause = 2 * (entry.askPause ?? STUCK_ANSWER_MS)
           due = now + entry.askPause
           this.#onLog(2, `The answer to ${remotePodId} leads to nothing, asking for a new offer`)
-          try {
-            this.#signalingClient.requestOffer?.(remotePodId)
-          } catch (e) {
-            this.#onLog(1, `Could not ask ${remotePodId} for an offer: ${e?.message ?? e}`)
-          }
+          this.#requestOffer(remotePodId)
         }
       }
       timer = setTimeout(look, Math.min(due - now, 500))
     }
     look()
-    return () => clearTimeout(timer)
+    return () => {
+      clearTimeout(timer)
+      asking.dials -= 1
+      if (asking.dials > 0) return
+      clearTimeout(asking.timer)
+      if (this.#asking.get(remotePodId) === asking) this.#asking.delete(remotePodId)
+    }
+  }
+
+  /** Not fatal when it cannot be sent: the peer may still dial us before the timeout. */
+  #requestOffer(remotePodId) {
+    const asking = this.#asking.get(remotePodId)
+    if (asking) asking.gone = false
+    try {
+      this.#signalingClient.requestOffer?.(remotePodId)
+    } catch (e) {
+      this.#onLog(1, `Could not ask ${remotePodId} for an offer: ${e?.message ?? e}`)
+    }
   }
 
   /** The peer waits for an answer that will not come, or for a connection that is gone. A dial that waits here still asks for an offer, in case the peer has given up. */
@@ -1970,6 +2029,53 @@ export class HandshakeCoordinator {
       if (entry?.end && !entry.connected && !entry.answered) entry.end(error)
       else if (!entry || !isWorthJoining(entry)) this.#wake(remotePodId, 'reject', error)
     }
+  }
+
+  /** The server says that a peer is not there: what a dial has sent to it is lost, or only a page has it that is gone. */
+  #handleAbsent(remotePodId) {
+    const asking = this.#asking.get(remotePodId)
+    if (asking) asking.gone = true
+    const entry = this.#peerConnections.get(remotePodId)
+    if (entry && !('offer' in entry) && !entry.connected) entry.gone = true
+  }
+
+  /**
+   * A peer has registered with the signalling server. If it was away since a dial has sent it something, the page that is there now
+   * does not know of that (#691): the offering side offers once more, the other side asks for an offer once more. A message that
+   * only crossed the registration is not repeated, as an application that asks a person would then ask twice.
+   *
+   * A peer that had answered may have lost only its signalling, so that attempt gets 3 s from the answer first, as in
+   * `#replaceIfDeserted()`.
+   * @param {string} remotePodId
+   */
+  #handleRegistered(remotePodId) {
+    const since = Date.now()
+    const asking = this.#asking.get(remotePodId)
+    if (asking?.gone) {
+      clearTimeout(asking.timer)
+      asking.timer = setTimeout(() => {
+        const entry = this.#peerConnections.get(remotePodId)
+        // The page that is there now has offered by itself.
+        if (!asking.gone || entry?.connected || entry?.next?.at >= since || entry?.startedAt >= since) return
+        this.#onLog(2, `${remotePodId} was away and has registered again, asking for a new offer`)
+        if (entry) Object.assign(entry, { askedAt: Date.now(), askPause: entry.askPause ?? STUCK_ANSWER_MS })
+        this.#requestOffer(remotePodId)
+      }, REGISTERED_PAUSE_MS)
+    }
+
+    const entry = this.#peerConnections.get(remotePodId)
+    if (!entry?.gone || entry.transport?.type !== 'webrtc' || entry.connected) return // a direct endpoint does not need the server
+    const { transport } = entry
+    const again = () => {
+      if (!entry.gone || entry.connected || entry.transport !== transport || this.#peerConnections.get(remotePodId) !== entry) return
+      const left = entry.answered ? entry.answeredAt + SLOW_ANSWER_MS - Date.now() : 0
+      if (left > 0) return void setTimeout(again, left)
+      entry.returned = transport
+      closeQuietly(transport)
+      // The close has taken this entry out. The dial goes on, so a request that comes right now is not for a new one.
+      if (!this.#peerConnections.has(remotePodId)) this.#peerConnections.set(remotePodId, entry)
+    }
+    setTimeout(again, REGISTERED_PAUSE_MS)
   }
 
   /**
