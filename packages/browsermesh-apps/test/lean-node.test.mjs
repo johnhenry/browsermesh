@@ -98,11 +98,11 @@ describe('what makes it lean', () => {
     const walk = (file) => {
       if (seen.has(file)) return
       seen.add(file)
-      for (const spec of imports(file)) if (spec.startsWith('./')) walk(spec.slice(2))
+      for (const spec of imports(file)) if (spec.startsWith('.')) walk(path.posix.join(path.posix.dirname(file), spec))
     }
     walk('lean-node.mjs')
     for (const heavy of ['index.mjs', 'mesh-bootstrap.mjs', 'orchestrator.mjs', 'marketplace.mjs', 'peer-routing.mjs', 'wsh-negotiator.mjs', 'mesh-swarm.mjs']) assert.ok(!seen.has(heavy), `${heavy} is reached`)
-    assert.ok(seen.size <= 13, `${seen.size} modules: ${[...seen].join(', ')}`)
+    assert.ok(seen.size <= 16, `${seen.size} modules: ${[...seen].join(', ')}`)
     const external = new Set([...seen].flatMap((f) => imports(f)).filter((s) => !s.startsWith('.')))
     assert.deepEqual([...external].sort(), ['@johnhenry/browsermesh-core', '@johnhenry/browsermesh-discovery', '@johnhenry/browsermesh-primitives', '@johnhenry/browsermesh-transport'].filter((s) => external.has(s)))
   })
