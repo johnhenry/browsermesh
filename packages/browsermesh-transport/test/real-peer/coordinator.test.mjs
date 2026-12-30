@@ -147,6 +147,8 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
         p.reload(returns)
         const { transport } = await p[dialler].coord.connectToPeer(id[dialler === 'lo' ? 'hi' : 'lo'], { timeout: 2000 })
         assert.notEqual(transport, first.transport)
+        // The dialler can be connected a moment before the other side, whose last session is then still the one from before.
+        await waitFor(() => p[stays].sessions.length === 2, 'the new connection on the side that stayed')
         await talk(p)
         assert.equal(first.transport.state, 'connected')
         assert.equal((await p[stays].coord.connectToPeer(id[returns])).transport, p[stays].sessions.at(-1))
