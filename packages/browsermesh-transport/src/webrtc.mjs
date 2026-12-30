@@ -331,7 +331,7 @@ export class WebRTCPeerConnection {
    */
   #left = null
 
-  /** The connection on which an offer of `reconnect()` was being made as `createOffer()` began, once it is in use again. Its stack may have made it. */
+  /** The connection whose stack may have an offer of `reconnect()` that was never given out: `createOffer()` began meanwhile and was given up, or signing it failed. */
   #halfMade = null
 
   /** The connection that `createOffer()` made last, until an answer to its offer has been applied. */
@@ -758,6 +758,7 @@ export class WebRTCPeerConnection {
         throw Object.assign(new Error('Ignored: both sides made an offer at once, and the peer answers this one\'s'), { ignored: true })
       }
       const own = this.#ownOffer
+      const halfMade = this.#halfMade
       this.#dropOwnOffer()
       const answer = this.#answerRenegotiation(pc, offer)
       const taken = this.#answeredOffer = { sdp: offer.sdp, answer }
@@ -768,6 +769,7 @@ export class WebRTCPeerConnection {
         if (this.#pc === pc && this.#answeredOffer === taken) {
           this.#answeredOffer = answered
           if (own?.offer && !this.#ownOffer && pc.signalingState === 'have-local-offer') this.#ownOffer = own
+          else if (!this.#ownOffer) this.#halfMade = halfMade
         }
         throw err
       }
@@ -1306,7 +1308,10 @@ export class WebRTCPeerConnection {
       return own.offer
     } catch (err) {
       if (gaveWay() && this.#pc === pc) return null
-      if (!gaveWay()) this.#dropOwnOffer()
+      if (!gaveWay()) {
+        this.#dropOwnOffer()
+        if (this.#pc === pc) this.#halfMade = pc
+      }
       throw err
     }
   }
