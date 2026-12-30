@@ -122,6 +122,14 @@ export function* scenarios() {
     }
   }
 
+  // The peer offers and is loaded again, and only listens then. This side dials about when the offer comes and gives way to it, or dials
+  // while it is being answered (issue #719). The page is away for a moment, or for longer than the first question takes.
+  for (const latency of [5, 50, 300]) for (const [a, b] of sides) for (const away of [300, 2500]) for (const silent of [false, true]) {
+    for (const after of [10, 30, 45]) for (const offset of range(-20, 30, 10)) {
+      yield { family: 'gave way to a page that is gone', name: `${a} dials and reloads ${after} ms after for ${away} ms, ${b} dials ${offset} ms after the offer comes, ${latency} ms${silent ? ', silent' : ''}`, latency, silent, pairMs: 100, openMs: 50, events: [[0, 'dial', a], [latency + after, 'reload', a, away], [Math.max(1, latency + offset), 'dial', b]] }
+    }
+  }
+
   // Both dial, the higher id gives way, and is dialled for again (issue #706): while the connection is only slow, and after the other page
   // was loaded again, which no server says. `crossed`: both offers were out at once.
   for (const latency of [0, 50, 300, 1000]) for (const crossed of [0, 0.5]) for (const again of [500, 3000, 5500]) {

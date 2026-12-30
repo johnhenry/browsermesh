@@ -109,7 +109,7 @@ const STALLED_MS = 5000
  */
 const SLOWEST_REPLY_MS = 1500
 
-/** How often the peer is asked again after it said, for such a call, that it still makes the connection: it may be loaded again since. */
+/** How long after a reply the peer is asked again: it may be loaded again since. */
 const ASK_AGAIN_MS = 2000
 
 /**
@@ -707,7 +707,9 @@ export function createWebRTCTransportFactory({
     let replace = false // this dial has made an offer before the one that is out
     const unsubscribeAbsent = signaling.onPeerAbsent?.((podId) => { if (podId === remotePodId) gone = true })
     const unsubscribeRegistered = signaling.onPeerRegistered?.((podId) => {
-      if (podId !== remotePodId || !mayRepeat() || !(answered || gone)) return
+      if (podId !== remotePodId) return
+      if (gaveWay) askIn(REPEAT_DELAY_MS) // it is back: the page that made the offer, or one that knows nothing of it (#719)
+      if (!mayRepeat() || !(answered || gone)) return
       clearTimeout(repeatTimer)
       const had = answered
       repeatTimer = setTimeout(() => {
@@ -741,23 +743,28 @@ export function createWebRTCTransportFactory({
       const wait = Math.max(0, STALLED_MS - age(), inTime())
       if (wait > 0 && age() >= GLARE_RESEND_MS) ask() // else it is still to ask by itself
       after(wait, () => offerAnew())
-      const askAgain = () => after(ASK_AGAIN_MS, () => { ask(); askAgain() })
       onReply = (goesOn) => {
         if (!joinTimer || since !== last) return
-        if (!goesOn) { clearTimeout(joinTimer); joinTimer = null; offerAnew(); return }
-        // The peer may be loaded again after it said so. Before the 5 s are over it is asked once more, in time for the reply; then
-        // every now and then, and only a peer that says no gets a fresh offer.
-        if (!inTime() || asksAgain) return
+        if (!goesOn) { clearTimeout(joinTimer); joinTimer = null; return }
+        // The peer may be loaded again after it said so. Before the 5 s are over it is asked once more, in time for the reply. Later the
+        // dial goes on asking by itself (see below), and only a peer that says no gets a fresh offer.
+        if (!inTime()) return
         clearTimeout(joinTimer)
-        asksAgain = true
+        joinTimer = null
         const left = STALLED_MS - age() - inTime()
+        asksAgain = left > 0
         if (left > 0) after(left, () => call.joined())
-        else askAgain()
       }
     }
 
-    // A dial that gave way and does not get on asks once by itself, also to learn how long a reply takes (`replyMs`).
+    // A dial that gave way and does not get on asks by itself, now and then, whether the peer still makes the connection. One that says
+    // no was loaded again, and may only listen: it gets a fresh offer (#719). That also tells how long a reply takes (`replyMs`).
     let askTimer = null
+    const askIn = (ms) => {
+      clearTimeout(askTimer)
+      askTimer = setTimeout(ask, ms)
+      askTimer.unref?.()
+    }
     let asked = 0
     let asksAgain = false // `joinTimer` is only for the next question, and another call does not wait for that
     let replyMs = null
@@ -772,9 +779,13 @@ export function createWebRTCTransportFactory({
         theirs.told = () => {}
         replyMs = Date.now() - at
         log('webrtc-negotiator:asked', { remotePodId, connectionId, goesOn: reply.goesOn, replyMs })
-        if (!conn.isOpen) onReply(reply.goesOn)
+        if (conn.isOpen) return
+        onReply(reply.goesOn)
+        if (reply.goesOn) askIn(ASK_AGAIN_MS)
+        else { clearTimeout(askTimer); offerAnew() }
       }
       theirs.again({ asks })
+      askIn(STALLED_MS) // if there is no reply: the peer may be away
     }
 
     let opened = null // settles for the whole dial, whatever offer the connection opens on
@@ -793,9 +804,7 @@ export function createWebRTCTransportFactory({
         const gaveWayPromise = new Promise((resolve) => { giveWay = () => {
           gaveWay = true
           since = Date.now()
-          clearTimeout(askTimer)
-          askTimer = setTimeout(ask, GLARE_RESEND_MS)
-          askTimer.unref?.()
+          askIn(GLARE_RESEND_MS)
           resolve('gave-way')
         } })
         if (theirs) giveWay()
