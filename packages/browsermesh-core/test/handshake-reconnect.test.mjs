@@ -1506,15 +1506,12 @@ describe('HandshakeCoordinator: a connected peer was away and is back (#562)', (
     assert.equal(o.session, first)
   })
 
-  it('the old connection ends while the dial looks: the dial goes on, and connects when the page answers', async () => {
+  it('the old connection ends while the dial looks, and its offer was lost: the dial offers again at once, and connects', async () => {
     const { w, first } = await connected('lo', { drop: (kind, n) => kind === 'offer' && n === 2 })
     back(w, 'lo')
     const o = outcome(w.lo.coord.connectToPeer(HI))
     await run(500)
     await first.transport.gone()
-    await run(3000)
-    assert.equal(o.session, undefined)
-    back(w, 'lo')
     await run(300)
     assert.notEqual(o.session?.transport, first.transport)
     assert.equal(o.session?.transport.state, 'connected')
