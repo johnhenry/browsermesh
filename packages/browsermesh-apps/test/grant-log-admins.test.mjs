@@ -258,6 +258,28 @@ describe('many admins', { concurrency: true }, () => {
     assert.ok(links.bytes < 2.5 * logBytes, `${links.bytes} bytes, the log has ${logBytes}`)
   })
 
+  it('also when the connection breaks again and again before it has checked everything: it goes on from there (#692)', { timeout: 60_000 }, async (t) => {
+    const { links, admins: [first, again] } = await createAdmins(t, 2, { records: 600 })
+    await again.handle.teardown()
+    const { wallet } = again.node
+    const verify = wallet.verify.bind(wallet)
+    let checks = 0
+    wallet.verify = async (...args) => { checks += 1; await sleep(3); return verify(...args) }
+    again.open()
+    const reconnect = () => { links.disconnect(first.podId, again.podId); links.connect(first.podId, again.podId) }
+    reconnect()
+    // The first page has some 350 records.
+    for (let i = 1; i <= 3; i++) {
+      const before = checks
+      await waitFor(() => checks > (i === 1 ? 100 : before) || knows('someone', 'extra-599')(again), 'it checks', 5000)
+      reconnect()
+      await sleep(1500)
+    }
+    await waitFor(() => knows('someone', 'extra-599')(again), 'it has the log', 30_000)
+    assert.ok(checks < 1000, `${checks} checks for some 600 records`)
+    t.diagnostic(`${checks} checks`)
+  })
+
   for (const [what, junk] of [['nothing', false], ['pages that are not valid', true]]) {
     it(`an admin that opened its store again gets the log from another one when the first sends ${what}`, { timeout: 60_000 }, async (t) => {
       let bad = null

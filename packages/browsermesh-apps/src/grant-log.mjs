@@ -346,6 +346,8 @@ const MAX_STAGED_TRANSFERS = 4
 const MAX_STAGED_ADMIN_TRANSFERS = 64
 /** An unfinished transfer without a new page for this long makes room for others: its sender does not wait longer. */
 const STALE_MS = 30_000
+/** What is remembered of records that were checked and are not held yet, so that they are not checked again when a transfer is sent again. */
+const MAX_CHECKED_BYTES = 4 * MAX_STAGED_BYTES
 /** Admin identities that one sender may speak for in one message. */
 const MAX_SPEAKS_FOR = 4
 /** What is kept of records that no admin's complete log has vouched for. Beyond it, only one that takes away something in effect is. */
@@ -554,6 +556,14 @@ export class GrantLog {
 
   /** @type {Set<string>} The last transfers that were given up for others, `sender id`: what still comes of them is refused. */
   #givenUp = new Set()
+
+  /**
+   * Records of admins whose signature was checked and that are not held yet, the one used last at the end. Checking can take so long
+   * that the sender gives up on the transfer; it goes on from here when the records come again (#692). Being here gives a record no effect.
+   * @type {Map<string, object>}
+   */
+  #checked = new Map()
+  #checkedBytes = 0
 
   /** What `hasHadAdmins()` said for which `version`. */
   #hadAdmins = { version: -1, is: false }
@@ -766,10 +776,23 @@ export class GrantLog {
       return
     }
     this.#records.set(element, { record, seq: ++this.#seq, vouched })
+    this.#forgetChecked(element)
     if (record.action === 'grant') this.#grantsSeq = this.#seq
     if (!vouched) this.#unvouchedBytes += element.length
     if (record.action === 'revoke') this.#revoked.add(keyOf(record))
     if (this.#revoked.has(keyOf(record))) this.#newsSeq = this.#seq
+  }
+
+  /** Remember a record that was checked. Beyond `MAX_CHECKED_BYTES` those that were used longest ago are checked again when they come. */
+  #rememberChecked(element, record) {
+    this.#forgetChecked(element)
+    this.#checked.set(element, record)
+    this.#checkedBytes += 2 * element.length
+    while (this.#checkedBytes > MAX_CHECKED_BYTES) this.#forgetChecked(this.#checked.keys().next().value)
+  }
+
+  #forgetChecked(element) {
+    if (this.#checked.delete(element)) this.#checkedBytes -= 2 * element.length
   }
 
   /**
@@ -989,9 +1012,9 @@ export class GrantLog {
     const records = new Map()
     for (const entry of elements) {
       if (typeof entry?.element !== 'string') continue
-      const held = this.#records.get(entry.element)
-      if (held) {
-        records.set(entry.element, held.record)
+      const checked = this.#records.get(entry.element)?.record ?? this.#checked.get(entry.element)
+      if (checked) {
+        records.set(entry.element, checked)
         continue
       }
       let record
@@ -1085,7 +1108,8 @@ export class GrantLog {
    * @param {{elements: Array<{element: string, tags: string[]}>}} log
    * @param {{id: string, i: number, n: number}|null} [page]
    * @param {string[]} [speakers] - What `speakersOf()` returned for the message.
-   * @param {(bytes: number) => void} [onNew] - Told how much of it is not held here and signed by an admin, if anything.
+   * @param {(bytes: number, isChecked: boolean) => void} [onNew] - Told how much of it is not held here and signed by an admin, if anything,
+   *   and whether any of that had to be checked: not if it is the same that has come before.
    * @returns {Promise<boolean|null>} Whether the page was taken; for the last one, whether every revocation of the transfer is now held.
    *   `null`: not now, as other transfers of this sender are under way. Send the log again later.
    */
@@ -1116,11 +1140,16 @@ export class GrantLog {
       }
     }
 
-    if (onNew && staged) {
-      let bytes = 0
-      for (const [element, { signedBy }] of records) if (signers.has(signedBy) && !this.#records.get(element)?.vouched) bytes += element.length
-      if (bytes > 0) onNew(bytes)
+    let bytes = 0
+    let isChecked = false
+    for (const [element, record] of records) {
+      if (!signers.has(record.signedBy) || this.#records.get(element)?.vouched) continue
+      bytes += element.length
+      if (this.#records.has(element)) continue
+      isChecked ||= !this.#checked.has(element)
+      this.#rememberChecked(element, record)
     }
+    if (staged && bytes > 0) onNew?.(bytes, isChecked)
 
     if (complete && speakers.some((podId) => this.#vouches(podId, all, known))) {
       const { everAdmins } = this.#compute([...this.#recordsWith(all, true)])
@@ -1842,7 +1871,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         const before = grantLog.newsSeq
         const wasAdmin = adminNodes().size > 0
         const speakers = await grantLog.speakersOf(from, speaksFor)
-        const taken = await grantLog.mergeFrom(from, orSet, page, speakers, (bytes) => admins.gotNew(from, bytes))
+        const taken = await grantLog.mergeFrom(from, orSet, page, speakers, (bytes, isChecked) => admins.gotNew(from, bytes, isChecked))
         if (!grantLog.isStranger(speakers)) answer(from, page, taken)
         if (grantLog.hasAdmin(speakers)) {
           mySources().add(from)

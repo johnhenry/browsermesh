@@ -1020,6 +1020,43 @@ describe('GrantLog.mergeFrom(): part of a log', () => {
     assert.deepEqual(normal(c.effective()), normal(a.effective()))
   })
 
+  it('what was checked is not checked again when a transfer is sent again, and has no effect before one is complete (#692)', async () => {
+    const { alice, carol, mallory, a } = await setup()
+    const checked = new Set()
+    const verify = carol.wallet.verify.bind(carol.wallet)
+    carol.wallet.verify = (key, signature, data) => {
+      const text = Buffer.from(data).toString()
+      if (text.includes(RESOURCE)) checked.add(text) // not the trial with the other order of the arguments, after a failure
+      return verify(key, signature, data)
+    }
+    const c = logOf(carol, { founder: alice.podId })
+    const all = elementsOf(a)
+    /** How many signatures were checked for this page, and what `onNew` was told. */
+    const send = async (id, i, elements, from = alice) => {
+      checked.clear()
+      let told = null
+      await c.mergeFrom(from.podId, page(elements), { id, i, n: 3 }, undefined, (_bytes, isChecked) => { told = isChecked })
+      return [checked.size, told]
+    }
+
+    const forged = all[1].replace('"action":"grant"', '"action":"revoke"')
+    assert.notEqual(forged, all[1])
+    assert.deepEqual(await send('first', 0, [...all.slice(0, 3), forged]), [4, true])
+    // Again, and a little more: only what is new is checked, and what was not valid.
+    assert.deepEqual(await send('second', 0, [...all.slice(0, 4), forged]), [2, true])
+    assert.deepEqual(await send('third', 0, all.slice(0, 4)), [0, false])
+    assert.deepEqual(c.effective(), logOf(carol, { founder: alice.podId }).effective())
+
+    // What was signed by one that is no admin here is not remembered.
+    const own = logOf(mallory, { founder: mallory.podId })
+    await own.bootstrapAdmin()
+    for (const id of ['x', 'y']) assert.deepEqual(await send(id, 0, elementsOf(own), mallory), [elementsOf(own).length, null])
+
+    assert.deepEqual(await send('third', 1, all.slice(4, 5)), [1, true])
+    assert.deepEqual(await send('third', 2, all.slice(5)), [all.length - 5, true])
+    assert.deepEqual(normal(c.effective()), normal(a.effective()))
+  })
+
   it('too many transfers of one sender: the new one is refused, and those under way finish', async () => {
     const { alice, carol, a, before } = await setup()
     const c = logOf(carol, { founder: alice.podId })

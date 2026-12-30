@@ -330,14 +330,14 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   // -- Fetching ----------------------------------------------------------
 
   /**
-   * The nodes to fetch from. `turn`: when it had its last one. `notBefore`: it has to wait until then. `fetch`: the one that is under way. `answered`: when its last `have` was.
+   * The nodes to fetch from. `turn`: when it had its last one. `hasChecked`: since the last fetch from it, records from it were checked that had not come before. `notBefore`: it has to wait until then. `fetch`: the one that is under way. `answered`: when its last `have` was.
    * In `stores`, `theirs` is the digest that the store told last, `fetched` the last one of which everything was fetched.
    * @typedef {{id: string, theirs: string|null, fetched: string|null, tries: number, notBefore: number}} Store
    * `start`: of the fetch, `last`: when something new came, `bytes`: how much since `since`. `checking`: since when a page from there is
    * being checked, `null` if none is, `pages`: how many; `isFirst`: nothing new has come yet; `last` and `since` stand still meanwhile. `empty`: pages in a row that had nothing new, `hasNew`: whether the last one has.
    * @typedef {{id: string, store: Store, backwards: boolean, start: number, last: number, since: number, bytes: number, isSlow: boolean, checking: number|null, pages: number, isFirst: boolean, empty: number, hasNew: boolean,
    *   timer: any, settle: (ok: boolean, stop?: boolean) => void}} Fetch
-   * @type {Map<string, {node: string, stores: Map<string, Store>, turn: number, fruitless: number, notBefore: number, fetch: Fetch|null, answered: number}>}
+   * @type {Map<string, {node: string, stores: Map<string, Store>, turn: number, hasChecked: boolean, fruitless: number, notBefore: number, fetch: Fetch|null, answered: number}>}
    */
   const nodes = new Map()
   let turns = 0
@@ -383,7 +383,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     let node = nodes.get(from)
     if (!node) {
       if (!known && [...nodes.keys()].filter((id) => !isKnown(id)).length >= MAX_UNKNOWN) return
-      nodes.set(from, node = { node: from, stores: new Map(), turn: 0, fruitless: 0, notBefore: 0, fetch: null, answered: -Infinity })
+      nodes.set(from, node = { node: from, stores: new Map(), turn: 0, hasChecked: false, fruitless: 0, notBefore: 0, fetch: null, answered: -Infinity })
     }
     heard(other(from))
     // Also if it has to wait: else it would send its log unasked, and so would the others. A node that is not known asks no more often than this.
@@ -489,7 +489,9 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     if (ok === null) {
       store.theirs = null
     } else {
-      const isFruitless = grantLog.digest() === before
+      // What was checked is not checked again: a node that is too slow for a whole page gets on with each try.
+      const isFruitless = grantLog.digest() === before && !node.hasChecked
+      node.hasChecked = false
       node.fruitless = isFruitless ? node.fruitless + 1 : 0
       const pause = node.fruitless < MAX_FRUITLESS ? 0 : Math.min(RETRY_MS * 2 ** (node.fruitless - MAX_FRUITLESS), MAX_PAUSE_MS)
       node.notBefore = performance.now() + pause
@@ -606,12 +608,14 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     handleHave,
     handleWant,
     handleGave,
-    /** `from` sent this many bytes of valid records that were not here. */
-    gotNew(from, bytes) {
+    /** `from` sent this many bytes of valid records that are not held here. `isChecked`: some of them had not come before. */
+    gotNew(from, bytes, isChecked) {
       lastNew = performance.now()
       barren.delete(from)
       if (arriving?.from === from) arriving.hasNew = true
-      const fetch = nodes.get(from)?.fetch
+      const node = nodes.get(from)
+      if (node && isChecked && isKnown(from)) node.hasChecked = true
+      const fetch = node?.fetch
       if (!fetch) return
       const now = performance.now()
       if (isNew() && quietSince !== null) quietSince = now
