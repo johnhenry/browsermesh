@@ -3,9 +3,9 @@ import { test, expect, until, connectRtc } from './fixtures.mjs'
 // A page goes away, and the other end of its WebRTC connection hears of it at once (#576).
 
 const IDS = { a: 'pod-alice', b: 'pod-bob' }
-/** How the page of alice goes away for good. `runBeforeUnload`: as when a person closes the tab, with `pagehide`. */
+/** How the page of alice goes away for good. */
 const ends = {
-  'the tab is closed': (page) => page.close({ runBeforeUnload: true }),
+  'the tab is closed': (page) => page.close(),
   'the page is reloaded': (page) => page.reload(),
 }
 
@@ -20,7 +20,7 @@ for (const [how, end] of Object.entries(ends)) {
 test('closeOnPageHide: false: a closed tab in Chromium still counts as connected after 3 s', async ({ servers, open, browserName }) => {
   test.skip(browserName !== 'chromium', 'the other browsers close the connection by themselves')
   const { alice, bob } = await connectRtc(open, servers.a, IDS, { closeOnPageHide: false })
-  await alice.close({ runBeforeUnload: true })
+  await alice.close()
   await bob.waitForTimeout(3000)
   expect(await bob.evaluate(() => window.bm.rtc.conn.state)).toBe('connected')
 })
