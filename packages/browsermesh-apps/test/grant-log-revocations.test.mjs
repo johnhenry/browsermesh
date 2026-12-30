@@ -1021,7 +1021,7 @@ describe('GrantLog.mergeFrom(): part of a log', () => {
   })
 
   it('what was checked is not checked again when a transfer is sent again, and has no effect before one is complete (#692)', async () => {
-    const { alice, carol, mallory, a } = await setup()
+    const { alice, bob, carol, a } = await setup()
     const checked = new Set()
     const verify = carol.wallet.verify.bind(carol.wallet)
     carol.wallet.verify = (key, signature, data) => {
@@ -1047,10 +1047,10 @@ describe('GrantLog.mergeFrom(): part of a log', () => {
     assert.deepEqual(await send('third', 0, all.slice(0, 4)), [0, false])
     assert.deepEqual(c.effective(), logOf(carol, { founder: alice.podId }).effective())
 
-    // What was signed by one that is no admin here is not remembered.
-    const own = logOf(mallory, { founder: mallory.podId })
+    // What was signed by one that never was an admin here is not remembered.
+    const own = logOf(bob, { founder: bob.podId })
     await own.bootstrapAdmin()
-    for (const id of ['x', 'y']) assert.deepEqual(await send(id, 0, elementsOf(own), mallory), [elementsOf(own).length, null])
+    for (const id of ['x', 'y']) assert.deepEqual(await send(id, 0, elementsOf(own), bob), [elementsOf(own).length, null])
 
     assert.deepEqual(await send('third', 1, all.slice(4, 5)), [1, true])
     assert.deepEqual(await send('third', 2, all.slice(5)), [all.length - 5, true])
