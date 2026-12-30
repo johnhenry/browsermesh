@@ -260,6 +260,36 @@ describeIfReal('WebRTC renegotiation against real peers', () => {
     }
   })
 
+  it('an offer that takes over while a restart is being made, and is given up: that restart, and those after it, still work (#715, #735)', async () => {
+    const peers = pair()
+    try {
+      await connect(peers)
+      const received = collect(peers)
+      let round = 0
+      for (const [from, to] of [[peers.bob, peers.alice], [peers.alice, peers.bob]]) {
+        // `false`: the restart is still being made. `true`: its offer is there, and is lost.
+        for (const isMade of [false, true]) {
+          const cut = from.reconnect({ force: true })
+          if (isMade) await within(cut, 5000)
+          else cut.catch(() => {})
+          await within(from.createOffer(), 5000)
+          assert.equal(from.abandonOffer(), true)
+          await new Promise((r) => setTimeout(r, 100))
+          for (let i = 0; i < 2; i += 1) {
+            const offer = await within(from.reconnect({ force: true }), 5000)
+            assert.equal(offer?.type, 'offer')
+            await from.handleAnswer(await to.handleOffer(offer))
+          }
+          const back = await within(to.reconnect({ force: true }), 5000)
+          await to.handleAnswer(await from.handleOffer(back))
+          await carries(peers, received, round += 1)
+        }
+      }
+    } finally {
+      peers.alice.close(); peers.bob.close()
+    }
+  })
+
   it('reconnect() of both sides finishes when both restart at once (#650)', async () => {
     const peers = pair()
     try {
