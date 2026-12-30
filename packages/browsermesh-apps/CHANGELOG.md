@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.37.5
+
+### Patch Changes
+
+- a79b12d: WebRTC: when the WebRTC stack closes a connection by itself before it opened, as node-datachannel does now and then when the answer is applied, `connectToPeer()` makes one more attempt and no longer rejects at once. A connection that was closed on purpose, or because the peer did not prove its identity, is not tried again. (#730)
+- 79d2057: WebRTC: when a node that is connected dials the same peer again and that dial gets no answer, it can send on the connection from before again. Until now `sendTo()` threw until another dial had worked. `WebRTCPeerConnection` has a new method for this, `abandonOffer()`: it gives up the offer of `createOffer()` and puts the open connection from before back in use. `sendTo()` prefers a session with a transport to one that a failed dial left without. The fix in `apps` needs this version of `transport`. (#715)
+
 ## 0.37.4
 
 ### Patch Changes
