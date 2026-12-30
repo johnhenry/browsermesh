@@ -109,6 +109,9 @@ const STALLED_MS = 5000
  */
 const SLOWEST_REPLY_MS = 1500
 
+/** What `browsermesh-transport` says when the WebRTC stack closed a connection by itself, before it opened. */
+const CLOSED_BY_STACK = 'PeerConnection closed before the DataChannel opened'
+
 /** How long after a reply the peer is asked again: it may be loaded again since. */
 const ASK_AGAIN_MS = 2000
 
@@ -249,6 +252,9 @@ export function createWebRTCTransportFactory({
 
   /** @type {Set<string>} "remotePodId connectionId" pairs whose ICE relay is already wired */
   const wiredIce = new Set()
+
+  /** Connections that neither side closed: the WebRTC stack did, before they opened (#730). @type {WeakSet<object>} */
+  const closedByStack = new WeakSet()
   const iceKey = (remotePodId, connectionId) => `${remotePodId} ${connectionId}`
 
   function sendCandidate(remotePodId, candidate, connectionId) {
@@ -276,6 +282,7 @@ export function createWebRTCTransportFactory({
         sendCandidate(remotePodId, candidate, connectionId)
       })
       conn.onClose(() => wiredIce.delete(key))
+      conn.onError?.((error) => { if (error?.message === CLOSED_BY_STACK) closedByStack.add(conn) })
       // A connection the transport closed because the peer did not prove its identity is announced, with why.
       conn.onStateChange((state) => {
         if (state === 'closed' && conn.bindingFailure) {
@@ -575,7 +582,7 @@ export function createWebRTCTransportFactory({
       call.ended = new Promise((resolve, reject) => { call.end = reject })
       call.ended.catch(() => {}) // also when nobody waits any more
       calls.set(key, call)
-      call.transport = dialPeer(call, remotePodId, connectionId, key)
+      call.transport = dialPeer(call, remotePodId, connectionId, key, { retry: true })
       call.transport.catch(() => {}) // each caller hears of it below
     }
 
@@ -613,7 +620,7 @@ export function createWebRTCTransportFactory({
   const calls = new Map()
 
   /** One dial. It has no time limit: `call.ended` rejects when the last caller has left. */
-  async function dialPeer(call, remotePodId, connectionId, key) {
+  async function dialPeer(call, remotePodId, connectionId, key, { retry = false } = {}) {
     /** Why nothing that is sent now will ever reach the peer, if the signalling transport has given up for good. */
     const givenUp = () => { const refusal = signaling.refusal; return refusal?.final === true ? refusal : null }
     if (givenUp()) { calls.delete(key); throw givenUp() }
@@ -625,11 +632,15 @@ export function createWebRTCTransportFactory({
     // glare (see the standing offer handler), and may make this dial give way.
     let gaveWay = false
     let giveWay = () => {}
+    let onceMore = false
     /** The dial failed with `err`, or because the connection is closed. @returns {Error} What to throw. */
     const failed = (err) => {
       const error = !err?.closedEarly && conn.state === 'closed' ? closedEarly(conn) : err
       if (!error?.closedEarly) return error
       adapters.delete(conn) // it may have been made after the close, and say that it is connected
+      // The stack closed it, and nobody wanted that: one more attempt, while somebody still waits.
+      onceMore = retry && closedByStack.has(conn) && !conn.bindingFailure && calls.get(key) === call
+      if (onceMore) return error
       try { onClosedEarly?.({ remotePodId, connectionId, error }) } catch (e) { log('webrtc-negotiator:closed-early-callback-threw', { error: e?.message || String(e) }) }
       return error
     }
@@ -877,7 +888,8 @@ export function createWebRTCTransportFactory({
       // Closed since: an adapter that is made now would never hear of it.
       if (conn.state === 'closed') throw closedEarly(conn)
     } catch (err) {
-      throw failed(err)
+      const error = failed(err)
+      if (!onceMore) throw error
     } finally {
       unsubscribe()
       unsubscribeAbsent?.()
@@ -887,11 +899,15 @@ export function createWebRTCTransportFactory({
       clearTimeout(joinTimer)
       clearTimeout(askTimer)
       clearTimeout(resendTimer)
-      if (calls.get(key) === call) calls.delete(key)
+      if (!onceMore && calls.get(key) === call) calls.delete(key)
       if (dialing.get(key) === dial) dialing.delete(key)
       if (offering.get(key) === dial) offering.delete(key)
     }
 
+    if (onceMore) {
+      log('webrtc-negotiator:closed-by-the-stack', { remotePodId, connectionId })
+      return dialPeer(call, remotePodId, connectionId, key)
+    }
     return adapterFor(conn)
   }
 
