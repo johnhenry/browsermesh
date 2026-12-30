@@ -235,7 +235,11 @@ describeIfReal('CloudStorage: real WebRTC peers (Phase K capstone)', () => {
     const { MAX_LINK_MESSAGE_BYTES } = await import('../../src/internal/link-limits.mjs')
     const { DEFAULT_MAX_FRAME_BYTES } = await import('@johnhenry/browsermesh-transport')
     await nodeA.sendTo(nodeB.podId, 'x'.repeat(MAX_LINK_MESSAGE_BYTES), { channel: 'bulk' })
-    await assert.rejects(nodeA.sendTo(nodeB.podId, 'x'.repeat(MAX_LINK_MESSAGE_BYTES + 1), { channel: 'bulk' }))
+    // `sendTo()` splits what is larger (#565). This one is small when it is measured there, so all of it reaches the data channel.
+    let read = 0
+    const larger = { toJSON: () => (read++ === 0 ? 'small' : 'x'.repeat(MAX_LINK_MESSAGE_BYTES)) }
+    await assert.rejects(async () => nodeA.sendTo(nodeB.podId, larger, { channel: 'bulk' }))
+    assert.equal(read, 2)
     assert.ok(DEFAULT_MAX_FRAME_BYTES >= MAX_LINK_MESSAGE_BYTES, 'a wsh link takes as much')
   })
 

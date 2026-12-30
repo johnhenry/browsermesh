@@ -171,10 +171,10 @@ describeIfReal('values larger than one message, over a real WebRTC connection', 
     const [large, tooLarge] = ['x'.repeat(300_000), 'x'.repeat(4_500_000)]
     nodeB.registry.grantCapabilities(nodeA.podId, ['files:read'])
     const handles = [
-      apps.attachService(nodeB, undefined, apps.createMeshRpcService({ onRequest: ({ path }) => ({ body: { '/large': large, '/too-large': tooLarge }[path] ?? 'small' }) })),
+      apps.attachService(nodeB, undefined, apps.createMeshRpcService({ maxBodyBytes: 8 * 1024 * 1024, onRequest: ({ path }) => ({ body: { '/large': large, '/too-large': tooLarge }[path] ?? 'small' }) })),
       apps.attachService(nodeB, undefined, apps.createFileShareService({ fs: { list: async () => [], read: async (path) => { const data = path === 'large.txt' ? large : tooLarge; return { data, size: data.length } } } })),
     ]
-    const rpc = apps.attachService(nodeA, undefined, apps.createMeshRpcService())
+    const rpc = apps.attachService(nodeA, undefined, apps.createMeshRpcService({ maxBodyBytes: 8 * 1024 * 1024 }))
     const files = apps.attachService(nodeA, undefined, apps.createFileShareService())
     try {
       assert.equal((await rpc.api.request(nodeB.podId, { path: '/large' })).body, large)
