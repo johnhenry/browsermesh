@@ -39,12 +39,12 @@ describeIfReal('two peers that dial each other at once', () => {
     for (const n of open.splice(0)) { try { await n.shutdown() } catch { /* gone */ } try { n.meshManager.closeAll() } catch { /* gone */ } }
   })
 
-  async function pair() {
+  async function pair({ drop = () => false } = {}) {
     Object.assign(globalThis, { RTCPeerConnection: ndc.RTCPeerConnection, RTCIceCandidate: ndc.RTCIceCandidate, RTCSessionDescription: ndc.RTCSessionDescription })
     const { createMeshNode } = await import('@johnhenry/browsermesh-apps')
     const { ManualStrategy, DiscoveryRecord } = await import('@johnhenry/browsermesh-discovery')
     const bus = new Set()
-    const transport = () => { let handler = null; const rx = (m) => handler?.(m); bus.add(rx); return { send(m) { for (const fn of bus) if (fn !== rx) fn(m) }, onMessage(cb) { handler = cb } } }
+    const transport = () => { let handler = null; const rx = (m) => handler?.(m); bus.add(rx); return { send(m) { if (drop(m)) return; for (const fn of bus) if (fn !== rx) fn(m) }, onMessage(cb) { handler = cb } } }
     const discovery = { a: new ManualStrategy(), b: new ManualStrategy() }
     const nodes = {}
     for (const label of ['a', 'b']) nodes[label] = await createMeshNode({ label, discoveryStrategies: [discovery[label]], signalingTransport: transport(), iceServers: [] })
@@ -104,6 +104,43 @@ describeIfReal('two peers that dial each other at once', () => {
       await a.shutdown(); a.meshManager.closeAll()
       await b.shutdown(); b.meshManager.closeAll()
     }
+  })
+
+  it('connected, and both dial again: the connection before the new one is closed on both sides (#701)', async () => {
+    const { a, b } = await pair()
+    const made = []
+    globalThis.RTCPeerConnection = class extends ndc.RTCPeerConnection { constructor(config) { super(config); made.push(this) } }
+    await dial(a, b)
+    await waitFor(() => b.hasActiveSession(a.podId), WEBRTC_TIMEOUT_MS, 'b to have a session')
+    await Promise.all([dial(a, b), dial(b, a)])
+    await waitFor(() => made.filter((pc) => pc.connectionState === 'connected').length === 2, WEBRTC_TIMEOUT_MS, 'one open connection on each side')
+    const got = []
+    a.onIncomingData((from, data) => got.push(data))
+    b.onIncomingData((from, data) => got.push(data))
+    await waitFor(() => a.hasActiveSession(b.podId) && b.hasActiveSession(a.podId), WEBRTC_TIMEOUT_MS, 'a session on each side')
+    await a.sendTo(b.podId, JSON.stringify({ type: 'hello' }))
+    await b.sendTo(a.podId, JSON.stringify({ type: 'hello' }))
+    await waitFor(() => got.length === 2, WEBRTC_TIMEOUT_MS, 'a message each way')
+  })
+
+  it('connected, and a new dial fails: what the other side sends still arrives, and the dial after that works (#701)', async () => {
+    let lost = false
+    const { a, b } = await pair({ drop: (m) => lost && m.type === 'webrtc-offer' })
+    await dial(a, b)
+    await waitFor(() => b.hasActiveSession(a.podId), WEBRTC_TIMEOUT_MS, 'b to have a session')
+    const got = []
+    a.onIncomingData((from, data) => got.push(typeof data === 'string' ? data : data.data))
+    lost = true
+    const failed = await a.connectToPeer(b.podId, { webrtc: b.podId }, { answerTimeoutMs: 500, openTimeoutMs: 500 })
+    assert.equal(failed.transport, null)
+    await b.sendTo(a.podId, 'on the connection before')
+    await waitFor(() => got.length === 1, WEBRTC_TIMEOUT_MS, 'the message on the connection before')
+    lost = false
+    await dial(a, b)
+    // b has it open a moment after a.
+    await waitFor(() => b.sendTo(a.podId, 'on the new one').then(() => true, () => false), WEBRTC_TIMEOUT_MS, 'b to send')
+    await waitFor(() => got.length === 2, WEBRTC_TIMEOUT_MS, 'the message on the new one')
+    assert.equal(a.meshManager.connectionCount, 1)
   })
 
   it('after the connection closes, the node says the peer is not reachable, and a new dial works', async () => {
