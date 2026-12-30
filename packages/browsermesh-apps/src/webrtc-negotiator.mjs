@@ -158,7 +158,7 @@ const MAX_EARLY_FRAMES = 64
  * @param {Function} [opts.onLog]
  * @param {(remotePodId: string, adapter: import('@johnhenry/browsermesh-transport').WebRTCTransportAdapter, connectionId: string, info: { restarted: boolean }) => void} [opts.onIncomingConnection]
  *   `info.restarted` is true when a fresh offer (not a renegotiation) arrived for a connection this side still held, open or
- *   handed to the node and not closed since: the peer started over on it.
+ *   handed to the node and not closed since, and its connection took the place of that one: the peer started over on it.
  *   Called once the DataChannel for a *callee-side* (auto-answered) inbound
  *   offer actually opens, with a ready `WebRTCTransportAdapter` wrapping it.
  *   Optional: without it, inbound-only connections still come up at the
@@ -282,6 +282,9 @@ export function createWebRTCTransportFactory({
         sendCandidate(remotePodId, candidate, connectionId)
       })
       conn.onClose(() => wiredIce.delete(key))
+      // The connection of a fresh offer has taken the place of the open one: the node hears of the restart before it hears the new
+      // life. It is released where the node is told, below.
+      if (typeof onIncomingConnection === 'function') conn.onReplaced?.(() => adapters.get(conn)?.hold?.())
       conn.onError?.((error) => { if (error?.message === CLOSED_BY_STACK) closedByStack.add(conn) })
       // A connection the transport closed because the peer did not prove its identity is announced, with why.
       conn.onStateChange((state) => {
@@ -478,9 +481,11 @@ export function createWebRTCTransportFactory({
       // before it hears the new life, so what comes in is held until the node has been told (below).
       if (typeof onIncomingConnection === 'function') {
         early = await adapterFor(conn)
-        if (held) early.hold?.()
+        // While the connection is open, a transport that has `replacing` goes on with it until the new one may take its place.
+        if (held && !(conn.isOpen && 'replacing' in conn)) early.hold?.()
       }
       const answer = await conn.handleOffer(offer)
+      const replacing = answer?.renegotiation === true ? null : conn.replacing // a promise, or nothing if the new one is in use already
       answered(true) // a copy that comes later gets the same answer again
       // A renegotiation (an ICE restart) keeps the channel and everything over it: the peer did not start over.
       restarted = held && answer?.renegotiation !== true
@@ -488,14 +493,14 @@ export function createWebRTCTransportFactory({
       const send = (more) => signaling.send('webrtc-answer', fromPodId, more ? { ...answer, ...more } : answer, connectionId)
       send()
       log('webrtc-negotiator:answered', { from: fromPodId, connectionId })
-      if (!conn.isOpen && answer?.renegotiation !== true) {
+      if ((replacing || !conn.isOpen) && answer?.renegotiation !== true) {
         const knows = Number(offer.glare) >= 2 && typeof answer?.answers === 'string'
         const last = {
           from: fromPodId, id: offerId(offer.sdp), knows, replies: knows && Number(offer.glare) >= 3, candidates: turn.candidates, told: () => {},
           again: (more) => { try { send(more) } catch { return /* the signalling transport is down */ } for (const c of turn.candidates) sendCandidate(fromPodId, c, connectionId) },
         }
         lastAnswered.set(key, last)
-        waitForOpen(conn, defaultOpenTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS).catch(() => {}).then(() => { if (lastAnswered.get(key) === last) lastAnswered.delete(key) })
+        Promise.resolve(replacing).then((taken) => (taken === false ? null : waitForOpen(conn, defaultOpenTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS))).catch(() => {}).then(() => { if (lastAnswered.get(key) === last) lastAnswered.delete(key) })
       }
 
       // Hand the callee side a ready transport adapter too, once its
@@ -503,6 +508,8 @@ export function createWebRTCTransportFactory({
       // give it the same PeerNode-level session bookkeeping the caller
       // side gets from connectToPeer() -- see PeerNode.adoptIncomingSession().
       if (typeof onIncomingConnection === 'function') {
+        // The offer may be of anybody who can write to the signalling. If its connection comes to nothing, the peer did not start over.
+        if (replacing && !(await replacing)) throw Object.assign(new Error('The new connection did not take the place of the open one'), { superseded: true })
         await waitForOpen(conn, defaultOpenTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS)
         if (conn.state === 'closed') throw closedEarly(conn)
         const adapter = await adapterFor(conn)

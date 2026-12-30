@@ -1025,11 +1025,11 @@ describe('identity binding: a connection that changes', () => {
       const via = older ? dropSignature : (d) => d
       const answer = await p.b.handleOffer(via(await again.createOffer()))
       assert.equal(answer.renegotiation, undefined)
-      assert.equal(p.b.bound, false, 'nothing is proven of the new connection yet')
-      assert.throws(() => p.b.send({ early: true }), /not verified/)
+      assert.deepEqual([p.b.bound, p.b.isOpen], [true, true], 'the one before counts until the new one has proven the same identity')
+      assert.ok(p.b.replacing)
       await again.handleAnswer(via(answer))
-      await until(() => again.isOpen && p.b.isOpen)
-      assert.deepEqual([again.bound, p.b.bound], [true, true])
+      await until(() => again.isOpen && !p.b.replacing)
+      assert.deepEqual([again.bound, p.b.bound, p.b.isOpen], [true, true, true])
       again.send({ hello: 'again' })
       await turns()
       assert.deepEqual(p.events.msgB, [{ hello: 'again' }])
@@ -1174,7 +1174,7 @@ describe('identity binding: a connection that changes', () => {
     })
   }
 
-  it('requirePeerBinding: false: what replaces a proven connection has to be proven too', async () => {
+  it('requirePeerBinding: false: what proves nothing does not replace a connection that is open', async () => {
     const p = await boundPair({ older: true, opts: { requirePeerBinding: false, bindingTimeoutMs: 100 } })
     await until(() => p.a.bound && p.b.bound) // 'connected' does not wait for the proof with this option
     const x = await another()
@@ -1182,10 +1182,9 @@ describe('identity binding: a connection that changes', () => {
     await turns()
     x.channel.send(JSON.stringify({ from: 'another' }))
     await turns()
-    assert.deepEqual([p.b.bound, p.b.isOpen, p.events.msgB], [false, false, []])
-    assert.throws(() => p.b.send({ to: 'another' }), /not verified/)
-    await until(() => p.b.state === 'closed')
-    assert.equal(p.b.bindingFailure, 'timeout')
-    p.a.close()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.deepEqual([p.b.bound, p.b.isOpen, p.b.bindingFailure, p.events.msgB], [true, true, null, []])
+    await carries(p)
+    p.a.close(); p.b.close()
   })
 })

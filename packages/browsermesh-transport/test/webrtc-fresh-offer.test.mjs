@@ -1,0 +1,399 @@
+// Run with: node --import ./test/_setup-globals.mjs --test test/webrtc-fresh-offer.test.mjs
+//
+// A fresh offer that comes for a connection that is open. Anybody who can write to the signalling may have made it, so the open
+// connection goes on until the new one has proven the identity of the peer or, without an identity, until the open one is dead.
+//
+// No real RTCPeerConnection: `PC` below pairs two of them when each has the description of the other.
+import { afterEach, describe, it, mock } from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { PodIdentity } from '@johnhenry/browsermesh-primitives'
+
+const pcs = []
+const soon = (run) => setImmediate(run)
+
+class Channel {
+  readyState = 'connecting'
+  constructor(pc, label) { Object.assign(this, { pc, label }) }
+  get other() { return this.pc.partner?.channels.find((c) => c.label === this.label) }
+  send(data) {
+    if (this.readyState !== 'open') throw new Error('not open')
+    soon(() => { if (this.other?.readyState === 'open') this.other.onmessage?.({ data }) })
+  }
+  close() {
+    if (this.readyState === 'closed') return
+    this.readyState = 'closed'
+    const { other } = this
+    if (other && !this.pc.silent) soon(() => { if (other.readyState !== 'closed') { other.readyState = 'closed'; other.onclose?.() } })
+  }
+}
+
+class PC {
+  connectionState = 'new'
+  signalingState = 'stable'
+  localDescription = null
+  remoteDescription = null
+  channels = []
+  candidates = []
+  constructor() {
+    this.id = pcs.push(this)
+    this.cert = new Uint8Array(40).fill(this.id)
+  }
+  createDataChannel(label) { const c = new Channel(this, label); this.channels.push(c); return c }
+  #describe(type) {
+    const fingerprint = createHash('sha256').update(this.cert).digest('hex').toUpperCase().match(/../g).join(':')
+    return { type, sdp: `v=0\r\no=- ${1000 + this.id} 1 IN IP4 0.0.0.0\r\na=ice-ufrag:u${this.id}\r\na=fingerprint:sha-256 ${fingerprint}\r\n` }
+  }
+  async createOffer() { return this.#describe('offer') }
+  async createAnswer() { return this.#describe('answer') }
+  async setLocalDescription(d) {
+    this.localDescription = d
+    this.signalingState = d.type === 'offer' ? 'have-local-offer' : 'stable'
+    soon(() => this.onicecandidate?.({ candidate: { candidate: `candidate:1 ufrag u${this.id}`, sdpMid: '0' } }))
+  }
+  async setRemoteDescription(d) {
+    this.remoteDescription = d
+    this.signalingState = d.type === 'offer' ? 'have-remote-offer' : 'stable'
+    if (d.type === 'answer') this.#pair()
+  }
+  async addIceCandidate(c) { this.candidates.push(c.candidate) }
+  #pair() {
+    const of = (d) => /ufrag:u(\d+)/.exec(d?.sdp ?? '')?.[1]
+    const other = pcs[of(this.remoteDescription) - 1]
+    if (!other || Number(of(other.remoteDescription)) !== this.id || other.connectionState !== 'new') return
+    this.partner = other
+    other.partner = this
+    soon(() => {
+      for (const { label } of this.channels) other.ondatachannel?.({ channel: other.createDataChannel(label) })
+      for (const pc of [this, other]) pc.become('connected')
+      for (const c of [...this.channels, ...other.channels]) c.readyState = 'open'
+      for (const c of [...this.channels, ...other.channels]) c.onopen?.()
+    })
+  }
+  become(state) { if (this.connectionState === 'closed') return; this.connectionState = state; this.onconnectionstatechange?.() }
+  close() { for (const c of this.channels) c.close(); this.connectionState = 'closed' }
+  async getStats() { return new Map() }
+}
+globalThis.RTCPeerConnection = PC
+
+const { WebRTCPeerConnection } = await import('../src/webrtc.mjs')
+
+afterEach(() => mock.timers.reset())
+
+const turns = async (n = 60) => { for (let i = 0; i < n; i += 1) await new Promise((r) => setImmediate(r)) }
+const until = async (check, what) => {
+  for (const end = performance.now() + 2000; performance.now() < end;) { if (check()) return; await new Promise((r) => setImmediate(r)) }
+  assert.fail(`never: ${what ?? check}`)
+}
+const plain = ({ type, sdp }) => ({ type, sdp }) // what a release before signed descriptions sends
+
+/**
+ * Two connected pods. `modes`:
+ * - `signed`: this release, with an identity
+ * - `older`: the peer never signed a description, and proves its identity on the connection
+ * - `unproven`: the peer cannot prove anything, and is accepted (`requirePeerBinding: false`)
+ * - `off`: no identity on either side
+ */
+async function connected(mode, { ids, ...opts } = {}) {
+  const [ida, idb] = ids ?? [await PodIdentity.generate(), await PodIdentity.generate()]
+  const via = mode === 'signed' ? (d) => d : plain
+  const make = (me, other, withIdentity) => new WebRTCPeerConnection({
+    localPodId: me.podId, remotePodId: other.podId, iceServers: [{ urls: 'stun:none' }],
+    ...(withIdentity ? { identity: me, requirePeerBinding: mode !== 'unproven' } : {}), ...opts,
+  })
+  const makeA = () => watch(make(ida, idb, mode === 'signed' || mode === 'older'))
+  const a = makeA()
+  const b = watch(make(idb, ida, mode !== 'off'))
+  a.onIceCandidate((c) => { try { b.addIceCandidate(c) } catch { /* no offer yet */ } })
+  const link = async (from) => {
+    const offer = via(await from.createOffer())
+    const answer = await b.handleOffer(offer)
+    await from.handleAnswer(via(answer))
+    return offer
+  }
+  const offer = await link(a)
+  await until(() => a.isOpen && b.isOpen, 'connected')
+  await turns()
+  return { a, b, ida, idb, makeA, link, via, offer }
+}
+
+function watch(conn) {
+  conn.got = []
+  conn.states = []
+  conn.closes = 0
+  conn.errors = []
+  conn.onMessage((m) => conn.got.push(m))
+  conn.onStateChange((s) => conn.states.push(s))
+  conn.onClose(() => { conn.closes += 1 })
+  conn.onError((e) => conn.errors.push(e.message))
+  return conn
+}
+
+/** Both ways, on the connection of `a` and `b`. */
+async function carries(a, b, what = 'still') {
+  a.got.length = b.got.length = 0
+  a.send({ [what]: 'to b' })
+  b.send({ [what]: 'to a' })
+  await turns()
+  assert.deepEqual([a.got, b.got], [[{ [what]: 'to a' }], [{ [what]: 'to b' }]])
+}
+
+/** An offer of somebody who is not the peer, with what is needed to go on connecting. */
+async function stranger() {
+  const pc = new PC()
+  const channel = pc.createDataChannel('mesh')
+  const offer = await pc.createOffer()
+  await pc.setLocalDescription(offer)
+  return { pc, channel, offer: plain(offer), take: (answer) => pc.setRemoteDescription(plain(answer)) }
+}
+
+const MODES = ['older', 'unproven', 'off']
+
+describe('a fresh offer that the peer did not make, for an open connection', () => {
+  for (const mode of MODES) {
+    it(`${mode}: an offer that nobody goes on with does not end it`, async () => {
+      const { a, b } = await connected(mode)
+      const before = [...b.states]
+      await b.handleOffer((await stranger()).offer)
+      assert.deepEqual([b.isOpen, a.isOpen], [true, true])
+      await carries(a, b)
+      assert.deepEqual([b.states, b.closes, a.closes], [before, 0, 0])
+      a.close(); b.close()
+    })
+
+    it(`${mode}: nor does one whose maker connects, and nothing of it is delivered`, async () => {
+      const { a, b } = await connected(mode, { bindingTimeoutMs: 50 })
+      const x = await stranger()
+      await x.take(await b.handleOffer(x.offer))
+      await until(() => x.channel.readyState === 'open', 'the stranger is connected')
+      x.channel.send('{"from":"a stranger"}')
+      await turns()
+      await carries(a, b)
+      await new Promise((r) => setTimeout(r, 80))
+      await carries(a, b, 'later')
+      assert.deepEqual([a.closes, b.closes], [0, 0])
+      if (mode === 'older') assert.equal(b.bound, true)
+      a.close(); b.close()
+    })
+  }
+
+  it('signed: an old offer of the peer that somebody sends again does not end it', async () => {
+    const first = await connected('signed')
+    const old = first.offer // the signature on it is good for ever
+    first.a.close()
+    await until(() => first.b.state === 'closed', 'closed')
+    const { a, b } = await connected('signed', { ids: [first.ida, first.idb] })
+    await b.handleOffer(old)
+    await carries(a, b)
+    a.close(); b.close()
+  })
+
+  it('while this side makes an offer of its own, the open connection is in use again after it', async () => {
+    const { a, b } = await connected('older', { bindingTimeoutMs: 50 })
+    await b.createOffer()
+    const x = await stranger()
+    await x.take(await b.handleOffer(x.offer))
+    await new Promise((r) => setTimeout(r, 80))
+    await until(() => b.isOpen, 'in use again')
+    await carries(a, b)
+    a.close(); b.close()
+  })
+})
+
+describe('a peer that starts over, on a connection that is open here', () => {
+  for (const mode of ['signed', ...MODES]) {
+    it(`${mode}: is connected again when the connection before it closes, and no close is reported`, async () => {
+      const { a, b, makeA, via } = await connected(mode)
+      const again = makeA()
+      const answer = await b.handleOffer(via(await again.createOffer()))
+      a.close()
+      await again.handleAnswer(via(answer))
+      await until(() => again.isOpen && b.isOpen, 'connected again')
+      await turns()
+      await carries(again, b)
+      assert.equal(b.closes, 0)
+      assert.deepEqual(b.states, ['connecting', 'connected', 'connecting', 'connected'])
+      assert.deepEqual(b.errors, [])
+      again.close(); b.close()
+    })
+
+    it(`${mode}: the same if the connection before it closes while the offer is answered`, async () => {
+      for (const wait of [0, 1, 2, 3, 5]) {
+        const { a, b, makeA, via } = await connected(mode)
+        const again = makeA()
+        const offer = via(await again.createOffer())
+        const answering = b.handleOffer(offer)
+        await until(() => b.replacing, 'the signature is checked') // a close before that is one, as without any offer
+        await turns(wait)
+        a.close()
+        await turns(wait)
+        await again.handleAnswer(via(await answering))
+        await until(() => again.isOpen && b.isOpen, `connected again, ${wait}`)
+        await turns()
+        await carries(again, b)
+        assert.equal(b.closes, 0)
+        again.close(); b.close()
+      }
+    })
+  }
+
+  for (const mode of ['signed', 'older']) {
+    it(`${mode}: takes over at once when it has proven its identity, though the one before looks alive`, async () => {
+      const { a, b, makeA, link } = await connected(mode)
+      const [oldPc] = pcs.slice(-2)
+      oldPc.silent = true
+      const again = makeA()
+      const replaced = []
+      b.onReplaced(() => replaced.push([b.got.length, b.isOpen]))
+      const linking = link(again)
+      again.onStateChange((s) => { if (s === 'connected') again.send({ first: 1 }) })
+      await linking
+      const done = b.replacing
+      assert.ok(done instanceof Promise)
+      b.send({ to: 'the one before' })
+      assert.equal(await done, true)
+      await until(() => again.isOpen, 'connected again')
+      await turns()
+      assert.deepEqual(b.got, [{ first: 1 }])
+      assert.deepEqual(replaced, [[0, false]], 'told before anything of it is delivered')
+      assert.equal(b.replacing, null)
+      await carries(again, b)
+      assert.equal(b.closes, 0)
+      a.close(); again.close(); b.close()
+    })
+  }
+
+  for (const mode of ['unproven', 'off']) {
+    it(`${mode}: takes over when the one before is dead, and what it sent meanwhile is delivered then, in order`, async () => {
+      for (const end of ['failed', 'disconnected']) {
+        const { b, makeA, link } = await connected(mode, { disconnectedGraceMs: 30 })
+        const mine = pcs.at(-1) // of b, which answered
+        const again = makeA()
+        await link(again)
+        await until(() => again.isOpen, 'connected at the other end')
+        for (let i = 0; i < 5; i += 1) again.send({ i })
+        await turns()
+        assert.deepEqual([b.got, b.isOpen], [[], true])
+        mine.become(end)
+        if (end === 'disconnected') {
+          await turns(5)
+          assert.deepEqual(b.got, [], 'it may come back')
+        }
+        await until(() => b.got.length === 5, 'delivered')
+        assert.deepEqual(b.got.map((m) => m.i), [0, 1, 2, 3, 4])
+        assert.deepEqual([b.isOpen, b.closes, b.errors], [true, 0, []])
+        await carries(again, b)
+        again.close(); b.close()
+      }
+    })
+
+    it(`${mode}: one that goes over by itself (a new offer on an open connection) is followed`, async () => {
+      const { a, b, link } = await connected(mode)
+      await link(a)
+      await until(() => a.isOpen, 'open here')
+      await turns()
+      await carries(a, b)
+      assert.deepEqual([a.closes, b.closes], [0, 0])
+      a.close(); b.close()
+    })
+  }
+
+  it('off: too much on a connection that waits ends that one only', async () => {
+    const { a, b, makeA, link } = await connected('off')
+    const again = makeA()
+    await link(again)
+    await until(() => again.isOpen, 'connected at the other end')
+    const done = b.replacing
+    for (let i = 0; i < 1001; i += 1) again.send({ i })
+    assert.equal(await done, false)
+    await turns()
+    assert.equal(again.state, 'closed')
+    await carries(a, b)
+    a.close(); b.close()
+  })
+
+  it('off: one that waits is given up after 30 s', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    const { a, b, makeA, link } = await connected('off')
+    const again = makeA()
+    await link(again)
+    await until(() => again.isOpen, 'connected at the other end')
+    mock.timers.tick(29_000)
+    await turns()
+    assert.notEqual(b.replacing, null)
+    mock.timers.tick(1000)
+    await turns()
+    assert.equal(b.replacing, null)
+    assert.equal(again.state, 'closed')
+    await carries(a, b)
+    a.close(); b.close()
+  })
+
+  it('closing the connection closes both', async () => {
+    const { b, makeA, link } = await connected('off')
+    const again = makeA()
+    await link(again)
+    await until(() => again.isOpen, 'connected at the other end')
+    const done = b.replacing
+    b.close()
+    assert.equal(await done, false)
+    await turns()
+    assert.deepEqual([again.state, b.state, b.closes], ['closed', 'closed', 1])
+  })
+
+  it('of two fresh offers the later one counts, and the open connection stays', async () => {
+    const { a, b, makeA, link } = await connected('older')
+    const first = b.handleOffer((await stranger()).offer)
+    first.catch(() => {})
+    const again = makeA()
+    await link(again)
+    await until(() => again.isOpen && b.isOpen, 'connected again')
+    await turns()
+    await carries(again, b)
+    assert.equal(a.state, 'closed')
+    again.close(); b.close()
+  })
+
+  it('an own offer that is out is not given up for a connection that waits, and is given back if it comes to nothing', async () => {
+    const { b, makeA, link } = await connected('off')
+    const again = makeA()
+    await link(again)
+    await until(() => again.isOpen, 'connected at the other end')
+    pcs.at(-3).become('failed') // of b, the open one
+    await turns()
+    await carries(again, b)
+    // The same with an own offer out.
+    const third = makeA()
+    await link(third)
+    await until(() => third.isOpen, 'connected at the other end')
+    const open = pcs.at(-3)
+    await b.createOffer()
+    open.become('failed')
+    await turns()
+    assert.equal(b.isOpen, false)
+    assert.equal(b.abandonOffer(), true)
+    await carries(third, b)
+    third.close(); again.close(); b.close()
+  })
+
+  it('the candidates of each connection reach that one, also when they come before the offer is answered', async () => {
+    const { a, b, makeA, via } = await connected('older')
+    const [, open] = pcs.slice(-2)
+    const again = makeA()
+    const theirs = `ufrag u${pcs.length + 1}`
+    const offer = via(await again.createOffer())
+    b.addIceCandidate({ candidate: `candidate:0 ${theirs}` })
+    const answering = b.handleOffer(offer)
+    b.addIceCandidate({ candidate: `candidate:1 ${theirs}` })
+    const answer = await answering
+    const next = pcs.at(-1)
+    b.addIceCandidate({ candidate: `candidate:2 ${theirs}` })
+    b.addIceCandidate({ candidate: `candidate:3 ufrag u${pcs.indexOf(open)}` })
+    await turns(5)
+    assert.deepEqual(next.candidates.filter((c) => !c.startsWith('candidate:1 ufrag') || c.endsWith(theirs)).map((c) => c.split(' ')[0]).sort(), ['candidate:0', 'candidate:1', 'candidate:2'])
+    assert.equal(open.candidates.some((c) => c.startsWith('candidate:3')), true)
+    await again.handleAnswer(via(answer))
+    await until(() => again.isOpen && b.isOpen)
+    a.close(); again.close(); b.close()
+  })
+})

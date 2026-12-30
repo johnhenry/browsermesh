@@ -359,7 +359,10 @@ the link is up) and needs no change; two older peers behave as they did.
 starts over on a connection this side still holds is wired in once: the
 negotiator keeps one transport adapter per connection and `PeerNode` one session
 per transport object (before, each start added a session and every inbound
-message was delivered once per session). When a transport that is finished
+message was delivered once per session). The connection before goes on until the
+new one may take its place ([a fresh offer on an open
+connection](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-transport/README.md#a-fresh-offer-on-an-open-connection)),
+and only then the node hears of the restart. When a transport that is finished
 (`state === 'closed'`) reports its close, its session is no longer active
 (`hasActiveSession`, `sendTo`), and `createMeshChannelService()` closes the link
 to that peer (`transport-closed`) unless the peer has another active session. A

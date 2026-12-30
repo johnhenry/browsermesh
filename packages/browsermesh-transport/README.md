@@ -213,10 +213,37 @@ key, which must hash to `remotePodId`, the pod id claimed in signalling.
   names others is refused: `handleOffer()` / `handleAnswer()` throw,
   `descriptionFailure` is `other-certificate`, and the connection goes on as
   it was. A peer with a new certificate (a page that was loaded again) sends a
-  fresh offer; `bound` is then `false` until it has proven its key again.
+  fresh offer, see below.
 - Nothing changes without `identity`. An older peer that receives the proof
   frame sees one extra JSON message of type `mesh:bind` on the control channel.
   `createMeshNode()` does not enable this yet.
+
+### A fresh offer on an open connection
+
+A page that was loaded again sends a fresh offer, for which a new connection is
+made. An offer comes through signalling, and a signature on it does not say
+when it was made. So the open connection goes on while the new one is made, and
+`isOpen`, `send()`, `state` and `bound` are about the open one, until
+
+- the new one has proven the key of the peer (with an `identity`), or
+- the new one is open and the one before is dead: its channel is closed, or its
+  state is `failed`, or `disconnected` for longer than `disconnectedGraceMs`.
+  This is for a peer that proves nothing (no `identity`, or
+  `requirePeerBinding: false` and an older peer).
+
+If the open one closes first, the instance goes on with the new one and
+reports no close. A peer that proves nothing and went away without a word (a
+crash, a lost network) is therefore back only once this side has noticed that,
+about 10 s in Chromium (5 s until `disconnected`, and `disconnectedGraceMs`);
+one that proves its key is back at once.
+
+What comes on the new connection before is held (1000 messages, 4 MiB) and
+delivered then, in order. A new connection that has not taken over after 30 s,
+or fails, or fails the proof, is given up, and the open one is not touched.
+`replacing` is a promise for how that ends (`true`: taken over), or `null`.
+`onReplaced(cb)` says that it has happened, before anything of the new one is
+delivered; `onStateChange()` reports `connecting` and `connected` then, as for
+every new connection.
 
 ### Signed session descriptions, verified before they are applied
 
