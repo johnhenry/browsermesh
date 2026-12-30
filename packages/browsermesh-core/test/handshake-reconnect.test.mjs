@@ -35,7 +35,7 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
     type = 'webrtc'
     state = 'disconnected'
     #close = []
-    constructor(me, other) { this.me = me; this.other = other; pods[me].made.push(this) }
+    constructor(me, other, signaler) { this.me = me; this.other = other; this.signaler = signaler; pods[me].made.push(this) }
     on(event, cb) { assert.equal(event, 'close'); this.#close.push(cb) }
     #handshake(run) {
       this.state = 'connecting'
@@ -71,7 +71,7 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
         }
         pods[this.me].on.answer.add(onAnswer)
         const timer = this.timer = setTimeout(() => { this.abort(new Error('WebRTC answer timeout')); this.close() }, 30_000)
-        deliver(this.me, this.other, 'offer', { offer })
+        this.signaler.sendOffer(this.other, offer)
       })
     }
     handleOffer(offer) {
@@ -93,9 +93,9 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
   const pod = (me) => {
     pods[me] = { on: { offer: new Set(), answer: new Set(), ask: new Set(), failed: new Set(), absent: new Set(), registered: new Set() }, made: [] }
     const on = (kind) => (cb) => { pods[me].on[kind].add(cb); return () => pods[me].on[kind].delete(cb) }
-    const signalingClient = { connected: true, onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to) => deliver(me, to, 'ask', {}), onPeerAbsent: on('absent'), onPeerRegistered: on('registered'), onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => deliver(me, to, 'failed', { iceUfrag }) }
+    const signalingClient = { connected: true, sendOffer: (to, offer) => deliver(me, to, 'offer', { offer }), onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to, fields) => deliver(me, to, 'ask', { ...fields }), onPeerAbsent: on('absent'), onPeerRegistered: on('registered'), onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => deliver(me, to, 'failed', { iceUfrag }) }
     const transportFactory = {
-      async negotiate(_me, other) { return new Transport(me, other) },
+      async negotiate(_me, other, signaler) { return new Transport(me, other, signaler) },
       async create(_type, { remotePodId }) { return new Transport(me, remotePodId) },
     }
     const coord = new HandshakeCoordinator({ localPodId: me, signalingClient, transportFactory, _random: random })
@@ -113,7 +113,7 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
   }
   /** What the signalling server says to `me` about the other pod. */
   const say = (me, what) => { for (const cb of [...pods[me].on[what]]) cb(me === LO ? HI : LO) }
-  return { lo: pod(LO), hi: pod(HI), sent, deliver, say }
+  return { lo: pod(LO), hi: pod(HI), sent, deliver, say, reload: pod }
 }
 
 const offerTo = (w, id, extra) => w.deliver(LO, HI, 'offer', { offer: { type: 'offer', sdp: sdpOf(id) }, ...extra })
@@ -1383,5 +1383,164 @@ describe('HandshakeCoordinator: the server says that the peer was away and has r
     assert.equal(count(w, 'ask'), 0)
     isUp(w, o)
     isUp(w, theirs)
+  })
+})
+
+describe('HandshakeCoordinator: a connected peer was away and is back (#562)', () => {
+  const count = (w, kind) => w.sent.filter((m) => m.kind === kind).length
+  const outcome = (dial) => { const o = {}; dial.then((session) => { o.session = session }, (error) => { o.error = error }); return o }
+  const run = async (ms) => { for (let i = 0; i < ms; i += 100) { mock.timers.tick(100); await flush() } }
+  const other = { lo: HI, hi: LO }
+  const id = { lo: LO, hi: HI }
+  const back = (w, me) => { w.say(id[me], 'absent'); w.say(id[me], 'registered') }
+  /** Both are connected. With `reload`, the page of the peer of `stays` is replaced by one that knows nothing, without a close. */
+  const connected = async (stays, { reload = true, ...options } = {}) => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+    const w = world(options)
+    const first = await w[stays].coord.connectToPeer(other[stays])
+    const peer = stays === 'lo' ? 'hi' : 'lo'
+    if (reload) w[peer] = w.reload(id[peer])
+    return { w, first, peer }
+  }
+
+  for (const stays of ['lo', 'hi']) {
+    it(`${stays} dials the new page: it gets a new connection at once, and the old one is not closed`, async () => {
+      const { w, first } = await connected(stays)
+      assert.equal(await w[stays].coord.connectToPeer(other[stays]), first, 'not before the server says so')
+      back(w, stays)
+      const dials = [outcome(w[stays].coord.connectToPeer(other[stays])), outcome(w[stays].coord.connectToPeer(other[stays]))]
+      await run(300)
+      const { session } = dials[0]
+      assert.notEqual(session?.transport, first.transport)
+      assert.equal(session.transport.state, 'connected')
+      assert.equal(session.previous, first.transport)
+      assert.equal(first.transport.state, 'connected')
+      assert.equal(dials[1].session, session)
+      assert.equal(w[stays].connected.length, 2, 'announced, so that the application can check who it is')
+      await first.transport.close()
+      assert.equal(await w[stays].coord.connectToPeer(other[stays]), session)
+    })
+
+    it(`the new page dials ${stays}: it connects at once, and the old connection of ${stays} is not closed`, async () => {
+      const { w, first, peer } = await connected(stays)
+      back(w, stays)
+      const o = outcome(w[peer].coord.connectToPeer(id[stays]))
+      await run(300)
+      assert.equal(o.session?.transport.state, 'connected')
+      assert.equal(first.transport.state, 'connected')
+      const now = await w[stays].coord.connectToPeer(other[stays])
+      assert.notEqual(now.transport, first.transport)
+      assert.equal(now.transport.state, 'connected')
+    })
+
+    it(`${stays} dials, and the peer has only lost its signalling: 3 s once, then the connection that was there`, async () => {
+      const { w, first, peer } = await connected(stays, { reload: false })
+      const seen = () => [w.lo.accepted.length + w.hi.accepted.length, w[peer].connected.length]
+      const before = seen()
+      back(w, stays)
+      const o = outcome(w[stays].coord.connectToPeer(other[stays]))
+      await run(2900)
+      assert.equal(o.session, undefined)
+      await run(200)
+      assert.equal(o.session, first)
+      assert.equal(first.transport.state, 'connected')
+      assert.deepEqual(seen(), before, 'the peer is not asked again')
+      const next = outcome(w[stays].coord.connectToPeer(other[stays]))
+      await flush()
+      assert.equal(next.session, first, 'no second wait')
+      await run(60_000)
+      const later = outcome(w[stays].coord.connectToPeer(other[stays]))
+      await flush()
+      assert.equal(later.session, first)
+      assert.equal(first.transport.state, 'connected')
+    })
+
+    it(`the same when both sides hear it, as after a restart of the server, and both dial (${stays} first)`, async () => {
+      const { w, first, peer } = await connected(stays, { reload: false })
+      back(w, 'lo'); back(w, 'hi')
+      const dials = [outcome(w[stays].coord.connectToPeer(other[stays])), outcome(w[peer].coord.connectToPeer(id[stays]))]
+      await run(3200)
+      assert.equal(dials[0].session, first)
+      assert.equal(dials[1].session?.transport, w[peer].made[0])
+      assert.deepEqual([w.lo.connected.length, w.hi.connected.length], [1, 1])
+    })
+
+    it(`${stays} dials with less time than the look takes, or without signalling: the connection that was there`, async () => {
+      const { w, first } = await connected(stays, { drop: (kind, n) => n > 1 })
+      back(w, stays)
+      const o = outcome(w[stays].coord.connectToPeer(other[stays], { timeout: 1000 }))
+      await run(1100)
+      assert.equal(o.session, first)
+    })
+  }
+
+  it('offers under the id of a connected pod that did not leave change nothing, however many come', async () => {
+    const { w, first } = await connected('hi', { reload: false })
+    for (let i = 0; i < 20; i++) offerTo(w, `stranger${i}`)
+    await run(5000)
+    assert.equal(first.transport.state, 'connected')
+    assert.equal(w.hi.made.length, 1)
+    assert.equal(await w.hi.coord.connectToPeer(LO), first)
+  })
+
+  it('nor do they end the connection of a pod that left and came back', async () => {
+    const { w, first } = await connected('hi', { reload: false })
+    back(w, 'hi')
+    for (let i = 0; i < 20; i++) { offerTo(w, `stranger${i}`); await run(300) }
+    assert.equal(first.transport.state, 'connected')
+    await run(60_000)
+    assert.equal(first.transport.state, 'connected')
+    assert.equal(w.hi.connected.length, 1)
+    const o = outcome(w.hi.coord.connectToPeer(LO))
+    await run(3100)
+    assert.equal(o.session, first)
+    assert.equal(w.hi.live().length, 1)
+  })
+
+  it('the application refuses the new page: the dial gets the connection that was there', async () => {
+    const { w, first } = await connected('lo')
+    w.hi.refuse = () => true
+    back(w, 'lo')
+    const o = outcome(w.lo.coord.connectToPeer(HI))
+    await run(3200)
+    assert.equal(o.session, first)
+  })
+
+  it('the old connection ends while the dial looks: the dial goes on, and connects when the page answers', async () => {
+    const { w, first } = await connected('lo', { drop: (kind, n) => kind === 'offer' && n === 2 })
+    back(w, 'lo')
+    const o = outcome(w.lo.coord.connectToPeer(HI))
+    await run(500)
+    await first.transport.gone()
+    await run(3000)
+    assert.equal(o.session, undefined)
+    back(w, 'lo')
+    await run(300)
+    assert.notEqual(o.session?.transport, first.transport)
+    assert.equal(o.session?.transport.state, 'connected')
+  })
+
+  it('a peer that comes back a second time is looked at again', async () => {
+    const { w, first } = await connected('lo', { reload: false })
+    back(w, 'lo')
+    const o = outcome(w.lo.coord.connectToPeer(HI))
+    await run(3200)
+    assert.equal(o.session, first)
+    w.hi = w.reload(HI)
+    back(w, 'lo')
+    const next = outcome(w.lo.coord.connectToPeer(HI))
+    await run(600)
+    assert.notEqual(next.session?.transport, first.transport)
+    assert.equal(next.session?.transport.state, 'connected')
+  })
+
+  it('an offer names the connection that is still open, and only then', async () => {
+    const { w } = await connected('lo')
+    back(w, 'lo')
+    outcome(w.lo.coord.connectToPeer(HI))
+    await run(300)
+    const offers = w.sent.filter((m) => m.kind === 'offer').map((m) => m.data.offer.keeps)
+    assert.deepEqual(offers, [undefined, 'u1'])
+    assert.equal(count(w, 'ask'), 0)
   })
 })

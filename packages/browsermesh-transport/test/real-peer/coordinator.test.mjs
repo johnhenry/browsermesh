@@ -44,10 +44,11 @@ function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1, described,
     const plain = ({ type, sdp }) => ({ type, sdp })
     const signalingClient = {
       onOffer: on('offer'), onAnswer: on('answer'), onIceCandidate: on('ice'), onRequestOffer: on('ask'),
-      sendOffer: (to, offer) => send(to, 'offer', { offer: plain(offer) }),
+      sendOffer: (to, offer) => send(to, 'offer', { offer: { ...plain(offer), ...(offer.keeps && { keeps: offer.keeps }) } }),
       sendAnswer: (to, answer) => send(to, 'answer', { answer: { ...plain(answer), ...(names && { answers: answer.answers }) } }),
       sendIceCandidate: (to, c) => send(to, 'ice', { candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex } }),
-      requestOffer: (to) => send(to, 'ask', {}),
+      requestOffer: (to, fields) => send(to, 'ask', { ...fields }),
+      onPeerAbsent: on('absent'), onPeerRegistered: on('registered'),
       onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => send(to, 'failed', { iceUfrag }),
     }
     // Every peer connection that is made, to count those that are open.
@@ -71,6 +72,15 @@ function pair({ route = (_kind, _n, deliver) => deliver(), delay = 1, described,
   }
   return {
     lo: pod(LO), hi: pod(HI),
+    /** The page of a pod is loaded again: the one before is not heard of any more, and has closed nothing. The server tells the other side. */
+    reload(name) {
+      const [me, other] = name === 'lo' ? [LO, HI] : [HI, LO]
+      listeners[me] = {}
+      this[name] = pod(me)
+      for (const kind of ['absent', 'registered']) for (const cb of [...(listeners[other][kind] ?? [])]) cb(me)
+    },
+    /** What the server says to one side about the other. */
+    says: (to, what) => { const [me, other] = to === 'lo' ? [LO, HI] : [HI, LO]; for (const cb of [...listeners[me][what]]) cb(other) },
     answered: () => counts.answer > 0,
     toLo: (kind, data) => setTimeout(() => { for (const cb of [...listeners[LO][kind]]) cb(structuredClone(data), HI) }, delay + 1),
   }
@@ -125,6 +135,34 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
         await waitFor(() => p.hi.open() === 1 && p.lo.open() === 1, 'the first connection to be let go')
       })
     }
+  }
+
+  for (const [stays, returns] of [['lo', 'hi'], ['hi', 'lo']]) {
+    for (const dialler of [stays, returns]) {
+      it(`${returns} was connected and is loaded again: a dial from ${dialler} connects within 2 s, and the connection before is still there (#562)`, async () => {
+        const p = pair()
+        const id = { lo: LO, hi: HI }
+        const first = await p[stays].coord.connectToPeer(id[returns])
+        await talk(p)
+        p.reload(returns)
+        const { transport } = await p[dialler].coord.connectToPeer(id[dialler === 'lo' ? 'hi' : 'lo'], { timeout: 2000 })
+        assert.notEqual(transport, first.transport)
+        await talk(p)
+        assert.equal(first.transport.state, 'connected')
+        assert.equal((await p[stays].coord.connectToPeer(id[returns])).transport, p[stays].sessions.at(-1))
+      })
+    }
+
+    it(`${returns} only lost its signalling: a dial from ${stays} returns the connection that is there, which carries messages (#562)`, async () => {
+      const p = pair()
+      const id = { lo: LO, hi: HI }
+      const first = await p[stays].coord.connectToPeer(id[returns])
+      p.says(stays, 'absent')
+      p.says(stays, 'registered')
+      assert.equal(await p[stays].coord.connectToPeer(id[returns]), first)
+      await talk(p)
+      assert.equal(p[returns].pcs.length, 1)
+    })
   }
 
   it('only the answering side loses the first connection, and it dials: the dial connects all the same (#570)', async () => {
