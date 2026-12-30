@@ -51,7 +51,7 @@ Statements about today's code were checked in the files named. Everything else i
   link nor the other streams.
 - **The WebRTC transport** (`browsermesh-transport/src/webrtc.mjs`) opens a control channel, a bulk channel, and extra named
   channels on request (`openChannel(name)`, label `mesh-x:<name>`). No source file in the transport reads `bufferedAmount`.
-- **An older Wisp in this repository:** `browsermesh-transport/src/wisp-client.mjs` and `wisp.mjs`. Its framing is not the Wisp
+- **An older Wisp in this repository** (removed since, #519): `browsermesh-transport/src/wisp-client.mjs` and `wisp.mjs`. Its framing is not the Wisp
   protocol's (its CONNECT payload is `host NUL port`, and its close reasons are `0x00`-`0x05` where the protocol uses
   `0x41`-`0x49`), so it cannot talk to a standard Wisp client or server. This design does not use it (open question 7).
 
@@ -329,4 +329,4 @@ Settled by the approval on #488 and the implementation; the egress README has th
    question 6.)
 6. **Defaults:** `maxWispSessionsPerConsumer` 2, `wispBufferFrames` 64, `maxWispFrameBytes` 64 KiB, `maxWispQueuedBytes` 16 MiB?
 7. **The older `wisp-client.mjs` / `wisp.mjs` in browsermesh-transport,** whose framing is not the Wisp protocol's: deprecate them,
-   fix them to the protocol, or leave them and say so in that package's README?
+   fix them to the protocol, or leave them and say so in that package's README? (Deprecated in #489, removed in #519.)

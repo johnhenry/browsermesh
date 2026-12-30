@@ -17,6 +17,5 @@ export { podIdToFingerprint, fingerprintToPodId, podIdFromRawKey } from '@johnhe
 // live at "@johnhenry/browsermesh-transport/wsh", and the in-process test relay (`wsh-in-process.mjs`, Node-only,
 // it imports wsh's pipe relay) at "@johnhenry/browsermesh-transport/wsh-in-process" under the `node` condition.
 // (`exports["."]`'s `node` condition still serves the old names for one release: see `index-node-compat.mjs`.)
-export * from './wisp.mjs';
 export * from './channel-relay.mjs';
 export * from './wire-data.mjs';
