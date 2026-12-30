@@ -329,6 +329,9 @@ export class WebRTCPeerConnection {
    * @type {{ pc: RTCPeerConnection, open: boolean, proven: boolean, channels: RTCDataChannel[] }|null}
    */
   #left = null
+
+  /** The connection whose control channel has opened. The peer may be using it before this side has checked its proof, so before `isOpen`. */
+  #opened = null
   /** Ends the last one that was let go and is still there for its close to arrive. */
   #endLast = () => {}
   #iceServers
@@ -1606,7 +1609,7 @@ export class WebRTCPeerConnection {
   #leavePeerConnection() {
     const pc = this.#pc
     if (!pc) return
-    const left = { pc, open: this.isOpen, proven: this.isOpen && (!this.#identity || this.#bound), channels: [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()].filter(Boolean) }
+    const left = { pc, open: this.#opened === pc, proven: this.isOpen && (!this.#identity || this.#bound), channels: [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()].filter(Boolean) }
     this.#dataChannel = null
     this.#bulkChannel = null
     this.#extraChannels.clear()
@@ -1836,6 +1839,7 @@ export class WebRTCPeerConnection {
         return
       }
       if (kind === 'control') {
+        this.#opened = pc
         // With identity binding required the connection is not usable until
         // the peer's proof has verified (see #onBindingFrame).
         if (this.#identity && this.#bindingRequired) this.#maybeStartBinding()
