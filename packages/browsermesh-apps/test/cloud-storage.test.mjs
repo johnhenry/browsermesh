@@ -1987,11 +1987,11 @@ describe('CloudStorage: "replicated" means that the replica has the data and fin
 // A replica that was away (#568)
 // ---------------------------------------------------------------------------
 
-describe('CloudStorage: replicaCatchUp sends a replica the data that it missed (#568)', { concurrency: true }, () => {
+describe('CloudStorage: a replica is sent the data that it missed (#568)', { concurrency: true }, () => {
   const data = (n, seed = 7) => new Uint8Array(n).map((_, i) => (i * seed + (i >> 8)) & 255)
 
   /** alice stores, bob is her replica. `pushed`: the chunks that alice sent, in order. */
-  async function pair(t, { options = { replicaCatchUp: true }, designate = true, drop, ...busOptions } = {}) {
+  async function pair(t, { options = {}, designate = true, drop, ...busOptions } = {}) {
     const [alice, bob] = [await createPeer('alice'), await createPeer('bob')]
     markConnected(alice, bob)
     markConnected(bob, alice)
@@ -2045,8 +2045,8 @@ describe('CloudStorage: replicaCatchUp sends a replica the data that it missed (
     await p.hasAlone('two', two)
   })
 
-  it('off by default: only put() sends data', async (t) => {
-    const p = await pair(t, { options: {} })
+  it('replicaCatchUp: false: only put() sends data', async (t) => {
+    const p = await pair(t, { options: { replicaCatchUp: false } })
     p.away()
     await p.a.put('one', data(50_000))
     p.back()
@@ -2103,6 +2103,18 @@ describe('CloudStorage: replicaCatchUp sends a replica the data that it missed (
     p.back()
     await waitFor(() => p.replicated.length === 150, 20_000, 'all objects')
     assert.equal(p.pushed.length, 150)
+  })
+
+  it('a put() while much is being sent later does not wait for all of it', async (t) => {
+    const p = await pair(t, { bytesPerMs: 1000, overtakeBytes: 2000 })
+    p.away()
+    await p.a.put('big', data(6_000_000, 3)) // needs 8 seconds
+    p.back()
+    await waitFor(() => p.pushed.length >= 5, 10_000, 'some chunks')
+    const res = await p.a.put('small', data(1000, 5))
+    assert.equal(res.durability, 'replicated', res.reason)
+    assert.deepEqual(p.replicated, ['small'])
+    await waitFor(() => p.replicated.includes('big'), 30_000, 'the big object')
   })
 
   it('a replica that takes the data and never says what it has is not sent everything', async (t) => {

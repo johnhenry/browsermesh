@@ -7,12 +7,19 @@
  * asked which chunks it has (`chunk-have-query`, that `get()` uses too), and the others are sent, in the lane that `put()` uses.
  * What a replica has confirmed is not asked again while this node knows it.
  *
+ * There can be much to send, just when a replica has connected. So the chunks go out in pieces of `PIECE`, each after the one before
+ * it is confirmed, and at most `MAX_PIECES` are on the way to all replicas together. A `put()` takes its turn between two pieces.
+ *
  * A replica that has just come back may not take the list yet: its grants are still on the way, or it did not answer before. Such a
  * run is unfinished, and there is another one when the replica takes the list (`accepts()`).
  */
 
 /** Objects in one group. */
 const GROUP = 64
+/** Chunks that are sent at a time to one replica. */
+const PIECE = 4
+/** Pieces on the way at once, to all replicas together. */
+const MAX_PIECES = 4
 /** Groups in a row that the replica does not have in its list: then it takes none, and the run ends. */
 const MAX_REFUSALS = 3
 /** The wait after a run that failed, while the replica is connected: doubled each time. */
@@ -37,6 +44,21 @@ export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichH
   /** The puts under way: they send their object themselves. @type {Set<string>} */
   const putting = new Set()
   let closed = false
+  let onTheWay = 0
+  /** Replicas whose next piece waits for its turn. @type {Array<() => void>} */
+  const waiting = []
+
+  /** Send one piece when it is its turn. */
+  async function inTurn(send) {
+    if (onTheWay >= MAX_PIECES) await new Promise((resolve) => waiting.push(resolve)) // it gets the place of one that is done
+    else onTheWay += 1
+    try {
+      return await send()
+    } finally {
+      if (waiting.length > 0) waiting.shift()()
+      else onTheWay -= 1
+    }
+  }
 
   function stateOf(pubKey) {
     let state = replicas.get(pubKey)
@@ -85,8 +107,16 @@ export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichH
             log('chunk-replication:catch-up-skipped', { to: pubKey, key, reason: 'a part of the object is not held here' })
             continue
           }
-          await push(pubKey, missing)
-          for (const cid of missing) has.add(cid)
+          for (let i = 0; i < missing.length; i += PIECE) {
+            const piece = missing.slice(i, i + PIECE)
+            const sent = await inTurn(async () => {
+              if (closed || !isReplica(pubKey)) return false
+              await push(pubKey, piece)
+              return true
+            })
+            if (!sent) return
+            for (const cid of piece) has.add(cid)
+          }
         }
         const owed = state.owed.delete(idOf(key, timestamp))
         state.done.set(key, timestamp)

@@ -480,9 +480,9 @@ describeIfReal('CloudStorage: real WebRTC peers (Phase K capstone)', () => {
     }
   })
 
-  it('replicaCatchUp: a replica that was away gets the data when it connects (#568)', async () => {
+  it('a replica that was away gets the data when it connects (#568)', async () => {
     const bucket = freshBucket('catch-up')
-    const storeA = new CloudStorage({ bucket, node: nodeA, dbName: freshDbName('alice-late'), replicaCatchUp: true })
+    const storeA = new CloudStorage({ bucket, node: nodeA, dbName: freshDbName('alice-late') })
     const storeB = new CloudStorage({ bucket, node: nodeB, founder: nodeA.podId, dbName: freshDbName('bob-late') })
     try {
       await storeA.becomeAdmin()
