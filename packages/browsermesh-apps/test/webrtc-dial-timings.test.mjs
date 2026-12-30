@@ -123,6 +123,26 @@ describe('WebRTC dials at many timings', () => {
     assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
   })
 
+  it('a dial that gave way to a page that is gone connects when that page is back (#719)', async () => {
+    const wrong = []
+    for (const scenario of families.get('gave way to a page that is gone')) {
+      // The dial of the lower id does not give way: its own offer is out, and nobody says that the page is back.
+      if (scenario.silent && scenario.name.startsWith('higher')) continue
+      const r = await runScenario(scenario, { lower: 'new', higher: 'new' })
+      if (!fine(r)) wrong.push(`${scenario.name}: ${tell(r)}`)
+    }
+    assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
+  })
+
+  it('a no about the offer before does not end the connection that the peer has just offered (#719)', async () => {
+    const wrong = []
+    for (const scenario of families.get('dials as it is asked, slow devices')) {
+      const r = await runScenario(scenario, { lower: 'new', higher: 'new' })
+      if (!fine(r)) wrong.push(`${scenario.name}: ${tell(r)}`)
+    }
+    assert.equal(wrong.length, 0, `${wrong.length} wrong, among them\n${wrong.slice(0, 8).join('\n')}`)
+  })
+
   // Issue #700. Here the runs count too in which 0.36.0 begins its dial while it answers, and its own dial may fail; the pair connects.
   // Not asked where the page on 0.36.0 has the lower id: there each side can give way to the offer of the other, whatever this one does.
   it('a page that is loaded again dials as the fresh offer comes, and never connects to one offer twice', async () => {

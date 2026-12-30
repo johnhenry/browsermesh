@@ -13,7 +13,7 @@ import { createWebRTCTransportFactory as current } from '../../src/webrtc-negoti
 import { createWebRTCTransportFactory as released } from './webrtc-negotiator-0.36.0.mjs'
 
 const factories = { new: current, old: released }
-const STEP_MS = 4 // the longest that one step of the stack or of the crypto takes
+let STEP_MS = 4 // the longest that one step of the stack or of the crypto takes
 const HOP_MS = 5 // one way between two connected peers
 const ICE_GIVES_UP_MS = 30_000
 
@@ -306,12 +306,14 @@ const names = ['lower', 'higher']
  * @param {number} [s.openMs] - From there to the channels being open
  * @param {boolean} [s.silent] - The server does not say who comes and goes
  * @param {number} [s.seed] - For how long each step of the stack takes
+ * @param {number} [s.stepMs] - The longest that such a step takes
  * @param {{ lower: string, higher: string }} versions - `'new'` or `'old'`, for each node
  * @returns {Promise<object>} What came of it.
  */
-export async function runScenario({ events, latency = 50, candidatesLate = 0, pairMs = 30, openMs = 20, seed = 1, silent = false, absent = [], delay, copies, until = 40_000 }, versions) {
+export async function runScenario({ events, latency = 50, candidatesLate = 0, pairMs = 30, openMs = 20, seed = 1, stepMs = 4, silent = false, absent = [], delay, copies, until = 40_000 }, versions) {
   clock = new Clock()
   random = generator(seed)
+  STEP_MS = stepMs
   const lower = podIdentity('one')
   const world = {
     silent, shared: 0, pcs: [], lives: [], dials: [], collided: [], together: [], log: [], sent: [], candidatesLate, pairMs, openMs, delay, copies,
