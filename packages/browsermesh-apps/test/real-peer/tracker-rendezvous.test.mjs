@@ -90,7 +90,7 @@ describeIfReal('createMeshNode({ rendezvous }) over real WebRTC peers', { timeou
     tracker = await startLocalTracker(Server)
     const topic = crypto.randomUUID()
     const asked = []
-    const a = await node({ topic }, { admission: { decide: ({ peerKey, proven }) => { asked.push([peerKey, proven]); return 'deny' } } })
+    const a = await node({ topic }, { admission: { handler: () => {}, decide: ({ peerKey, proven }) => { asked.push([peerKey, proven]); return 'deny' } } })
     const b = await node({ topic })
     await waitFor(() => asked.length > 0, 'the decision')
     assert.deepEqual(asked[0], [b.podId, true])
