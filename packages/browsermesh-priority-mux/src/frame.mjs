@@ -1,11 +1,8 @@
 /**
  * frame.mjs -- wire framing for chunked, prioritized messages.
  *
- * Mirrors the framing style already used in this monorepo (see
- * `@johnhenry/browsermesh-transport`'s `wisp-client.mjs` `encodeFrame`/
- * `decodeFrame`: a fixed-size binary header via DataView, little-endian,
- * followed by a raw payload) rather than inventing a new convention or
- * throwing an object at JSON.stringify.
+ * A fixed-size binary header, written with DataView, little-endian, followed
+ * by the raw payload, rather than an object thrown at JSON.stringify.
  *
  * Frame layout (little-endian):
  *   [version:u8][priority:u8][msgId:u32][seq:u32][total:u32][payload:...]

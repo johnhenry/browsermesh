@@ -4,7 +4,7 @@
 
 One page per package, listing every runtime export of every entry point with its kind, signature, the first sentence of its doc comment and the source file that defines it. The pages are generated from the source by `scripts/api-index.mjs`; CI fails when a page is out of date (`npm run docs:api:check`, part of `npm run test:docs`). To change a summary, change the doc comment above the declaration and run `npm run docs:api`.
 
-1371 names in 17 packages; 379 have no doc comment yet. Those are listed in `scripts/api-index-baseline.json`, which can only shrink: a new export without a doc comment fails the check.
+1370 names in 17 packages; 379 have no doc comment yet. Those are listed in `scripts/api-index-baseline.json`, which can only shrink: a new export without a doc comment fails the check.
 
 | Package | Entry points | Names | Without a doc comment |
 | --- | ---: | ---: | ---: |
@@ -24,4 +24,4 @@ One page per package, listing every runtime export of every entry point with its
 | [`@johnhenry/browsermesh-priority-mux`](priority-mux.md) | 1 | 17 | 6 |
 | [`@johnhenry/browsermesh-realm`](realm.md) | 1 | 45 | 21 |
 | [`@johnhenry/browsermesh-sync`](sync.md) | 1 | 64 | 12 |
-| [`@johnhenry/browsermesh-transport`](transport.md) | 3 | 116 | 36 |
+| [`@johnhenry/browsermesh-transport`](transport.md) | 3 | 115 | 36 |
