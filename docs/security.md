@@ -331,7 +331,7 @@ Off by default. A WebTorrent tracker passes one offer and one answer between two
 - **Bounded:** offers per announce, offers answered at one time (8), the size and the age (2 minutes) of a message, repeats.
 - **Not protected:** that these IP addresses have a topic in common. A member can use up the offers of others, so that they meet
   later or not at all.
-- **Verified:** unit, and real peers with the reference tracker. Never with a public tracker.
+- **Verified:** unit; real peers with the reference tracker; real browser with a test double. Never with a public tracker.
 
 ### The wsh link
 

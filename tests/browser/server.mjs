@@ -25,6 +25,7 @@
  *   signal     {type:'signal', target, envelope}   -> target gets {type:'signal', source, envelope}
  *   signalling also sends {type:'peers', peers} on register and
  *   {type:'peer-joined'|'peer-left', podId} to the others.
+ * `/tracker` is a WebTorrent tracker, as far as `createMeshNode({ rendezvous })` needs one.
  * `/echo` echoes every text or binary message back.
  */
 
@@ -330,6 +331,39 @@ export class Hub {
   }
 }
 
+/**
+ * A WebTorrent tracker: it gives each offer of an announce to another member of the same `info_hash`, and passes the answer back.
+ * Like the reference one (`bittorrent-tracker`), it does not keep an offer that nobody is there for.
+ */
+export class Tracker {
+  /** @type {Map<WsConnection, { hash: string, peerId: string }>} */
+  #members = new Map()
+
+  /** Everything it was sent, as text: what a tracker can read. @type {string[]} */
+  seen = []
+
+  /** What a dishonest tracker makes of a message before it passes it on. @type {((message: object) => object|Promise<object>)|null} */
+  change = null
+
+  get size() { return this.#members.size }
+
+  attach(conn) {
+    const pass = async (to, message) => to?.send(JSON.stringify(this.change ? await this.change(message) : message))
+    conn.onmessage = (raw, binary) => {
+      if (binary) return
+      this.seen.push(raw)
+      const { info_hash: hash, peer_id: peerId, event, offers = [], to_peer_id: to, offer_id: offerId, answer } = JSON.parse(raw)
+      const others = [...this.#members].filter(([other, member]) => other !== conn && member.hash === hash)
+      if (answer) return pass(others.find(([, member]) => member.peerId === to)?.[0], { action: 'announce', info_hash: hash, peer_id: peerId, offer_id: offerId, answer })
+      if (event === 'stopped') return this.#members.delete(conn)
+      this.#members.set(conn, { hash, peerId })
+      conn.send(JSON.stringify({ action: 'announce', info_hash: hash, interval: 120, complete: 0, incomplete: others.length + 1 }))
+      others.slice(0, offers.length).forEach(([other], i) => pass(other, { action: 'announce', info_hash: hash, peer_id: peerId, ...offers[i] }))
+    }
+    conn.onclose = () => this.#members.delete(conn)
+  }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
@@ -354,10 +388,11 @@ async function sendFile(res, nonce, root, relative) {
  * @param {object} [opts]
  * @param {number} [opts.port=0] - 0 picks a free port
  * @param {Hub} [opts.hub] - share one hub between servers (two origins, one relay)
- * @returns {Promise<{port: number, origin: string, hub: Hub, close: () => Promise<void>}>}
+ * @returns {Promise<{port: number, origin: string, hub: Hub, tracker: Tracker, close: () => Promise<void>}>}
  */
 export async function startServer({ port = 0, hub = new Hub() } = {}) {
   const importMap = await buildImportMap()
+  const tracker = new Tracker()
   const sockets = new Set()
 
   const server = http.createServer(async (req, res) => {
@@ -400,7 +435,7 @@ export async function startServer({ port = 0, hub = new Hub() } = {}) {
 
   server.on('upgrade', (req, socket) => {
     const endpoint = new URL(req.url, 'http://localhost').pathname
-    if (endpoint !== '/relay' && endpoint !== '/signaling' && endpoint !== '/echo') return socket.destroy()
+    if (endpoint !== '/relay' && endpoint !== '/signaling' && endpoint !== '/tracker' && endpoint !== '/echo') return socket.destroy()
     // A WebSocket handshake is not covered by the same-origin policy, so the
     // server checks the Origin itself: only pages this server served. A client that sends no Origin is not a
     // browser page (Node's WebSocket sends none), so there is no page for the check to keep out.
@@ -409,6 +444,7 @@ export async function startServer({ port = 0, hub = new Hub() } = {}) {
     const conn = acceptUpgrade(req, socket)
     if (!conn) return
     if (endpoint === '/echo') conn.onmessage = (data) => conn.send(data)
+    else if (endpoint === '/tracker') tracker.attach(conn)
     else hub.attach(endpoint, conn)
   })
 
@@ -426,6 +462,7 @@ export async function startServer({ port = 0, hub = new Hub() } = {}) {
     port: actual,
     origin: `http://127.0.0.1:${actual}`,
     hub,
+    tracker,
     close: () => new Promise((resolve) => {
       for (const s of sockets) s.destroy()
       server.close(() => resolve())
