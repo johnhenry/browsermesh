@@ -130,6 +130,13 @@ export function* scenarios() {
     }
   }
 
+  // The page dials about when it is asked, on slow devices: its fresh offer comes, and the no to the question about the one before right
+  // after it, while the fresh one is being answered.
+  for (const stepMs of [25, 50]) for (const latency of [50, 300]) for (const own of range(-90, 210, 15)) {
+    const asked = latency * 2 + 1500
+    yield { family: 'dials as it is asked, slow devices', name: `lower reloads, and dials ${own} ms after the question comes, ${latency} ms, steps of ${stepMs} ms`, latency, stepMs, silent: true, pairMs: 100, openMs: 100, events: [[0, 'dial', 'lower'], [0, 'dial', 'higher'], [latency * 2 + 65, 'reload', 'lower', 1000], [asked + own, 'dial', 'lower']] }
+  }
+
   // Both dial, the higher id gives way, and is dialled for again (issue #706): while the connection is only slow, and after the other page
   // was loaded again, which no server says. `crossed`: both offers were out at once.
   for (const latency of [0, 50, 300, 1000]) for (const crossed of [0, 0.5]) for (const again of [500, 3000, 5500]) {

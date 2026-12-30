@@ -773,7 +773,9 @@ export function createWebRTCTransportFactory({
     let onReply = () => {}
     const ask = () => {
       const theirs = lastAnswered.get(key)
-      if (!gaveWay || conn.isOpen || !theirs?.replies) return
+      if (!gaveWay || conn.isOpen) return
+      if (!theirs || answering.has(key)) { askIn(GLARE_RESEND_MS); return } // an offer is being answered: nothing to ask about yet
+      if (!theirs.replies) return
       const asks = asked += 1
       const open = theirs.asked ??= new Map() // the questions without a reply, and when each was asked
       open.set(asks, Date.now())
@@ -781,15 +783,20 @@ export function createWebRTCTransportFactory({
         if (!open.has(reply.asks)) return
         replyMs = Date.now() - open.get(reply.asks)
         open.delete(reply.asks)
+        // The peer made another offer since, which is being answered just now. The reply is about the one before.
+        if (answering.has(key)) { askIn(GLARE_RESEND_MS); return }
         if (reply.goesOn && reply.asks !== asks) return // a later question is out. (A no stays one.)
         log('webrtc-negotiator:asked', { remotePodId, connectionId, goesOn: reply.goesOn, replyMs })
         if (conn.isOpen) return
         onReply(reply.goesOn)
-        if (reply.goesOn) askIn(ASK_AGAIN_MS)
-        else { clearTimeout(askTimer); offerAnew() }
+        if (!reply.goesOn) { clearTimeout(askTimer); offerAnew() }
+        else if (joinTimer && asksAgain) clearTimeout(askTimer) // for another call, the next question has its time already
+        else askIn(ASK_AGAIN_MS)
       }
       theirs.again({ asks })
-      askIn(STALLED_MS) // if there is no reply: the peer may be away
+      // If there is no reply, the peer may be away. A question that was early, since the server said that the peer is back, is an extra one.
+      const early = since + GLARE_RESEND_MS - Date.now()
+      askIn(early > 0 ? early : STALLED_MS)
     }
 
     let opened = null // settles for the whole dial, whatever offer the connection opens on
