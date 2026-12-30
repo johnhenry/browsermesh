@@ -692,6 +692,19 @@ export class SignalingClient {
     return () => { for (const off of offs) off() }
   }
 
+  /**
+   * Register callback for the word of the signalling server that a connection of a pod you exchanged messages with has closed
+   * (`peer-gone`). Older servers do not send it. It is a hint: that page may have lost only its connection to the server, so do not
+   * end a connection to it because of this.
+   * @param {(podId: string, session: string) => void} cb - `session` is the `sourceSession` of the messages that came on it.
+   * @returns {() => void} Unsubscribe
+   */
+  onPeerGone(cb) {
+    return this.on('peer-gone', ({ podId, session }) => {
+      if (typeof session === 'string' && session) this.#tellOf(podId, (id) => cb(id, session))
+    })
+  }
+
   #tellOf(podId, cb) {
     if (typeof podId === 'string' && podId && podId !== this.#localPodId) cb(podId)
   }
@@ -1416,6 +1429,12 @@ export class HandshakeCoordinator {
   /** Offers whose sender the signalling server vouched for (`sourceVerified`). @type {WeakSet<object>} */
   #verifiedOffers = new WeakSet()
 
+  /** The signalling connection an offer came on (`sourceSession`), if the server says that. @type {WeakMap<object, string>} */
+  #sessionOf = new WeakMap()
+
+  /** Offers of a page whose signalling connection has closed since. A newer offer need not wait for them. @type {WeakSet<object>} */
+  #goneOffers = new WeakSet()
+
   /** @type {object[]|null} Default ICE servers for every WebRTC transport */
   #iceServers
 
@@ -1457,12 +1476,14 @@ export class HandshakeCoordinator {
       this.#signalingClient.onOffer((data, fromPodId) => {
         if (this.#stillHas(fromPodId, data.offer?.keeps)) return
         if (data.sourceVerified === true && data.offer && typeof data.offer === 'object') this.#verifiedOffers.add(data.offer)
+        if (typeof data.sourceSession === 'string' && data.offer && typeof data.offer === 'object') this.#sessionOf.set(data.offer, data.sourceSession)
         this.#fire('incoming', { remotePodId: fromPodId, offer: data.offer })
       })
       this.#signalingClient.onRequestOffer?.((data, fromPodId) => { if (!this.#stillHas(fromPodId, data?.keeps)) this.#handleOfferRequest(fromPodId) })
       this.#signalingClient.onOfferFailed?.((data, fromPodId) => this.#handleOfferFailed(fromPodId, data?.iceUfrag))
       this.#signalingClient.onRegistrationRefused?.((error) => this.#handleRefusal(error))
       this.#signalingClient.onPeerAbsent?.((podId) => this.#handleAbsent(podId))
+      this.#signalingClient.onPeerGone?.((podId, session) => this.#handleGone(podId, session))
       this.#signalingClient.onPeerRegistered?.((podId) => this.#handleRegistered(podId))
       this.#signalingClient.onAnswer?.((data, fromPodId) => {
         const entry = this.#peerConnections.get(fromPodId)
@@ -1924,8 +1945,17 @@ export class HandshakeCoordinator {
     entry.next = next
     if (entry.connected || entry.startedAt === null) return
     this.#onLog(2, `New offer from ${remotePodId}: it replaces the one that is being answered`)
+    this.#replaceInTime(entry)
+  }
+
+  /** Let `entry.next` take over when the attempt under way has had its time. */
+  #replaceInTime(entry) {
+    const verified = (offer) => this.#verifiedOffers.has(offer)
     clearTimeout(entry.replaceTimer)
-    const time = verified(entry.offer) && !verified(next.offer) ? VERIFIED_ANSWER_MS : ANSWER_TURN_MS
+    const unsure = verified(entry.offer) && !verified(entry.next.offer)
+    // The page that made it has left the server, and the newer one is not from that page: nobody is there to finish the first.
+    if (!unsure && this.#goneOffers.has(entry.offer) && !this.#goneOffers.has(entry.next.offer)) return entry.abort(REPLACED)
+    const time = unsure ? VERIFIED_ANSWER_MS : ANSWER_TURN_MS
     const replaceAfter = (ms) => {
       const wait = entry.startedAt + ms - Date.now()
       if (wait > 0) entry.replaceTimer = setTimeout(replaceAfter, timerMs(wait), ms)
@@ -1933,6 +1963,21 @@ export class HandshakeCoordinator {
       else entry.abort(REPLACED)
     }
     replaceAfter(time)
+  }
+
+  /**
+   * The server says that a signalling connection of a peer has closed. The page may live on, so nothing ends because of it. It only
+   * takes away the time that an answer to it would have before a newer offer replaces it.
+   * @param {string} remotePodId
+   * @param {string} session
+   */
+  #handleGone(remotePodId, session) {
+    const entry = this.#peerConnections.get(remotePodId)
+    if (!entry || !('offer' in entry) || entry.connected) return
+    for (const offer of [entry.offer, entry.next?.offer]) {
+      if (offer && this.#sessionOf.get(offer) === session) this.#goneOffers.add(offer)
+    }
+    if (entry.next && entry.startedAt !== null && this.#goneOffers.has(entry.offer)) this.#replaceInTime(entry)
   }
 
   /**
