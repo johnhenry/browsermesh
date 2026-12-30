@@ -212,8 +212,8 @@ class Server {
   gone(node) { clock.add(1, () => this.#left(node), null) }
   send(node, message) {
     const text = JSON.stringify(message)
-    node.log(`sends ${message.type} ${/ufrag:(\S+)/.exec(message.payload?.sdp ?? '')?.[1] || message.payload?.candidate || message.payload?.goesOn || ''}${message.payload?.asks ? ' and asks' : ''}`)
-    this.world.sent.push({ at: clock.now, from: node.name, type: message.type, sdp: message.payload?.sdp, asks: message.payload?.asks === true })
+    node.log(`sends ${message.type} ${/ufrag:(\S+)/.exec(message.payload?.sdp ?? '')?.[1] || message.payload?.candidate || message.payload?.goesOn || ''}${message.type === 'webrtc-answer' && message.payload?.asks ? ' and asks' : ''}`)
+    this.world.sent.push({ at: clock.now, from: node.name, type: message.type, sdp: message.payload?.sdp, asks: message.type === 'webrtc-answer' && message.payload?.asks > 0 })
     const candidate = message.type === 'webrtc-ice' && Boolean(message.payload?.candidate) // a reply (#706) is not gathered, so it is not late
     const ms = node.latency + (candidate ? this.world.candidatesLate : 0) + (this.world.delay?.(message.type, 'up', node) ?? 0)
     this.#travel(`up ${node.id}${candidate && this.world.candidatesLate ? ' candidates' : ''}`, ms, () => {
