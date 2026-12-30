@@ -108,6 +108,8 @@ them. Verifiers never throw on hostile input: they return `{ ok: false, reason, 
 - **Authority-less open form** (`createAuthorityless`, `verifyAuthorityless`): no root, no issuers, no signature; the id
   hashes (name, roles, salt) only; the rendezvous `hints` sit outside the hash and are replaceable candidates, not
   authority. It carries exactly one role, `guest`, and never an `egress:`, `ingress:`, `pod-host` or `wsh-` scope.
+  **No node joins such a realm yet:** `createDescriptorStore` takes signed descriptors only and answers `wrong-form`. For an
+  open realm that nodes can join, use `mode: open` with a root key.
 
 ## The realm exchange
 

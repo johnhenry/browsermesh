@@ -320,6 +320,8 @@ goes to a data channel only while that channel's `bufferedAmount` is at or below
 `highWaterMark`, later frames wait in order on this side, and sending resumes
 when the channel fires `bufferedamountlow` (`lowWaterMark`, default 0). Without
 the option nothing changes: every frame goes straight to `RTCDataChannel.send()`.
+It stays off because it brings no lower latency (measured in #491); what it does is
+keep the browser's own buffer small during a large burst.
 It needs a `@johnhenry/browsermesh-transport` that has the `sendBuffer` option
 (the release after 0.13.4); an older transport ignores it. See the transport
 README for what the queue does when a channel closes or `maxQueuedBytes` is
@@ -1103,7 +1105,8 @@ store lives in memory, so there pass it on every start.
 A granted peer that an earlier release let make a key of its own cannot read the
 bucket, and the key it is sent is refused: a stored key is never replaced, because
 objects may need it. Such a peer joins again with a new `dbName`. What it wrote
-under its own key stays readable under the old one.
+under its own key stays readable under the old one. There is no repair in place
+(#518): another tab may be writing with the old key.
 
 Revoking `admin` ends an admin's authority from that point in the log, but the
 order of the log is the signers' own clocks and grants already made stay. To cut
