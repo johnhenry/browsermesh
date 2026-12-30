@@ -495,9 +495,9 @@ export class WebRTCPeerConnection {
    *   (`event.persisted`) is left alone.
    */
   constructor({
-    localPodId, remotePodId, openOffer = false, iceServers, iceTransportPolicy, onLog, disconnectedGraceMs = 5000,
+    localPodId, remotePodId, iceServers, iceTransportPolicy, onLog, disconnectedGraceMs = 5000,
     identity, requirePeerBinding = true, bindingTimeoutMs = DEFAULT_BINDING_TIMEOUT_MS,
-    requireSignedDescription = false,
+    openOffer = false, requireSignedDescription = false,
     checkCertificate = true, requireCertificateCheck = false,
     sendBuffer, closeOnPageHide = true,
   } = {}) {
