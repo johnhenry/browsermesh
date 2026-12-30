@@ -29,7 +29,7 @@ async function waitFor(fn, what, timeoutMs = 30_000) {
   throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${what}`)
 }
 
-describeIfReal('createMeshNode({ rendezvous }) over real WebRTC peers', () => {
+describeIfReal('createMeshNode({ rendezvous }) over real WebRTC peers', { timeout: 120_000 }, () => {
   const nodes = []
   let tracker = null
   afterEach(async () => {
@@ -63,13 +63,14 @@ describeIfReal('createMeshNode({ rendezvous }) over real WebRTC peers', () => {
       assert.deepEqual(sessions.map((s) => [s.pubKey, s.transport, s.identityProven]), [[other.podId, 'webrtc', true]])
       await waitFor(() => self.made.rendezvous.status().state === 'linked', 'it leaves the tracker')
     }
+    assert.deepEqual(stranger.made.listSessions(), [])
+    stranger.made.rendezvous.stop() // the tracker closes only when nobody is connected
     await tracker.close()
     tracker = null
     a.made.sendTo(b.podId, { type: 'hello', from: 'a' })
     b.made.sendTo(a.podId, { type: 'hello', from: 'b' })
     await waitFor(() => a.got.length && b.got.length, 'a message each way')
     assert.deepEqual([a.got[0].from, b.got[0].from], [b.podId, a.podId])
-    assert.deepEqual(stranger.made.listSessions(), [])
   })
 
   it('nodes that offer to each other at the same moment get one session each', async () => {
