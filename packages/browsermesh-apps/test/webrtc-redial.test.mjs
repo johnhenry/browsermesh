@@ -498,6 +498,18 @@ describe('two calls for the same peer (#697)', { timeout: 10_000 }, () => {
       assert.equal(questions(w), 5, 'none when it is connected')
     })
 
+    it('a page that only lost the server is asked when it is back, and the connection is left alone (#719)', async () => {
+      const { w, first } = await gaveWay()
+      w.register()
+      await goesOn(w, 500)
+      assert.equal(questions(w), 1, 'at once, and not after 1.5 s')
+      await goesOn(w, 1000)
+      assert.deepEqual([questions(w), w.offers], [1, 0])
+      w.connect()
+      await turns()
+      assert.equal(first.is, 'connected')
+    })
+
     it('a page that is loaded again gets a fresh offer, also if nobody else calls (#719)', async () => {
       for (const when of ['before the first question', 'later', 'and is away at the first question', 'and the server says that it is back']) {
         const { w, first } = await gaveWay()
