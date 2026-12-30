@@ -1218,6 +1218,17 @@ const STUCK_ANSWER_MS = 5000
 /** The time between the word that a peer has registered (again) and what is sent to it then: its page may begin to listen only after that. */
 const REGISTERED_PAUSE_MS = 200
 
+/**
+ * A dial repeats what it has sent when the peer has registered again. The first two times it does so at once; from the third on there
+ * is this much time since the last one, twice as much each time, at most `MAX_REGISTERED_INTERVAL_MS`: a peer that keeps losing its
+ * signalling must not make this side offer all the time.
+ */
+const REGISTERED_INTERVAL_MS = 1000
+const MAX_REGISTERED_INTERVAL_MS = 8000
+
+/** How often a dial that must not close its attempt without signalling looks whether that is back. */
+const SIGNALLING_CHECK_MS = 500
+
 /** How often a pause looks whether signalling is still there. A signalling client does not have to tell when it closes. */
 const PAUSE_CHECK_MS = 100
 
@@ -1234,6 +1245,15 @@ const DATA_CHANNEL_SDP = [/^v=0\r?$/m, /^m=application /m, /^a=ice-ufrag:/m, /^a
 function isUsableOffer(offer) {
   return typeof offer?.sdp === 'string' && DATA_CHANNEL_SDP.every((line) => line.test(offer.sdp))
 }
+
+/** A repeat for a peer that has registered again is made now: note when the next one may be. @param {{ repeats?: number, repeatFrom?: number }} state */
+function countRepeat(state) {
+  state.repeats = (state.repeats ?? 0) + 1
+  state.repeatFrom = state.repeats < 2 ? 0 : Date.now() + Math.min(REGISTERED_INTERVAL_MS * 2 ** (state.repeats - 2), MAX_REGISTERED_INTERVAL_MS)
+}
+
+/** How long that is from now. */
+const untilRepeat = (state) => Math.max(0, (state.repeatFrom ?? 0) - Date.now())
 
 /** Whether a dial that waits should fail with this negotiation: not when it is about an offer that could not lead to a connection. */
 function isWorthJoining(entry) {
@@ -2045,7 +2065,7 @@ export class HandshakeCoordinator {
    * only crossed the registration is not repeated, as an application that asks a person would then ask twice.
    *
    * A peer that had answered may have lost only its signalling, so that attempt gets 3 s from the answer first, as in
-   * `#replaceIfDeserted()`.
+   * `#replaceIfDeserted()`. While this side has lost its own signalling, no other offer can go out, so the attempt goes on until it is back.
    * @param {string} remotePodId
    */
   #handleRegistered(remotePodId) {
@@ -2058,9 +2078,10 @@ export class HandshakeCoordinator {
         // The page that is there now has offered by itself.
         if (!asking.gone || entry?.connected || entry?.next?.at >= since || entry?.startedAt >= since) return
         this.#onLog(2, `${remotePodId} was away and has registered again, asking for a new offer`)
+        countRepeat(asking)
         if (entry) Object.assign(entry, { askedAt: Date.now(), askPause: entry.askPause ?? STUCK_ANSWER_MS })
         this.#requestOffer(remotePodId)
-      }, REGISTERED_PAUSE_MS)
+      }, Math.max(REGISTERED_PAUSE_MS, untilRepeat(asking)))
     }
 
     const entry = this.#peerConnections.get(remotePodId)
@@ -2068,14 +2089,20 @@ export class HandshakeCoordinator {
     const { transport } = entry
     const again = () => {
       if (!entry.gone || entry.connected || entry.transport !== transport || this.#peerConnections.get(remotePodId) !== entry) return
-      const left = entry.answered ? entry.answeredAt + SLOW_ANSWER_MS - Date.now() : 0
-      if (left > 0) return void setTimeout(again, left)
+      if (this.#signalingClient.connected === false) return wait(SIGNALLING_CHECK_MS)
+      const left = Math.max(untilRepeat(entry), entry.answered ? entry.answeredAt + SLOW_ANSWER_MS - Date.now() : 0)
+      if (left > 0) return wait(left)
+      countRepeat(entry)
       entry.returned = transport
       closeQuietly(transport)
       // The close has taken this entry out. The dial goes on, so a request that comes right now is not for a new one.
       if (!this.#peerConnections.has(remotePodId)) this.#peerConnections.set(remotePodId, entry)
     }
-    setTimeout(again, REGISTERED_PAUSE_MS)
+    const wait = (ms) => {
+      clearTimeout(entry.againTimer)
+      entry.againTimer = setTimeout(again, timerMs(ms))
+    }
+    wait(REGISTERED_PAUSE_MS)
   }
 
   /**
@@ -2112,11 +2139,13 @@ export class HandshakeCoordinator {
    */
   #replaceIfDeserted(remotePodId, entry) {
     const { transport, answeredAt } = entry
-    setTimeout(() => {
+    const replace = () => {
       if (entry.connected || entry.retried || entry.transport !== transport || this.#peerConnections.get(remotePodId) !== entry) return
+      if (this.#signalingClient.connected === false) return void setTimeout(replace, SIGNALLING_CHECK_MS) // no other offer could go out
       entry.deserted = transport
       closeQuietly(transport)
-    }, Math.max(0, answeredAt + SLOW_ANSWER_MS - Date.now()))
+    }
+    setTimeout(replace, Math.max(0, answeredAt + SLOW_ANSWER_MS - Date.now()))
   }
 
   /**
