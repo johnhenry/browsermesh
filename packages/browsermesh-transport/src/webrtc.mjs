@@ -15,6 +15,7 @@
 import { MeshTransport } from './transport.mjs'
 import { silentCatch } from './silent-catch.mjs'
 import { closePeerConnection } from './close-peer-connection.mjs'
+import { endsWithPage } from './internal/page-end.mjs'
 import { encodeWireData } from './wire-data.mjs'
 import { DataChannelSendQueue, resolveSendBuffer } from './data-channel-send-queue.mjs'
 import {
@@ -419,6 +420,7 @@ export class WebRTCPeerConnection {
   #requireCertificateCheck = false
   #certificateCheck = null      // null | 'matched' | 'unavailable' | 'mismatch'
   #certificateDone = null       // promise: the check has finished (and failed the binding if it must)
+  #closeOnPageHide = true
   #sendBuffer = null            // null (off) | { highWaterMark, lowWaterMark, maxQueuedBytes }
   #sendQueues = new WeakMap()   // data channel -> DataChannelSendQueue, only with #sendBuffer
 
@@ -474,16 +476,20 @@ export class WebRTCPeerConnection {
    *   lost with it, like frames in the SCTP send buffer. `maxQueuedBytes` makes `send()` throw
    *   `Send queue full` instead of holding more; without it the caller's flow control is the bound.
    *   See `queuedSends` and `data-channel-send-queue.mjs`.
+   * @param {boolean} [opts.closeOnPageHide=true] - In a browser: close the connection when the page goes away for good (closed,
+   *   reloaded, another address), so that the peer hears of it at once. A page that the browser may keep and show again
+   *   (`event.persisted`) is left alone.
    */
   constructor({
     localPodId, remotePodId, iceServers, iceTransportPolicy, onLog, disconnectedGraceMs = 5000,
     identity, requirePeerBinding = true, bindingTimeoutMs = DEFAULT_BINDING_TIMEOUT_MS,
     requireSignedDescription = false,
     checkCertificate = true, requireCertificateCheck = false,
-    sendBuffer,
+    sendBuffer, closeOnPageHide = true,
   } = {}) {
     if (!localPodId) throw new Error('localPodId is required')
     this.#sendBuffer = resolveSendBuffer(sendBuffer)
+    this.#closeOnPageHide = closeOnPageHide !== false
     this.#requireSignedDescription = requireSignedDescription === true
     if (!remotePodId) throw new Error('remotePodId is required')
     this.#checkCertificate = checkCertificate !== false
@@ -606,6 +612,7 @@ export class WebRTCPeerConnection {
     this.#dropOwnOffer()
     this.#forgetPeerOffers()
     const pc = this.#pc = this.#unanswered = new RTCPeerConnection(this.#rtcConfig())
+    if (this.#closeOnPageHide) endsWithPage(pc)
     // What was proven, was proven on the connection before this one.
     this.#resetBinding('offerer', null, null)
     this.#setupIceHandling()
@@ -785,6 +792,7 @@ export class WebRTCPeerConnection {
     this.#releasePeerConnection()
 
     const pc = this.#pc = new RTCPeerConnection(this.#rtcConfig())
+    if (this.#closeOnPageHide) endsWithPage(pc)
     // Before anything is awaited: what was proven, was proven on the connection before this one.
     this.#resetBinding('answerer', null, null)
     this.#setupIceHandling()
@@ -2234,6 +2242,7 @@ export class WebRTCMeshManager {
   #reconnectBaseDelayMs
   #disconnectedGraceMs
   #sendBuffer
+  #closeOnPageHide
   #identity
   #requirePeerBinding
   #bindingTimeoutMs
@@ -2261,6 +2270,7 @@ export class WebRTCMeshManager {
    *   `requireCertificateCheck` are passed along with it.
    * @param {{ highWaterMark: number, lowWaterMark?: number, maxQueuedBytes?: number }} [opts.sendBuffer] -
    *   Passed to every connection (see `WebRTCPeerConnection`). Off by default.
+   * @param {boolean} [opts.closeOnPageHide=true] - Passed to every connection (see `WebRTCPeerConnection`).
    */
   constructor({
     localPodId, iceServers, iceTransportPolicy, onLog,
@@ -2268,10 +2278,11 @@ export class WebRTCMeshManager {
     identity, requirePeerBinding = true, bindingTimeoutMs = DEFAULT_BINDING_TIMEOUT_MS,
     requireSignedDescription = false,
     checkCertificate = true, requireCertificateCheck = false,
-    sendBuffer,
+    sendBuffer, closeOnPageHide = true,
   } = {}) {
     if (!localPodId) throw new Error('localPodId is required')
     this.#sendBuffer = resolveSendBuffer(sendBuffer)
+    this.#closeOnPageHide = closeOnPageHide !== false
     this.#requireSignedDescription = requireSignedDescription
     if (identity && identity.podId !== localPodId) throw new Error('identity.podId must equal localPodId')
     this.#checkCertificate = checkCertificate
@@ -2378,6 +2389,7 @@ export class WebRTCMeshManager {
       iceTransportPolicy: this.#iceTransportPolicy,
       onLog: this.#onLog,
       disconnectedGraceMs: this.#disconnectedGraceMs,
+      closeOnPageHide: this.#closeOnPageHide,
       ...(this.#sendBuffer ? { sendBuffer: this.#sendBuffer } : {}),
       ...(this.#identity ? {
         identity: this.#identity,
