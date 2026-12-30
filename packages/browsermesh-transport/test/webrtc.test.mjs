@@ -2237,6 +2237,47 @@ describe('an offer after an attempt that came to nothing', () => {
     try { await run(conn, made, got, () => made.map((pc) => pc.closed)) } finally { conn.close(); globalThis.RTCPeerConnection = prev }
   }
 
+  it('abandonOffer(): the open connection before the offer is in use again (#715)', async () => {
+    await track(async (conn, made, got, closed) => {
+      assert.equal(conn.abandonOffer(), false, 'nothing to go back to')
+      await conn.createOffer()
+      assert.equal(conn.abandonOffer(), false, 'nor here')
+      const dc = _lastMockDC
+      await conn.handleAnswer({ type: 'answer', sdp: 'x' })
+      dc.onopen()
+      assert.equal(conn.abandonOffer(), false, 'it is open')
+      const states = []
+      conn.onStateChange((s) => states.push(s))
+      await conn.createOffer()
+      await conn.createOffer({ replace: true })
+      assert.equal(conn.isOpen, false)
+      assert.equal(conn.abandonOffer(), true)
+      assert.deepEqual(states, ['connecting', 'connected'])
+      assert.deepEqual(closed(), [false, true, true])
+      assert.equal(conn.isOpen, true)
+      dc.onmessage({ data: '"still"' })
+      assert.deepEqual(got, ['still'])
+      conn.send('hello')
+      dc.onclose()
+      assert.equal(conn.state, 'closed', 'its end counts again')
+    })
+  })
+
+  it('abandonOffer(): not once the offer has its answer, or the connection before is closed (#715)', async () => {
+    await track(async (conn) => {
+      await conn.createOffer()
+      const dc = _lastMockDC
+      dc.onopen()
+      await conn.createOffer()
+      await conn.handleAnswer({ type: 'answer', sdp: 'x' })
+      assert.equal(conn.abandonOffer(), false)
+      await conn.createOffer()
+      dc.onclose()
+      assert.equal(conn.abandonOffer(), false)
+      assert.equal(conn.state, 'connecting')
+    })
+  })
+
   it('one connection is kept, however often a new offer is made: the open one, or the last attempt (#701)', async () => {
     await track(async (conn, made, got, closed) => {
       for (let i = 0; i < 4; i++) await conn.createOffer()

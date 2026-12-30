@@ -701,8 +701,9 @@ export class PeerNode {
     for (const [, s] of this.#sessions) {
       if (s.pubKey !== pubKey || s.state !== 'active') continue;
       if (connectionId !== undefined && s.connectionId !== connectionId) continue;
-      // Prefer the most recently-created active (matching) session
-      if (!session || (s.connectedAt || 0) > (session.connectedAt || 0)) session = s;
+      // Prefer the most recently-created active (matching) session. One without a transport, which a dial that failed leaves,
+      // does not come before one that can send (#715).
+      if (!session || (s.transportInstance ? !session.transportInstance || (s.connectedAt || 0) > (session.connectedAt || 0) : !session.transportInstance && (s.connectedAt || 0) > (session.connectedAt || 0))) session = s;
     }
     if (!session) {
       throw new Error(`PeerNode.sendTo: no active session for pubKey ${pubKey}`);

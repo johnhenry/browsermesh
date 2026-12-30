@@ -636,6 +636,8 @@ export function createWebRTCTransportFactory({
     /** The dial failed with `err`, or because the connection is closed. @returns {Error} What to throw. */
     const failed = (err) => {
       const error = !err?.closedEarly && conn.state === 'closed' ? closedEarly(conn) : err
+      // If this side was connected to the peer before, and still is, that connection is used on (#715). Not if a new dial has begun already: that one says it then.
+      if (!gaveWay && (calls.get(key) ?? call) === call && conn.abandonOffer?.()) log('webrtc-negotiator:kept-the-connection-before', { remotePodId, connectionId })
       if (!error?.closedEarly) return error
       adapters.delete(conn) // it may have been made after the close, and say that it is connected
       // The stack closed it, and nobody wanted that: one more attempt, while somebody still waits.

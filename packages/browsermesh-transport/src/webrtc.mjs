@@ -326,9 +326,13 @@ export class WebRTCPeerConnection {
   /**
    * The connection that `createOffer()` left for the one it made, until that one is open or it ends. `proven`: what comes on it is
    * delivered; with an identity, only if the peer had proven on it that it is `#remotePodId`. There is never more than one.
-   * @type {{ pc: RTCPeerConnection, open: boolean, proven: boolean, channels: RTCDataChannel[] }|null}
+   * `restore` puts back what this side knew about it, for `abandonOffer()`.
+   * @type {{ pc: RTCPeerConnection, open: boolean, proven: boolean, channels: RTCDataChannel[], restore: () => void }|null}
    */
   #left = null
+
+  /** The connection that `createOffer()` made last, until an answer to its offer has been applied. */
+  #unanswered = null
 
   /** The connection whose control channel has opened. The peer may be using it before this side has checked its proof, so before `isOpen`. */
   #opened = null
@@ -598,7 +602,7 @@ export class WebRTCPeerConnection {
     this.#leavePeerConnection()
     this.#dropOwnOffer()
     this.#forgetPeerOffers()
-    const pc = this.#pc = new RTCPeerConnection(this.#rtcConfig())
+    const pc = this.#pc = this.#unanswered = new RTCPeerConnection(this.#rtcConfig())
     // What was proven, was proven on the connection before this one.
     this.#resetBinding('offerer', null, null)
     this.#setupIceHandling()
@@ -628,6 +632,32 @@ export class WebRTCPeerConnection {
     this.#setState('connecting')
     this.#log(`Created offer for ${this.#remotePodId}`)
     return { type: 'offer', sdp: offer.sdp, ...auth }
+  }
+
+  /**
+   * Give up the offer of `createOffer()`: no answer came, or none that could be used. If this side was connected before it, and
+   * that connection is still open, it is in use again, as if the offer had not been made: the peer has not closed it, so it has
+   * not taken the offer. An answer that comes later is refused. If the peer takes the offer after all, it closes that connection.
+   *
+   * @returns {boolean} Whether the connection from before is in use again. If not, nothing has changed.
+   */
+  abandonOffer() {
+    const left = this.#left
+    if (this.#state === 'closed' || !this.#pc || this.#unanswered !== this.#pc) return false
+    if (!left?.open || !left.proven || left.channels[0]?.readyState !== 'open' || ['failed', 'closed'].includes(left.pc.connectionState)) return false
+    this.#left = null
+    this.#releasePeerConnection()
+    this.#clearDisconnectedGrace()
+    this.#resetBinding(null, null, null)
+    this.#pendingRemoteCandidates = []
+    this.#unanswered = null
+    this.#pc = left.pc
+    left.restore()
+    this.#setupConnectionStateHandling()
+    if (left.pc.connectionState === 'disconnected') this.#startDisconnectedGrace()
+    this.#log(`The offer to ${this.#remotePodId} was given up; the connection from before is in use again`)
+    this.#setState('connected')
+    return true
   }
 
   /**
@@ -900,6 +930,7 @@ export class WebRTCPeerConnection {
       throw Object.assign(new Error('Ignored: an answer to an earlier offer'), { ignored: true })
     }
     await this.#applyRemote(pc, { type: 'answer', sdp: answer.sdp })
+    if (this.#unanswered === pc) this.#unanswered = null
     const generation = generationOf(this.#sentOfferSdp)
     for (const past of this.#ownGenerations) if (past !== null && past !== generation) this.#ownPastGenerations.add(past)
     this.#ownPastGenerations.delete(generation)
@@ -1609,7 +1640,7 @@ export class WebRTCPeerConnection {
   #leavePeerConnection() {
     const pc = this.#pc
     if (!pc) return
-    const left = { pc, open: this.#opened === pc, proven: this.isOpen && (!this.#identity || this.#bound), channels: [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()].filter(Boolean) }
+    const left = { pc, open: this.#opened === pc, proven: this.isOpen && (!this.#identity || this.#bound), channels: [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()].filter(Boolean), restore: this.#keepState() }
     this.#dataChannel = null
     this.#bulkChannel = null
     this.#extraChannels.clear()
@@ -1619,6 +1650,41 @@ export class WebRTCPeerConnection {
     this.#letGo()
     this.#left = left
     pc.onconnectionstatechange = () => { if (pc.connectionState === 'closed' || pc.connectionState === 'failed') this.#letGo(pc) }
+  }
+
+  /** What this side knows about the connection in use. @returns {() => void} Puts it back. */
+  #keepState() {
+    const [dataChannel, bulkChannel, extras, opened] = [this.#dataChannel, this.#bulkChannel, [...this.#extraChannels], this.#opened]
+    const [role, offerSdp, answerSdp, bound, certificateCheck] = [this.#role, this.#offerSdp, this.#answerSdp, this.#bound, this.#certificateCheck]
+    const [sentOfferSdp, descriptionVerified] = [this.#sentOfferSdp, this.#descriptionVerified] // `descriptionFailure` stays: why an answer was refused
+    const [answeredOffer, ignoredOffer, peerGeneration, peerRestarts] = [this.#answeredOffer, this.#ignoredOffer, this.#peerGeneration, this.#peerRestarts]
+    const [pastGenerations, ownGenerations, ownPastGenerations] = [new Map(this.#pastGenerations), this.#ownGenerations, new Set(this.#ownPastGenerations)]
+    // An ICE restart that was under way: its offer can go out again, and has to, as no other can be made before it has its answer.
+    const own = this.#ownOffer?.offer ? { ...this.#ownOffer, at: -Infinity, resend: null, stop: () => {} } : null
+    const isOpen = (dc) => dc?.readyState === 'open'
+    return () => {
+      this.#dataChannel = dataChannel
+      this.#bulkChannel = isOpen(bulkChannel) ? bulkChannel : null
+      this.#extraChannels = new Map(extras.filter(([, dc]) => isOpen(dc)))
+      this.#opened = opened
+      this.#role = role
+      this.#offerSdp = offerSdp
+      this.#answerSdp = answerSdp
+      this.#bound = bound
+      this.#proofSeen = bound
+      this.#bindingStarted = bound
+      this.#certificateCheck = certificateCheck
+      this.#sentOfferSdp = sentOfferSdp
+      this.#descriptionVerified = descriptionVerified
+      this.#answeredOffer = answeredOffer
+      this.#ignoredOffer = ignoredOffer
+      this.#peerGeneration = peerGeneration
+      this.#peerRestarts = peerRestarts
+      this.#pastGenerations = pastGenerations
+      this.#ownGenerations = ownGenerations
+      this.#ownPastGenerations = ownPastGenerations
+      this.#ownOffer = own
+    }
   }
 
   /** Close the connection that was left, if there is one (and it is `pc`). */
