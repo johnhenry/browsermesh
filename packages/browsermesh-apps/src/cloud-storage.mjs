@@ -256,6 +256,7 @@
  *     an object that was put here, and finds it. Also when `put()` has answered
  *     `'local-only'` before that, and with `replicaCatchUp` also when the replica was away.
  *   - `cloud-storage:entry-not-kept` `{bucket, from, key}` -- `manifest-sync:entry-not-kept`, see there.
+ *   - `cloud-storage:entries-early` `{bucket, pubKey, keys}` -- `manifest-sync:entries-early`, see there.
  *   - `cloud-storage:get-completed` `{bucket, key}`
  *   - `cloud-storage:delete-completed` `{bucket, key}`
  *   - `cloud-storage:admin-bootstrapped` `{bucket}` -- `becomeAdmin()` finished.
@@ -649,6 +650,7 @@ export class CloudStorage {
     this.#chunkReplicationApi = chunkReplicationHandle.api
     manifestSyncHandle.on('manifest-sync:entry-not-kept', ({ from, key }) => this.#events.emit('cloud-storage:entry-not-kept', { bucket, from, key }))
     // A replica was designated, or its store was opened anew.
+    manifestSyncHandle.on('manifest-sync:entries-early', ({ pubKey, keys }) => this.#events.emit('cloud-storage:entries-early', { bucket, pubKey, keys }))
     manifestSyncHandle.on('manifest-sync:watching', ({ pubKey }) => chunkReplicationHandle.api.catchUp(pubKey))
     manifestSyncHandle.on('manifest-sync:peer-restarted', ({ pubKey }) => chunkReplicationHandle.api.catchUp(pubKey, { restarted: true }))
     manifestSyncHandle.on('manifest-sync:peer-confirms', ({ pubKey }) => chunkReplicationHandle.api.catchUp(pubKey, { onlyUnfinished: true }))

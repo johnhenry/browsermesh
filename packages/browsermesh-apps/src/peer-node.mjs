@@ -4,13 +4,15 @@
  * Wires together IdentityWallet, PeerRegistry, DiscoveryManager,
  * MeshTransportNegotiator, and AuditChain into a unified PeerNode
  * lifecycle. All subsystems are accepted via dependency injection --
- * no imports at module level.
+ * no imports of them at module level.
  *
  * No browser-only imports at module level.
  *
  * Run tests:
  *   cd packages/browsermesh-apps && node --import ./test/_setup-globals.mjs --test test/peer-node.test.mjs
  */
+
+import { LargeMessages, LargeMessageBudget, largeFrame, tooLargeFor } from './internal/large-messages.mjs'
 
 // ---------------------------------------------------------------------------
 // Valid lifecycle states
@@ -88,6 +90,9 @@ export class PeerNode {
    *  to surface a pod-level message bus on top of per-transport
    *  inbound bytes. */
   #dataListeners = new Set()
+
+  /** For each session, the messages that are sent in pieces. @type {WeakMap<object, LargeMessages>} */
+  #large = new WeakMap()
 
   /** @type {Function|null} bound peer connect listener for cleanup */
   #boundPeerConnect = null
@@ -225,7 +230,10 @@ export class PeerNode {
       this.#registry.disconnectAll()
 
       // Clear all sessions
-      for (const session of this.#sessions.values()) session.state = 'removed'
+      for (const session of this.#sessions.values()) {
+        session.state = 'removed'
+        this.#large.get(session)?.reset()
+      }
       this.#sessions.clear()
 
       // Log shutdown to audit chain
@@ -318,6 +326,7 @@ export class PeerNode {
     for (const [sessionId, session] of this.#sessions) {
       if (session.pubKey === pubKey) {
         session.state = 'removed' // the transport stays open
+        this.#large.get(session)?.reset()
         this.#sessions.delete(sessionId)
       }
     }
@@ -501,6 +510,7 @@ export class PeerNode {
     })
 
     // The peer started over on the connection this node held open: whatever ran over the old one (a mesh-channel link) is over.
+    if (restarted) this.#large.get(session).reset()
     if (restarted) this.#emit('peer:transport-restart', { pubKey, sessionId: session.sessionId, transport: transportType, connectionId })
 
     await this.#audit('peer-node:connect', {
@@ -581,6 +591,16 @@ export class PeerNode {
       connectedAt: Date.now(),
       state: 'active',
     }
+    const other = [...this.#sessions.values()].find((s) => s.pubKey === pubKey && this.#large.has(s))
+    this.#large.set(session, new LargeMessages({
+      budget: this.#large.get(other)?.budget ?? new LargeMessageBudget(),
+      send: (frame, channel) => (session.state === 'active' && transportInstance ? this.#handOver(session, frame, channel) : Promise.reject(new Error('the session has ended'))),
+      deliver: (data) => {
+        // As the transport hands over a message that came whole: a WebRTC connection has parsed it.
+        if (typeof data === 'string' && transportType === 'webrtc') try { data = JSON.parse(data) } catch { /* it is text */ }
+        this.#deliver(session, data)
+      },
+    }))
     this.#sessions.set(sessionId, session)
     try {
       this.#listenTo(session)
@@ -602,6 +622,21 @@ export class PeerNode {
     }
   }
 
+  /** Hand a message of the peer to everybody who listens. */
+  #deliver(session, data) {
+    if (session.state !== 'active') return
+    const { sessionId, pubKey, connectionId, transport } = session
+    for (const cb of this.#dataListeners) {
+      try { cb(pubKey, data, { sessionId, transport, connectionId, identityProven: this.#isProven(session) }) }
+      catch (err) { this.#onLog('peer-node:data-listener-error', { error: err?.message || String(err) }) }
+    }
+  }
+
+  /** Hand one message to the transport of the session. */
+  #handOver({ transportInstance }, data, channel) {
+    return channel === undefined ? transportInstance.send(data) : transportInstance.send(data, { channel })
+  }
+
   /** Set the listeners of a new session on its transport. */
   #listenTo(session) {
     const { sessionId, pubKey, connectionId, transport: transportType, transportInstance } = session
@@ -619,10 +654,9 @@ export class PeerNode {
     // session that this node ended before its transport closed (`'removed'`): a channel link to the peer ends with it.
     listen('onMessage', 'message', (data) => {
       if (session.state !== 'active') return
-      for (const cb of this.#dataListeners) {
-        try { cb(pubKey, data, { sessionId, transport: transportType, connectionId, identityProven: this.#isProven(session) }) }
-        catch (err) { this.#onLog('peer-node:data-listener-error', { error: err?.message || String(err) }) }
-      }
+      const frame = largeFrame(data)
+      if (frame) this.#large.get(session).receive(frame)
+      else this.#deliver(session, data)
     })
 
     // Bonus wiring for issue #110: surface a transport's own native
@@ -638,6 +672,7 @@ export class PeerNode {
     // mesh-keepalive.mjs (issue #110) listens for these as a stronger,
     // immediate complement to its own ping/pong liveness probing.
     listen('onClose', 'close', () => {
+      this.#large.get(session).reset() // also for a link that is dialled again: pieces were lost with it
       if (session.state === 'closed') return
       // A session lives as long as its transport: once a transport that is finished (`state` is `'closed'`: a WebRTC
       // connection that closed does not come back) says it closed, the session is no longer active (`hasActiveSession`
@@ -689,6 +724,15 @@ export class PeerNode {
    *   has accepted the send (transport-defined; some are fire-and-
    *   forget, others await an ack).
    *
+   * A message that is too large for the link (more than 262,144 bytes over
+   * WebRTC, 1 MiB over wsh) is sent in pieces, up to 4 MiB, if the node of the
+   * peer reads them; it arrives there as one. The promise resolves when the
+   * peer has all of it, and rejects with the `code` `MESSAGE_TOO_LARGE` above
+   * 4 MiB, or `LARGE_MESSAGE_LOST` if the peer did not take it or the session
+   * ended. A peer on an earlier release is sent no pieces, and the promise
+   * rejects with the error of the link, the first time after 5 s. Smaller
+   * messages that are sent meanwhile arrive before the large one.
+   *
    * @example
    *   await peerNode.sendTo('podid_abc', JSON.stringify({ type: 'ping' }));
    */
@@ -718,9 +762,10 @@ export class PeerNode {
         throw new TypeError(`PeerNode.sendTo: unknown channel ${JSON.stringify(channel)} for ${pubKey} (open it with transport.openChannel())`);
       }
     }
-    return channel === undefined
-      ? session.transportInstance.send(data)
-      : session.transportInstance.send(data, { channel });
+    const large = tooLargeFor(session.transport, data);
+    // A peer that cannot read pieces: the link says that the message is too large, as it always did.
+    if (large && await this.#large.get(session).send(large, channel)) return undefined;
+    return this.#handOver(session, data, channel);
   }
 
   /**
@@ -868,6 +913,7 @@ export class PeerNode {
           }
         }
         if (session.state === 'active') session.state = 'removed' // it says later that it has closed
+        this.#large.get(session)?.reset()
         this.#sessions.delete(sessionId)
         this.#onLog('peer-node:session:closed', { sessionId, pubKey })
       }

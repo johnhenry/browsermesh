@@ -1,6 +1,6 @@
 // What happens to values that are larger than one message of a data channel (262,144 bytes), over a real connection between two
-// PeerNodes (#565): the store of MeshKv goes out in pages, and a peer that asks for something too large is told so at once.
-// The same cases, and more, over an in-memory link: ../link-limit.test.mjs. The set-up is that of cloud-storage.test.mjs.
+// PeerNodes (#565): the store of MeshKv goes out in pages, other messages in pieces up to 4 MiB, and a peer that asks for something
+// larger is told so at once. The same cases, and more, over an in-memory link: ../link-limit.test.mjs, ../large-messages.test.mjs. The set-up is that of cloud-storage.test.mjs.
 import 'fake-indexeddb/auto'
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -149,20 +149,40 @@ describeIfReal('values larger than one message, over a real WebRTC connection', 
     assert.ok(nodeA.hasActiveSession(nodeB.podId))
   })
 
-  it('mesh-rpc and files: an answer that is too large is an error that says so', { timeout: 30_000 }, async () => {
-    const large = 'x'.repeat(300_000)
+  it('a message of 4 MiB arrives, on both channels and both ways at once, and small ones pass it', { timeout: 60_000 }, async () => {
+    const got = { a: [], b: [] }
+    const stop = [nodeA.onIncomingData((_, data) => { if (data?.type === 'large') got.a.push(data) }), nodeB.onIncomingData((_, data) => { if (data?.type === 'large') got.b.push(data) })]
+    const message = (n) => ({ type: 'large', n, body: String(n).repeat(4 * 1024 * 1024 - 60) })
+    try {
+      const sending = [nodeA.sendTo(nodeB.podId, message(1)), nodeB.sendTo(nodeA.podId, message(2)), nodeA.sendTo(nodeB.podId, message(3), { channel: 'bulk' })]
+      await nodeA.sendTo(nodeB.podId, { type: 'large', n: 0 })
+      await Promise.all(sending)
+      assert.equal(got.b[0].n, 0)
+      assert.deepEqual(got.a, [message(2)])
+      assert.deepEqual(got.b.slice(1).sort((x, y) => x.n - y.n), [message(1), message(3)])
+      await assert.rejects(nodeA.sendTo(nodeB.podId, { type: 'large', body: 'x'.repeat(4 * 1024 * 1024) }), { code: 'MESSAGE_TOO_LARGE' })
+      assert.ok(nodeA.hasActiveSession(nodeB.podId))
+    } finally {
+      for (const off of stop) off()
+    }
+  })
+
+  it('mesh-rpc and files: a large answer arrives, and one that is too large is an error that says so', { timeout: 30_000 }, async () => {
+    const [large, tooLarge] = ['x'.repeat(300_000), 'x'.repeat(4_500_000)]
     nodeB.registry.grantCapabilities(nodeA.podId, ['files:read'])
     const handles = [
-      apps.attachService(nodeB, undefined, apps.createMeshRpcService({ onRequest: ({ path }) => ({ body: path === '/large' ? large : 'small' }) })),
-      apps.attachService(nodeB, undefined, apps.createFileShareService({ fs: { list: async () => [], read: async () => ({ data: large, size: large.length }) } })),
+      apps.attachService(nodeB, undefined, apps.createMeshRpcService({ onRequest: ({ path }) => ({ body: { '/large': large, '/too-large': tooLarge }[path] ?? 'small' }) })),
+      apps.attachService(nodeB, undefined, apps.createFileShareService({ fs: { list: async () => [], read: async (path) => { const data = path === 'large.txt' ? large : tooLarge; return { data, size: data.length } } } })),
     ]
     const rpc = apps.attachService(nodeA, undefined, apps.createMeshRpcService())
     const files = apps.attachService(nodeA, undefined, apps.createFileShareService())
     try {
-      const answer = await rpc.api.request(nodeB.podId, { path: '/large' })
+      assert.equal((await rpc.api.request(nodeB.podId, { path: '/large' })).body, large)
+      assert.equal((await files.api.readFile(nodeB.podId, 'large.txt')).data, large)
+      const answer = await rpc.api.request(nodeB.podId, { path: '/too-large' })
       assert.equal(answer.status, 500)
       assert.match(answer.body.error, /could not be sent/)
-      await assert.rejects(files.api.readFile(nodeB.podId, 'large.txt'), /could not be sent/)
+      await assert.rejects(files.api.readFile(nodeB.podId, 'too-large.txt'), /could not be sent/)
       assert.equal((await rpc.api.request(nodeB.podId, { path: '/small' })).body, 'small')
     } finally {
       for (const handle of [...handles, rpc, files]) await handle.teardown()

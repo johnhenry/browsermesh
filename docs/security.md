@@ -1073,7 +1073,7 @@ Package: `browsermesh-sync`.
 - **Integrity.** File chunks are content-addressed (SHA-256 hex by default;
   `format: 'cidv1'` is opt-in) and a received chunk whose hash does not match is
   refused. There is no sender authentication or encryption.
-- **Bounded.** Chunk size 256 KiB, 16 concurrent chunks, offer expiry 5 minutes.
+- **Bounded.** Chunk size 128 KiB, 16 concurrent chunks, offer expiry 5 minutes.
   No cap on total transfer size (the offer's `totalSize` is the sender's), and
   `DeltaLog` has no size limit by default.
 - **Replicated stores in `browsermesh-apps`** add checks on top: `mesh-kv`
