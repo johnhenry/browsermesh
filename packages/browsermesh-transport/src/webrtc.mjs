@@ -331,6 +331,9 @@ export class WebRTCPeerConnection {
    */
   #left = null
 
+  /** The connection on which an offer of `reconnect()` was being made as `createOffer()` began, once it is in use again. Its stack may have made it. */
+  #halfMade = null
+
   /** The connection that `createOffer()` made last, until an answer to its offer has been applied. */
   #unanswered = null
 
@@ -1271,7 +1274,9 @@ export class WebRTCPeerConnection {
     }
     if (this.#ownOffer && this.#isLost(this.#ownOffer)) return this.#sendAgain(this.#ownOffer)
     const signalingState = pc.signalingState
-    if (signalingState !== undefined && signalingState !== 'stable') {
+    // node-datachannel: the offer is there, but it was never given out, so nobody will answer it. It is given out now (#735).
+    const made = this.#halfMade === pc && signalingState === 'have-local-offer' && pc.localDescription?.sdp ? { type: 'offer', sdp: pc.localDescription.sdp } : null
+    if (signalingState !== undefined && signalingState !== 'stable' && !made) {
       this.#log(`ICE restart for ${this.#remotePodId} skipped: negotiation already in flight (${signalingState})`)
       return null
     }
@@ -1286,9 +1291,9 @@ export class WebRTCPeerConnection {
     const before = generationOf(pc.localDescription?.sdp)
     const gaveWay = () => this.#ownOffer !== own
     try {
-      const offer = await this.#step(pc, () => Promise.race([this.#makeOffer(pc), stopped]))
+      const offer = made ?? await this.#step(pc, () => Promise.race([this.#makeOffer(pc), stopped]))
       if (gaveWay()) return null
-      await this.#step(pc, () => pc.setLocalDescription(offer))
+      if (!made) await this.#step(pc, () => pc.setLocalDescription(offer))
       if (gaveWay()) return null
       const auth = await this.#signOutgoing('offer', offer.sdp)
       if (gaveWay()) return null
@@ -1370,6 +1375,7 @@ export class WebRTCPeerConnection {
     clearTimeout(this.#ownOffer?.resend)
     this.#ownOffer?.stop()
     this.#ownOffer = null
+    this.#halfMade = null
   }
 
   /**
@@ -1661,6 +1667,7 @@ export class WebRTCPeerConnection {
     const [pastGenerations, ownGenerations, ownPastGenerations] = [new Map(this.#pastGenerations), this.#ownGenerations, new Set(this.#ownPastGenerations)]
     // An ICE restart that was under way: its offer can go out again, and has to, as no other can be made before it has its answer.
     const own = this.#ownOffer?.offer ? { ...this.#ownOffer, at: -Infinity, resend: null, stop: () => {} } : null
+    const halfMade = this.#ownOffer?.offer === null ? this.#pc : null
     const isOpen = (dc) => dc?.readyState === 'open'
     return () => {
       this.#dataChannel = dataChannel
@@ -1684,6 +1691,7 @@ export class WebRTCPeerConnection {
       this.#ownGenerations = ownGenerations
       this.#ownPastGenerations = ownPastGenerations
       this.#ownOffer = own
+      this.#halfMade = halfMade
     }
   }
 

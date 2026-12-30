@@ -577,7 +577,7 @@ export function createWebRTCTransportFactory({
       log('webrtc-negotiator:joined-dial', { remotePodId, connectionId })
       call.joined()
     } else {
-      call = { waiting: 0, joined: () => {} }
+      call = { waiting: 0, joined: () => {} } // a call in the same moment as this one knows no more than it does: no second offer for it (#736)
       call.answered = new Promise((resolve) => { call.isAnswered = resolve })
       call.ended = new Promise((resolve, reject) => { call.end = reject })
       call.ended.catch(() => {}) // also when nobody waits any more
