@@ -1,5 +1,6 @@
 import { silentCatch } from './silent-catch.mjs'
 import { closePeerConnection } from './close-peer-connection.mjs'
+import { endsWithPage } from './internal/page-end.mjs'
 import { encodeWireData } from './wire-data.mjs'
 import { resolveIceTransportPolicy } from './webrtc.mjs'
 import { DataChannelSendQueue, resolveSendBuffer } from './data-channel-send-queue.mjs'
@@ -654,6 +655,9 @@ export class WebRTCTransport {
   /** `null` (off) or the resolved `sendBuffer` option. */
   #sendBuffer = null;
 
+  /** The `closeOnPageHide` option. */
+  #closeOnPageHide = true;
+
   /** Data channel -> DataChannelSendQueue, only with `sendBuffer`. */
   #sendQueues = new WeakMap();
 
@@ -674,10 +678,14 @@ export class WebRTCTransport {
    *   sent on `bufferedamountlow` (threshold `lowWaterMark`, default 0). Frames held when a
    *   channel closes are lost with it. `maxQueuedBytes` makes `send()` throw `Send queue full`.
    *   See `data-channel-send-queue.mjs`.
+   * @param {boolean} [opts.closeOnPageHide=true] - In a browser: close the connection when the page goes away for good (closed,
+   *   reloaded, another address), so that the peer hears of it at once. A page that the browser may keep and show again
+   *   (`event.persisted`) is left alone.
    * @param {Function} [opts._RTCPeerConnection] - Injectable constructor
    */
   constructor(opts = {}) {
     this.#sendBuffer = resolveSendBuffer(opts.sendBuffer);
+    this.#closeOnPageHide = opts.closeOnPageHide !== false;
     if (!opts.localPodId) throw new Error('localPodId is required');
     if (!opts.remotePodId) throw new Error('remotePodId is required');
     if (!opts.signaler) throw new Error('signaler is required');
@@ -881,6 +889,7 @@ export class WebRTCTransport {
     this.#describedAt = null;
     this.#offeredIceUfrag = null;
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
+    if (this.#closeOnPageHide) endsWithPage(this.#pc);
 
     // Listen for local ICE candidates
     const pc = this.#pc;
@@ -985,6 +994,7 @@ export class WebRTCTransport {
     this.#describedAt = null;
     this.#offeredIceUfrag = null;
     this.#pc = new this.#RTCPeerConnectionCtor(this.#config);
+    if (this.#closeOnPageHide) endsWithPage(this.#pc);
 
     // Mirror connect()'s wiring, which this answerer path was missing
     // entirely: without it, this side's own gathered ICE candidates were
@@ -1546,6 +1556,9 @@ export class TransportFactory {
   /** @type {'all'|'relay'|undefined} */
   #iceTransportPolicy;
 
+  /** @type {boolean|undefined} */
+  #closeOnPageHide;
+
   /** @type {Function|null} */
   #WebSocketCtor;
 
@@ -1563,6 +1576,7 @@ export class TransportFactory {
    *   for every `'webrtc'` transport this factory creates (a per-call
    *   `opts.iceTransportPolicy` overrides it). `'relay'` = TURN-only, see
    *   {@link WebRTCTransport}.
+   * @param {boolean} [opts.closeOnPageHide=true] - The same for its `closeOnPageHide`.
    * @param {Function} [opts._WebSocket] - Injectable WebSocket constructor
    * @param {Function} [opts._RTCPeerConnection] - Injectable RTCPeerConnection constructor
    * @param {Function} [opts._WebTransport] - Injectable WebTransport constructor
@@ -1571,6 +1585,7 @@ export class TransportFactory {
     this.#preferredOrder = opts.preferredOrder || ['webrtc', 'wsh-wt', 'wsh-ws'];
     this.#natTraversal = opts.natTraversal || null;
     this.#iceTransportPolicy = opts.iceTransportPolicy;
+    this.#closeOnPageHide = opts.closeOnPageHide;
     this.#WebSocketCtor = opts._WebSocket !== undefined ? opts._WebSocket : (globalThis.WebSocket || null);
     this.#RTCPeerConnectionCtor = opts._RTCPeerConnection !== undefined ? opts._RTCPeerConnection : (globalThis.RTCPeerConnection || null);
     this.#WebTransportCtor = opts._WebTransport !== undefined ? opts._WebTransport : (globalThis.WebTransport || null);
@@ -1599,6 +1614,7 @@ export class TransportFactory {
         return new WebRTCTransport({
           ...opts,
           iceTransportPolicy: opts?.iceTransportPolicy ?? this.#iceTransportPolicy,
+          closeOnPageHide: opts?.closeOnPageHide ?? this.#closeOnPageHide,
           _RTCPeerConnection: this.#RTCPeerConnectionCtor,
         });
       case 'wsh-wt':

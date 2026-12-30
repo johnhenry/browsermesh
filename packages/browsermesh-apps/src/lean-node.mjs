@@ -9,7 +9,7 @@
  *   -> `WebRTCMeshManager` + `MeshSignalingChannel` -> `MeshTransportNegotiator` with the `webrtc` adapter -> `PeerNode`
  *
  * It takes the options of `createMeshNode` that mean the same thing here (`label`, `identityManager`, `signalingTransport`,
- * `iceServers`, `webrtcIdentityBinding`, `webrtcAllowUnboundPeers`, `webrtcBindingTimeoutMs`, `webrtcSendBuffer`,
+ * `iceServers`, `webrtcIdentityBinding`, `webrtcAllowUnboundPeers`, `webrtcBindingTimeoutMs`, `webrtcSendBuffer`, `webrtcCloseOnPageHide`,
  * `maxHalfOpenInbound`, `halfOpenTimeoutMs`, `capabilities`, `skipBoot`, `onLog`) and returns the same kind of node (`podId`, `registry`, `connectToPeer`,
  * `sendTo`, `shutdown`, plus `meshManager`, `signaling` and `transportNegotiator`). Services are attached the usual way:
  * `attachService(node, undefined, createMeshProtocolService())`, both exported here so one import line reaches everything a
@@ -46,6 +46,7 @@ export { attachService, createMeshProtocolService, PeerRegistry, PeerNode, MeshI
  * @param {number} [options.webrtcBindingTimeoutMs]
  * @param {{ highWaterMark: number, lowWaterMark?: number, maxQueuedBytes?: number }} [options.webrtcSendBuffer] - off unless given:
  *   the `sendBuffer` option of the node's `WebRTCMeshManager` (hold frames above a `bufferedAmount` high-water mark; see `createMeshNode`)
+ * @param {boolean} [options.webrtcCloseOnPageHide=true] - close the connections when the page goes away for good (see `createMeshNode`)
  * @param {number} [options.maxHalfOpenInbound]
  * @param {number} [options.halfOpenTimeoutMs]
  * @param {string[]} [options.capabilities]
@@ -63,6 +64,7 @@ export async function createLeanMeshNode(options = {}) {
     webrtcAllowUnboundPeers = false,
     webrtcBindingTimeoutMs,
     webrtcSendBuffer,
+    webrtcCloseOnPageHide = true,
     maxHalfOpenInbound,
     halfOpenTimeoutMs,
     capabilities = [],
@@ -104,6 +106,7 @@ export async function createLeanMeshNode(options = {}) {
     onLog,
     ...(bindingIdentity ? { identity: bindingIdentity, requirePeerBinding: !webrtcAllowUnboundPeers, bindingTimeoutMs: webrtcBindingTimeoutMs } : {}),
     ...(webrtcSendBuffer !== undefined && webrtcSendBuffer !== null ? { sendBuffer: webrtcSendBuffer } : {}),
+    closeOnPageHide: webrtcCloseOnPageHide,
   })
   const signaling = new MeshSignalingChannel({ localPodId: podId, transport: signalingTransport, onLog })
   await signaling.open()

@@ -325,6 +325,11 @@ It needs a `@johnhenry/browsermesh-transport` that has the `sendBuffer` option
 README for what the queue does when a channel closes or `maxQueuedBytes` is
 reached.
 
+**A page that goes away closes its connections** (`webrtcCloseOnPageHide`, on by default), so that its peers hear of a closed
+tab at once and not after up to 30 s. `createMeshNode({ webrtcCloseOnPageHide: false })` turns it off. See
+[`closeOnPageHide`](https://github.com/johnhenry/browsermesh/blob/main/packages/browsermesh-transport/README.md#when-the-page-goes-away-closeonpagehide)
+for what it does not cover.
+
 **Half-open inbound connections are bounded.** The standing offer handler of
 `createWebRTCTransportFactory()` answers every inbound offer, but at most
 `maxHalfOpenInbound` (default 64) inbound connections may be connecting (answered,
