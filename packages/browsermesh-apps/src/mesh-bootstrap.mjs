@@ -393,6 +393,8 @@ import { registerOrchestratorTools } from './mesh-orchestrator-tools.mjs'
  *   while a data channel's `bufferedAmount` is above `highWaterMark` (bytes) and resumes, in order, on `bufferedamountlow`
  *   (`lowWaterMark`, default 0). Needs a `@johnhenry/browsermesh-transport` that has the `sendBuffer` option; an older one
  *   ignores it. Without it nothing changes: every frame goes straight to `RTCDataChannel.send()`.
+ * @param {boolean} [options.webrtcCloseOnPageHide=true] - In a browser: close the WebRTC connections when the page goes away for
+ *   good, so that the peers hear of it at once. `false` turns it off. Passed on as `closeOnPageHide`; an older transport ignores it.
  * @param {object} [options.admission] - Opt in to link admission (`docs/design/link-admission.md`): `{ decide, handler,
  *   maxRestricted = 8, deadlineMs = 10000, maxFrameBytes = 16384, onEvent }` as for `createLinkAdmission()`, or a seam it built.
  *   Inbound WebRTC sessions are then asked of `decide({ peerKey, transport: 'webrtc', proven })` before they are adopted
@@ -895,6 +897,7 @@ export async function createMeshNode(options = {}) {
     webrtcAllowUnboundPeers = false,
     webrtcBindingTimeoutMs,
     webrtcSendBuffer,
+    webrtcCloseOnPageHide = true,
     enableAudit = false,
     auditChain: providedAuditChain,
     auditChainId,
@@ -1132,6 +1135,7 @@ export async function createMeshNode(options = {}) {
       bindingTimeoutMs: webrtcBindingTimeoutMs,
     } : {}),
     ...(webrtcSendBuffer !== undefined && webrtcSendBuffer !== null ? { sendBuffer: webrtcSendBuffer } : {}),
+    closeOnPageHide: webrtcCloseOnPageHide,
   })
   const signaling = new MeshSignalingChannel({ localPodId: podId, transport: effectiveSignalingTransport, onLog })
   await signaling.open()
