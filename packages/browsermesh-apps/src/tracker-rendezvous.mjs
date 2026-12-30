@@ -290,16 +290,17 @@ export async function createTrackerRendezvous({ rendezvous, podId, makeConnectio
     started = true
     announce()
   }
+  const stop = () => { started = true; leave('stopped') } // before it has begun, too: it does not begin then
   return {
     /** Join the trackers, once. */
     start: begin,
     /** @returns {{ state: 'announcing'|'linked'|'stopped', links: string[], lastAnnounce: number|null, lastError: string|null }} */
     status: () => ({ state, links: [...links.keys()], lastAnnounce, lastError }),
     /** Leave the trackers for good. Links that are open stay. */
-    stop: () => leave('stopped'),
+    stop,
     /** The same, and close the links too. */
     close() {
-      leave('stopped')
+      stop()
       for (const conn of [...links.values()]) close(conn)
     },
   }

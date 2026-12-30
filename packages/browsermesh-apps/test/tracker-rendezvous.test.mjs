@@ -273,6 +273,15 @@ describe('tracker rendezvous', () => {
     assert.deepEqual([a.rendezvous.status().state, a.links[0].conn.state, b.links[0].conn.state], ['stopped', 'closed', 'closed'])
   })
 
+  it('stop() before start() is for good too', async () => {
+    const tracker = fakeTracker()
+    const a = await member(tracker, 'pod-a')
+    a.rendezvous.stop()
+    a.rendezvous.start()
+    await settle()
+    assert.deepEqual([tracker.opened, a.rendezvous.status().state], [0, 'stopped'])
+  })
+
   it('an offer that nobody answers is closed after 50 s', async (t) => {
     const tracker = fakeTracker()
     const a = await member(tracker, 'pod-a')
