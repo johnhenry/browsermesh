@@ -1585,6 +1585,32 @@ describe('HandshakeCoordinator: a connected peer was away and is back (#562)', (
     assert.equal(next.session, first)
   })
 
+  for (const stays of ['lo', 'hi']) {
+    it(`the peer is back again and again, and ${stays} closes nothing: the two oldest and the newest connection stay`, async () => {
+      const { w, first, peer } = await connected(stays)
+      const all = [first.transport]
+      for (let i = 0; i < 6; i += 1) {
+        if (i > 0) w[peer] = w.reload(id[peer])
+        back(w, stays)
+        const o = outcome(w[stays].coord.connectToPeer(other[stays]))
+        await run(300)
+        assert.equal(o.session?.transport.state, 'connected')
+        assert.equal(o.session.previous, all[Math.min(i, 1)])
+        all.push(o.session.transport)
+      }
+      assert.deepEqual(all.map((t) => t.state === 'connected'), [true, true, false, false, false, false, true])
+      assert.equal(w[stays].live().length, 3)
+      await all[0].close()
+      await all[1].close()
+      w[peer] = w.reload(id[peer])
+      back(w, stays)
+      const o = outcome(w[stays].coord.connectToPeer(other[stays]))
+      await run(300)
+      assert.equal(o.session.previous, all[6], 'those that are closed do not count')
+      assert.equal(w[stays].live().length, 2)
+    })
+  }
+
   it('an offer names the connection that is still open, and only then', async () => {
     const { w } = await connected('lo')
     back(w, 'lo')

@@ -1240,6 +1240,9 @@ const RETURN_CHECK_MS = 3000
 /** The same when somebody has answered but no connection has come of it: the dial then returns the one that is there, and the new one may still open. */
 const RETURN_REACTING_MS = 10_000
 
+/** How many connections with a peer stay open beside the newest one, for an application that does not close them. */
+const MAX_PREVIOUS = 2
+
 /** How often a pause looks whether signalling is still there. A signalling client does not have to tell when it closes. */
 const PAUSE_CHECK_MS = 100
 
@@ -1412,6 +1415,9 @@ export class HandshakeCoordinator {
 
   /** When a peer whose offer was answered in vain may be answered again. @type {Map<string, number>} */
   #answerFrom = new Map()
+
+  /** By peer: the connections beside which a newer one was made, oldest first, as long as they are open. @type {Map<string, object[]>} */
+  #previous = new Map()
 
   /** Offers whose sender the signalling server vouched for (`sourceVerified`). @type {WeakSet<object>} */
   #verifiedOffers = new WeakSet()
@@ -2451,9 +2457,35 @@ export class HandshakeCoordinator {
     entry.connected = true
     this.#onLog(2, message)
     const stayed = this.#stayed.get(remotePodId)
-    const previous = stayed && isOpen(stayed.entry) ? { previous: stayed.entry.transport } : {}
+    const left = stayed && isOpen(stayed.entry) ? this.#keepPrevious(remotePodId, stayed.entry.transport) : undefined
+    const previous = left ? { previous: left } : {}
     this.#fire('connected', { remotePodId, transport, sessionInfo, ...previous })
     return { transport, sessionInfo, ...previous }
+  }
+
+  /**
+   * Another connection with the peer has opened beside `transport`. Too many are not kept: whoever holds the peer's pod id could make
+   * any number of them. The oldest stay, as they are the ones that a stranger cannot have made later.
+   * @returns {object|undefined} The newest of those that stay.
+   */
+  #keepPrevious(remotePodId, transport) {
+    const open = (this.#previous.get(remotePodId) ?? []).filter((t) => t !== transport && t.state !== 'closed')
+    open.push(transport)
+    const over = open.splice(MAX_PREVIOUS)
+    this.#previous.set(remotePodId, open)
+    const forget = () => {
+      if (transport.state !== 'closed') return
+      const now = this.#previous.get(remotePodId)?.filter((t) => t !== transport)
+      if (now?.length) this.#previous.set(remotePodId, now)
+      else this.#previous.delete(remotePodId)
+    }
+    if (typeof transport.onClose === 'function') transport.onClose(forget)
+    else if (typeof transport.on === 'function') transport.on('close', forget)
+    for (const t of over) {
+      this.#onLog(1, `Closing a connection with ${remotePodId}: ${MAX_PREVIOUS} older ones and a newer one are open`)
+      closeQuietly(t)
+    }
+    return open.at(-1)
   }
 
   /**
