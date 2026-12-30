@@ -106,6 +106,34 @@ describeIfReal('two peers that dial each other at once', () => {
     }
   })
 
+  it('a connection that the library closes as the answer is applied: the dial makes another one (#730)', async () => {
+    // The first answer that is applied gets a wrong fingerprint, so that the handshake fails, as it does by itself now and then.
+    const real = ndc.RTCPeerConnection
+    let times = 1
+    class Failing extends real {
+      setRemoteDescription(description) {
+        if (description.type !== 'answer' || times-- <= 0) return super.setRemoteDescription(description)
+        const sdp = description.sdp.replace(/(a=fingerprint:sha-256 )(..)/, (_, a, hex) => a + (hex === '00' ? '11' : '00'))
+        return super.setRemoteDescription(new ndc.RTCSessionDescription({ type: 'answer', sdp }))
+      }
+    }
+    for (const both of [false, true]) {
+      times = 1
+      const { a, b } = await pair()
+      globalThis.RTCPeerConnection = Failing
+      try {
+        const results = await Promise.all([dial(a, b), ...(both ? [dial(b, a)] : [])])
+        for (const { transport } of results) assert.equal(transport, 'webrtc')
+        assert.ok(times <= 0)
+        await waitFor(() => b.hasActiveSession(a.podId), WEBRTC_TIMEOUT_MS, 'a session on the other side')
+        const got = []
+        b.onIncomingData((from, data) => got.push(data))
+        await a.sendTo(b.podId, 'hello')
+        await waitFor(() => got.length === 1, WEBRTC_TIMEOUT_MS, 'the message to arrive')
+      } finally { globalThis.RTCPeerConnection = real }
+    }
+  })
+
   it('connected, and both dial again: the connection before the new one is closed on both sides (#701)', async () => {
     const { a, b } = await pair()
     const made = []

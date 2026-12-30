@@ -13,10 +13,10 @@ const EARLY = { code: 'CONNECTION_CLOSED_EARLY' }
 
 /** Just enough of a WebRTCPeerConnection. */
 function fakeConnection() {
-  const cbs = { state: [], close: [] }
+  const cbs = { state: [], close: [], error: [] }
   const conn = {
     remotePodId: PEER, isOpen: false, state: 'connecting', bindingFailure: null, bound: true,
-    onIceCandidate() {}, onMessage() {}, onError() {}, send() {},
+    onIceCandidate() {}, onMessage() {}, onError(cb) { cbs.error.push(cb) }, send() {},
     onClose(cb) { cbs.close.push(cb) },
     onStateChange(cb) { cbs.state.push(cb) },
     async createOffer() { return { type: 'offer', sdp: 'o' } },
@@ -26,6 +26,11 @@ function fakeConnection() {
       Object.assign(conn, { isOpen: false, state: 'closed', bindingFailure: reason })
       for (const cb of cbs.state) cb('closed')
       for (const cb of cbs.close) cb()
+    },
+    /** What `browsermesh-transport` does when the WebRTC stack has closed the connection. */
+    closeByStack() {
+      for (const cb of cbs.error) cb(new Error('PeerConnection closed before the DataChannel opened'))
+      conn.close()
     },
   }
   return conn
@@ -126,6 +131,60 @@ describe('connectToPeer: the connection is closed before it was open', () => {
         assert.equal(session.transport, 'webrtc', `${steps} steps`)
         assert.equal(node.hasActiveSession(PEER), false, `${steps} steps`)
       }
+    }
+  })
+})
+
+describe('connectToPeer: the WebRTC stack closes the connection before it was open (#730)', () => {
+  /** `connect(...conns)`: connect to the peer; each attempt gets the next connection. */
+  async function attempts(t, options) {
+    const { node, dial } = await meshNode(t, options)
+    const connect = (...conns) => {
+      connect.made = 0
+      node.meshManager.connectToPeer = async () => conns[connect.made++]
+      return dial(conns[0], { answerTimeoutMs: 1000 })
+    }
+    return { node, connect }
+  }
+
+  it('one more attempt is made, for every call that waits, and no failure is seen', async (t) => {
+    const { node, connect } = await attempts(t)
+    const [first, second] = [fakeConnection(), fakeConnection()]
+    setTimeout(() => first.closeByStack(), 30)
+    setTimeout(() => second.open(), 90)
+    const sessions = await Promise.all([connect(first, second), node.connectToPeer(PEER, { webrtc: PEER })])
+    assert.deepEqual(sessions.map(({ transport }) => transport), ['webrtc', 'webrtc'])
+    assert.equal(connect.made, 2)
+    assert.equal(node.registry.getPeer(PEER).status, 'connected')
+  })
+
+  it('also when it happens while the answer is applied', async (t) => {
+    const { connect } = await attempts(t)
+    const [first, second] = [fakeConnection(), fakeConnection()]
+    first.handleAnswer = async () => { first.closeByStack(); throw new Error('InvalidStateError') }
+    setTimeout(() => second.open(), 60)
+    assert.equal((await connect(first, second)).transport, 'webrtc')
+    assert.equal(connect.made, 2)
+  })
+
+  it('not a third one: it rejects then', async (t) => {
+    const { node, connect } = await attempts(t)
+    const conns = [fakeConnection(), fakeConnection(), fakeConnection()]
+    conns.forEach((conn, i) => setTimeout(() => conn.closeByStack(), 30 + 30 * i))
+    await assert.rejects(connect(...conns), EARLY)
+    await wait(50)
+    assert.equal(connect.made, 2)
+    hasNothing(node)
+  })
+
+  it('none when the connection was closed on purpose, or because the peer did not prove its identity', async (t) => {
+    for (const reason of [null, 'timeout']) {
+      const { connect } = await attempts(t)
+      const conn = fakeConnection()
+      setTimeout(() => conn.close(reason), 30)
+      await assert.rejects(connect(conn, fakeConnection()), { ...EARLY, bindingFailure: reason })
+      await wait(20)
+      assert.equal(connect.made, 1)
     }
   })
 })
