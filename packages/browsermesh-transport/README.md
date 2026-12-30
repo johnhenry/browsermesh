@@ -340,6 +340,8 @@ Chromium counts as connected for up to about 30 s on the other side.
 - **Your page gets no `close` event for it**, so a handler that connects again does not run in a page that is going away.
 - **Nothing sent in `pagehide` is sure to arrive.** Send what the peer needs earlier, for example on `visibilitychange`.
 - **It does not cover a crash, a lost network or a laptop that is closed.** Those still take until ICE gives up.
+- **In WebKit it may do nothing for a closed tab.** `pagehide` was not seen there when the test closed a tab. The peer mostly heard
+  of it at once anyway, but with one way of closing (Playwright's `runBeforeUnload`) not within 60 s, with or without this option.
 
 Nothing new goes over the wire: every release of the peer understands it.
 
