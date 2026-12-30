@@ -1,8 +1,8 @@
 # Tracker rendezvous: two pods meet through a WebTorrent tracker
 
-Status: **Partly built**, approved, off by default. For [#506](https://github.com/johnhenry/browsermesh/issues/506). Done: step 1
-of section 9, the open offer and `gatherCandidates()` in `browsermesh-transport`. Nothing uses them yet, and there is no
-`rendezvous` option. Written 2026-12-23 against `main` (`@johnhenry/browsermesh-apps`
+Status: **Partly built**, approved, off by default. For [#506](https://github.com/johnhenry/browsermesh/issues/506). Done: steps 1
+and 2 of section 9, the open offer and `gatherCandidates()` in `browsermesh-transport` and `createMeshNode({ rendezvous })` in
+`browsermesh-apps`. Open: a run in real browsers, and with other trackers. Written 2026-12-23 against `main` (`@johnhenry/browsermesh-apps`
 0.30.4, `@johnhenry/browsermesh-transport` 0.13.4) and `bittorrent-tracker` 11.2.3, the reference tracker, which is in the
 development tree through the devDependency `webtorrent`.
 

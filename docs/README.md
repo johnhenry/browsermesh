@@ -64,7 +64,7 @@ Each page opens with a status line: Built (the package and the version it arrive
   - [`design/egress-wisp.md`](design/egress-wisp.md): the Wisp protocol over the egress channel (`browsermesh-egress`).
   - [`design/link-admission.md`](design/link-admission.md): a restricted state for links whose peer is not yet known.
   - [`design/tracker-rendezvous.md`](design/tracker-rendezvous.md): two pods meeting through a WebTorrent tracker, opt-in
-    (proposed, not built).
+    (`browsermesh-apps`); not tried with other trackers than the reference one.
   - [`design/routed-confidentiality.md`](design/routed-confidentiality.md): sealing of messages routed through other peers.
   - [`design/stealth-threshold.md`](design/stealth-threshold.md): threshold key sharing for StealthAgent
     (`browsermesh-discovery`, opt-in).

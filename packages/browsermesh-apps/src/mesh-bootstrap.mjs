@@ -308,8 +308,9 @@
 
 import { PeerNode } from './peer-node.mjs'
 import { PeerRegistry } from './peer-registry.mjs'
-import { MeshSignalingChannel } from './signaling.mjs'
+import { MeshSignalingChannel, DEFAULT_CONNECTION_ID } from './signaling.mjs'
 import { createWebRTCTransportFactory } from './webrtc-negotiator.mjs'
+import { holdingAdapter } from './internal/holding-adapter.mjs'
 import { createLinkAdmission, createWshAdmissionAuthorize } from './link-admission.mjs'
 import { createWshAuthorizer, attachWshLinks, watchWshAccess } from './wsh-negotiator.mjs'
 import { prepareRealm, attachRealm } from './internal/realm-wiring.mjs'
@@ -424,8 +425,15 @@ import { registerOrchestratorTools } from './mesh-orchestrator-tools.mjs'
  *   `node.connectToPeer(podId, { wsh: podId })`. The handle is `node.wsh`
  *   (`{ links, detach }`); `node.shutdown()` closes the links.
  * @param {string[]} [options.capabilities] - Advertised in the local discovery record.
+ * @param {object} [options.rendezvous] - Meet other pods through a WebTorrent tracker (see the README), with or
+ *   without a signalling server. Off by default. `{ tracker, topic, seal?, maxOffers?, until?, peers?, onEvent? }`: `tracker` is the
+ *   `wss:` address of a tracker or an array of them, and `topic` the name the members have in common. **Each tracker sees the IP
+ *   address of this pod and a hash of the topic**, and whoever can guess the topic can join, so make it long and random. Every link
+ *   needs the proof of the pod id on the connection, so not with `webrtcIdentityBinding: false`. `seal` (default true) hides the
+ *   descriptions from the tracker, `maxOffers` (default 3) go out with each announce, `until` (default 1) links are enough to leave
+ *   the tracker, and with `peers` only these pod ids are linked. `node.rendezvous` has `status()` and `stop()`.
  * @param {{send: Function, onMessage: Function, open?: Function, close?: Function}} options.signalingTransport
- *   Required. Injectable bus for WebRTC offer/answer/ICE relay -- see
+ *   Required, unless there is a `rendezvous`. Injectable bus for WebRTC offer/answer/ICE relay -- see
  *   `signaling.mjs`.
  * @param {RTCIceServer[]} [options.iceServers] - TURN (or additional STUN)
  *   servers, merged alongside `DEFAULT_ICE_SERVERS` via
@@ -881,6 +889,7 @@ export async function createMeshNode(options = {}) {
     realm,
     capabilities = [],
     signalingTransport,
+    rendezvous,
     iceServers,
     webrtcIdentityBinding = true,
     webrtcAllowUnboundPeers = false,
@@ -948,12 +957,18 @@ export async function createMeshNode(options = {}) {
     enableAgentRuntime = false,
   } = options
 
-  if (!signalingTransport) {
+  if (!signalingTransport && !rendezvous) {
     throw new Error(
       'createMeshNode: options.signalingTransport is required (an injectable ' +
       'bidirectional bus for WebRTC offer/answer/ICE relay -- see signaling.mjs)',
     )
   }
+  if (!signalingTransport && enableDht) throw new TypeError('createMeshNode: enableDht needs a signalingTransport')
+  if (rendezvous && webrtcIdentityBinding === false) {
+    throw new TypeError('createMeshNode: rendezvous needs webrtcIdentityBinding, since a tracker does not say who a peer is')
+  }
+  const tracker = rendezvous ? await import('./tracker-rendezvous.mjs') : null
+  tracker?.checkRendezvous(rendezvous)
 
   // @johnhenry/browsermesh-core/-discovery/-transport (all optional
   // peerDependencies) are imported lazily here, not eagerly at module
@@ -964,7 +979,7 @@ export async function createMeshNode(options = {}) {
   const [
     { IdentityWallet, MeshIdentityManager, MeshPeerManager, TrustGraph, MeshACL, CapabilityValidator, CapabilityToken },
     discoveryPeer,
-    { MeshTransportNegotiator, WebRTCMeshManager, mergeIceServers },
+    { MeshTransportNegotiator, WebRTCMeshManager, WebRTCPeerConnection, WebRTCTransportAdapter, mergeIceServers },
   ] = await Promise.all([
     import('@johnhenry/browsermesh-core'),
     import('@johnhenry/browsermesh-discovery'),
@@ -973,6 +988,9 @@ export async function createMeshNode(options = {}) {
   const { DiscoveryManager, DiscoveryRecord, BroadcastChannelStrategy } = discoveryPeer
   // For the DHT and the swarm below, which need it synchronously: a browser has no other way to find it.
   provideOptionalPeer('discovery', discoveryPeer)
+  if (rendezvous && typeof WebRTCPeerConnection.prototype.gatherCandidates !== 'function') {
+    throw new Error('createMeshNode: rendezvous needs a newer @johnhenry/browsermesh-transport, with open offers (`openOffer`)')
+  }
 
   // -- Identity ---------------------------------------------------------
   if (!enableDht && (dhtSignStores || dhtStorePolicy !== undefined || dhtStoreLifetimeMs !== undefined)) {
@@ -1051,7 +1069,10 @@ export async function createMeshNode(options = {}) {
   // shareTransport() wraps it so both MeshSignalingChannel (below) and the
   // DHT strategy can subscribe independently -- most real transports only
   // support one onMessage() subscriber at a time.
-  let effectiveSignalingTransport = signalingTransport
+  let effectiveSignalingTransport = signalingTransport ?? {
+    send() { throw new Error('this node has no signalingTransport, so it cannot dial a peer over WebRTC') },
+    onMessage() {},
+  }
   let dht = null
   if (enableDht) {
     effectiveSignalingTransport = shareTransport(signalingTransport, { hold: true }) // until the WebRTC factory below listens too
@@ -1097,6 +1118,7 @@ export async function createMeshNode(options = {}) {
     if (candidate && typeof candidate.sign === 'function' && typeof candidate.rawPublicKey === 'function') {
       bindingIdentity = candidate
     } else {
+      if (rendezvous) throw new TypeError('createMeshNode: rendezvous needs an identity that can sign')
       onLog('mesh-bootstrap:webrtc-binding-unavailable', { reason: 'the node identity cannot sign' })
     }
   }
@@ -1160,6 +1182,42 @@ export async function createMeshNode(options = {}) {
     : null
   const gated = new WeakMap()
 
+  // Callee side, and a peer met through a tracker: once the connection is open, give it the same PeerNode-level session
+  // bookkeeping connectToPeer() gives the caller side, so sendTo()/onIncomingData() work symmetrically regardless of
+  // which side dialed.
+  const takeConnection = (remotePodId, adapter, connectionId, info) => {
+    const restarted = info?.restarted === true
+    const adopt = () => {
+      node.adoptIncomingSession(remotePodId, adapter, 'webrtc', { connectionId, restarted }).catch((err) => {
+        onLog('mesh-bootstrap:adopt-incoming-session-failed', {
+          remotePodId,
+          connectionId,
+          error: err?.message || String(err),
+        })
+      })
+    }
+    if (!admissionSeam) return adopt()
+    // Admission is on: the session is adopted only once `decide` says so, or the handler promotes the link. A connection that
+    // is handed out again (the peer started over on it) is gated once: adopted again if it was adopted, else left to its first hand-out.
+    const seen = gated.get(adapter)
+    if (seen === 'adopted') return adopt()
+    if (seen) return undefined
+    gated.set(adapter, 'pending')
+    const adoptGated = () => { gated.set(adapter, 'adopted'); adopt() }
+    admissionSeam.gate({
+      peerKey: remotePodId,
+      transport: 'webrtc',
+      // The binding verified the peer's key over the DTLS fingerprints; without it (webrtcAllowUnboundPeers) nothing proved it.
+      proven: adapter.peerConnection?.bound === true,
+      adapter,
+      adopt: adoptGated,
+    }).catch((err) => {
+      onLog('mesh-bootstrap:admission-gate-failed', { remotePodId, connectionId, error: err?.message || String(err) })
+      try { adapter.close() } catch { /* already gone */ }
+    })
+    return undefined
+  }
+
   const webrtcFactory = createWebRTCTransportFactory({
     localPodId: podId,
     meshManager,
@@ -1175,42 +1233,7 @@ export async function createMeshNode(options = {}) {
     },
     // The peer closed the connection before it was open: connectToPeer() rejects.
     onClosedEarly: ({ remotePodId, connectionId, error }) => node.reportClosedEarly(remotePodId, { connectionId, error }),
-    // Callee side: once an auto-answered inbound offer's DataChannel opens,
-    // give it the same PeerNode-level session bookkeeping connectToPeer()
-    // gives the caller side, so sendTo()/onIncomingData() work symmetrically
-    // regardless of which side dialed.
-    onIncomingConnection: (remotePodId, adapter, connectionId, info) => {
-      const restarted = info?.restarted === true
-      const adopt = () => {
-        node.adoptIncomingSession(remotePodId, adapter, 'webrtc', { connectionId, restarted }).catch((err) => {
-          onLog('mesh-bootstrap:adopt-incoming-session-failed', {
-            remotePodId,
-            connectionId,
-            error: err?.message || String(err),
-          })
-        })
-      }
-      if (!admissionSeam) return adopt()
-      // Admission is on: the session is adopted only once `decide` says so, or the handler promotes the link. A connection that
-      // is handed out again (the peer started over on it) is gated once: adopted again if it was adopted, else left to its first hand-out.
-      const seen = gated.get(adapter)
-      if (seen === 'adopted') return adopt()
-      if (seen) return undefined
-      gated.set(adapter, 'pending')
-      const adoptGated = () => { gated.set(adapter, 'adopted'); adopt() }
-      admissionSeam.gate({
-        peerKey: remotePodId,
-        transport: 'webrtc',
-        // The binding verified the peer's key over the DTLS fingerprints; without it (webrtcAllowUnboundPeers) nothing proved it.
-        proven: adapter.peerConnection?.bound === true,
-        adapter,
-        adopt: adoptGated,
-      }).catch((err) => {
-        onLog('mesh-bootstrap:admission-gate-failed', { remotePodId, connectionId, error: err?.message || String(err) })
-        try { adapter.close() } catch { /* already gone */ }
-      })
-      return undefined
-    },
+    onIncomingConnection: takeConnection,
   })
   if (enableDht) effectiveSignalingTransport.release()
   transportNegotiator.registerAdapter('webrtc', webrtcFactory)
@@ -1230,6 +1253,38 @@ export async function createMeshNode(options = {}) {
   node.signaling = signaling
   if (admissionSeam) node.admission = admissionSeam
   node.transportNegotiator = transportNegotiator
+
+  // -- Rendezvous through a tracker (opt-in, #506) ----------------------------
+  if (rendezvous) {
+    const Adapter = holdingAdapter(WebRTCTransportAdapter)
+    const adapters = new WeakMap()
+    node.rendezvous = await tracker.createTrackerRendezvous({
+      rendezvous,
+      podId,
+      makeConnection: (fields) => {
+        const connection = new WebRTCPeerConnection({
+          localPodId: podId,
+          iceServers: mergeIceServers(iceServers),
+          onLog,
+          identity: bindingIdentity,
+          bindingTimeoutMs: webrtcBindingTimeoutMs,
+          ...(webrtcSendBuffer !== undefined && webrtcSendBuffer !== null ? { sendBuffer: webrtcSendBuffer } : {}),
+          ...fields,
+        })
+        adapters.set(connection, new Adapter(connection)) // now, so that it holds what the peer says first
+        return connection
+      },
+      isLinked: (remotePodId) => node.hasActiveSession(remotePodId),
+      onLink: async (remotePodId, connection) => {
+        const adapter = adapters.get(connection)
+        await adapter.connect()
+        takeConnection(remotePodId, adapter, DEFAULT_CONNECTION_ID)
+      },
+      onLog,
+    })
+    node.on('boot', () => node.rendezvous.start()) // with `skipBoot`; else at the end of this function
+    node.on('shutdown', () => node.rendezvous.close())
+  }
 
   // -- wsh peer link (opt-in) -------------------------------------------------
   // Sealed, key-authenticated links over wsh (see wsh-negotiator.mjs). The
@@ -1724,5 +1779,6 @@ export async function createMeshNode(options = {}) {
     }
   }
 
+  if (node.state === 'running') node.rendezvous?.start()
   return node
 }
