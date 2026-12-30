@@ -354,6 +354,24 @@ throws at construction, because relay-only gathering without a TURN server
 yields zero candidates and the connection would just hang. Leaving the option
 out keeps the browser default (`'all'`).
 
+## When the page goes away: `closeOnPageHide`
+
+In a browser, a WebRTC connection is closed when its page goes away for good: the tab is closed, the page is reloaded, or it
+goes to another address (`pagehide`). The peer then hears of it within milliseconds. Otherwise, a tab that is closed in
+Chromium counts as connected for up to about 30 s on the other side.
+
+- **On by default**, for `WebRTCTransport`, `WebRTCPeerConnection` and `WebRTCMeshManager`. `closeOnPageHide: false` turns it off;
+  `TransportFactory` passes it on to the transports it makes.
+- **A page that may come back is left alone.** The browser can keep a page to show it again when the user goes back
+  (`event.persisted`). Its connections stay as they are, and the peer hears nothing until ICE gives up.
+- **Your page gets no `close` event for it**, so a handler that connects again does not run in a page that is going away.
+- **Nothing sent in `pagehide` is sure to arrive.** Send what the peer needs earlier, for example on `visibilitychange`.
+- **It does not cover a crash, a lost network or a laptop that is closed.** Those still take until ICE gives up.
+- **In WebKit it may do nothing for a closed tab.** `pagehide` was not seen there when the test closed a tab. The peer mostly heard
+  of it at once anyway, but with one way of closing (Playwright's `runBeforeUnload`) not within 60 s, with or without this option.
+
+Nothing new goes over the wire: every release of the peer understands it.
+
 ## Size-bucket padding and send jitter (opt-in)
 
 A relay that only sees ciphertext still learns exact payload sizes, which for
