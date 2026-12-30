@@ -514,6 +514,28 @@ describe('two calls for the same peer (#697)', { timeout: 10_000 }, () => {
       }
     })
 
+    it('a no to an earlier question counts when a later one is out, a yes does not', async () => {
+      const { w, first } = await gaveWay()
+      await later(1000)
+      w.register()
+      await later(500)
+      assert.equal(questions(w), 2)
+      const second = settled(w.dial('far'))
+      w.reply('T1', 1, true)
+      await later(3500)
+      assert.equal(w.offers, 1, 'the later question has no reply')
+      assert.deepEqual([first.is, second.is], ['waiting', 'waiting'])
+
+      const v = await gaveWay()
+      await later(1000)
+      v.w.register()
+      await later(500)
+      v.w.page = { name: 'B', connects: true }
+      v.w.reply('T1', 1, false)
+      await turns()
+      assert.deepEqual([v.w.offers, v.first.is], [1, 'connected'])
+    })
+
     it('another call leaves the connection alone if it goes on', async () => {
       const { w, first } = await gaveWay()
       const second = settled(w.dial('far'))

@@ -402,7 +402,7 @@ export function createWebRTCTransportFactory({
 
   /**
    * key -> the offer of the peer that this side answered last, until its connection is open or closed.
-   * @type {Map<string, { from: string, id: string|null, knows: boolean, replies: boolean, candidates: object[], again: (more?: object) => void, told: (reply: { asks: number, goesOn: boolean }) => void }>}
+   * @type {Map<string, { from: string, id: string|null, knows: boolean, replies: boolean, candidates: object[], again: (more?: object) => void, asked?: Map<number, number>, told: (reply: { asks: number, goesOn: boolean }) => void }>}
    */
   const lastAnswered = new Map()
   // The peer lost the server, and the answer may have gone out meanwhile. One that started over, or has the answer, ignores it: from
@@ -708,7 +708,7 @@ export function createWebRTCTransportFactory({
     const unsubscribeAbsent = signaling.onPeerAbsent?.((podId) => { if (podId === remotePodId) gone = true })
     const unsubscribeRegistered = signaling.onPeerRegistered?.((podId) => {
       if (podId !== remotePodId) return
-      if (gaveWay) askIn(REPEAT_DELAY_MS) // it is back: the page that made the offer, or one that knows nothing of it (#719)
+      if (gaveWay && askAt > Date.now() + REPEAT_DELAY_MS) askIn(REPEAT_DELAY_MS) // it is back: the page that made the offer, or one that knows nothing of it (#719)
       if (!mayRepeat() || !(answered || gone)) return
       clearTimeout(repeatTimer)
       const had = answered
@@ -760,8 +760,10 @@ export function createWebRTCTransportFactory({
     // A dial that gave way and does not get on asks by itself, now and then, whether the peer still makes the connection. One that says
     // no was loaded again, and may only listen: it gets a fresh offer (#719). That also tells how long a reply takes (`replyMs`).
     let askTimer = null
+    let askAt = Infinity
     const askIn = (ms) => {
       clearTimeout(askTimer)
+      askAt = Date.now() + ms
       askTimer = setTimeout(ask, ms)
       askTimer.unref?.()
     }
@@ -772,12 +774,14 @@ export function createWebRTCTransportFactory({
     const ask = () => {
       const theirs = lastAnswered.get(key)
       if (!gaveWay || conn.isOpen || !theirs?.replies) return
-      const at = Date.now()
       const asks = asked += 1
+      const open = theirs.asked ??= new Map() // the questions without a reply, and when each was asked
+      open.set(asks, Date.now())
       theirs.told = (reply) => {
-        if (reply.asks !== asks) return
-        theirs.told = () => {}
-        replyMs = Date.now() - at
+        if (!open.has(reply.asks)) return
+        replyMs = Date.now() - open.get(reply.asks)
+        open.delete(reply.asks)
+        if (reply.goesOn && reply.asks !== asks) return // a later question is out. (A no stays one.)
         log('webrtc-negotiator:asked', { remotePodId, connectionId, goesOn: reply.goesOn, replyMs })
         if (conn.isOpen) return
         onReply(reply.goesOn)
