@@ -758,7 +758,7 @@ export class WebRTCPeerConnection {
         throw Object.assign(new Error('Ignored: both sides made an offer at once, and the peer answers this one\'s'), { ignored: true })
       }
       const own = this.#ownOffer
-      const halfMade = this.#halfMade
+      const halfMade = this.#neverGivenOut()
       this.#dropOwnOffer()
       const answer = this.#answerRenegotiation(pc, offer)
       const taken = this.#answeredOffer = { sdp: offer.sdp, answer }
@@ -1376,6 +1376,9 @@ export class WebRTCPeerConnection {
     own.resend.unref?.()
   }
 
+  /** To be asked before `#dropOwnOffer()`: the connection, if its stack has, or is just making, an offer that nobody was given. */
+  #neverGivenOut() { return this.#ownOffer?.offer === null ? this.#pc : this.#halfMade }
+
   #dropOwnOffer() {
     clearTimeout(this.#ownOffer?.resend)
     this.#ownOffer?.stop()
@@ -1672,7 +1675,7 @@ export class WebRTCPeerConnection {
     const [pastGenerations, ownGenerations, ownPastGenerations] = [new Map(this.#pastGenerations), this.#ownGenerations, new Set(this.#ownPastGenerations)]
     // An ICE restart that was under way: its offer can go out again, and has to, as no other can be made before it has its answer.
     const own = this.#ownOffer?.offer ? { ...this.#ownOffer, at: -Infinity, resend: null, stop: () => {} } : null
-    const halfMade = this.#ownOffer?.offer === null ? this.#pc : null
+    const halfMade = this.#neverGivenOut()
     const isOpen = (dc) => dc?.readyState === 'open'
     return () => {
       this.#dataChannel = dataChannel
