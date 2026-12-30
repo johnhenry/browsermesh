@@ -198,8 +198,9 @@ A dial also goes on when the signalling server says that the peer left and has r
 **A peer that vanished while it was connected, and is back.** A page that is gone without a close counts as connected for up to about 30 s. If the signalling server has said since then that the peer left and registered again, the next `connectToPeer()` does not simply return that connection. It makes another one beside it, and resolves with that when it opens. So does an offer of the peer that you accept.
 
 - **The earlier connection is not closed**, as a new one proves nothing about it. The result, and the `connected` event, have it as `previous`. Close it once you know that the new one is with the same peer.
-- **Check who the peer is again.** What you found out over the earlier connection does not hold for the new one: with an open-mode server anybody can register under a free pod id.
+- **Check who the peer is again.** What you found out over the earlier connection does not hold for the new one: with an open-mode server a pod id belongs to whoever registers it while it is free, so the next dial after a pod has left the server can reach somebody else. An authenticated server gives an id only to the holder of its key.
 - **A peer that only lost its signalling** still has the connection and makes no other one. The dial then returns the one that is there, after 3 s, and later dials do so at once.
+- **When somebody answers but no connection opens**, the dial returns the one that is there after 10 s. The new one can still open later: the `connected` event tells.
 - **A peer that never left the server** costs nothing: the dial returns the connection at once, as before.
 - **A peer that is gone and not back** still looks connected until WebRTC notices.
 

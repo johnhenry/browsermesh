@@ -1534,6 +1534,57 @@ describe('HandshakeCoordinator: a connected peer was away and is back (#562)', (
     assert.equal(next.session?.transport.state, 'connected')
   })
 
+  // The peer had the connection too, so it ignored the offer (or the request), and closes the connection later.
+  for (const looks of ['lo', 'hi']) {
+    for (const wait of [500, 2000, 3500, 10_000, 25_000]) {
+      for (const redials of ['lo', 'hi']) {
+        it(`${looks} looks, the connection closes after ${wait} ms, and ${redials} dials again: it connects at once`, async () => {
+          const { w, first, peer } = await connected(looks, { reload: false, names: true })
+          back(w, looks)
+          const look = outcome(w[looks].coord.connectToPeer(other[looks]))
+          await run(wait)
+          w[peer].connected[0].close()
+          first.transport.gone()
+          await run(100)
+          const o = outcome(w[redials].coord.connectToPeer(other[redials]))
+          await run(600)
+          assert.equal(o.session?.transport.state, 'connected')
+          assert.ok(look.session)
+          await run(40_000)
+          assert.deepEqual([w.lo.live().length, w.hi.live().length], [1, 1])
+          const now = w[looks].coord.connectToPeer(other[looks])
+          assert.equal((await now).transport.state, 'connected')
+        })
+      }
+    }
+  }
+
+  it('the peer has lost the connection, and this side has not noticed: a request of the peer gets an offer', async () => {
+    const { w, first } = await connected('lo', { reload: false, names: true })
+    back(w, 'lo')
+    const look = outcome(w.lo.coord.connectToPeer(HI))
+    await run(3500)
+    assert.equal(look.session, first)
+    w.hi.connected[0].close()
+    const o = outcome(w.hi.coord.connectToPeer(LO))
+    await run(600)
+    assert.equal(o.session?.transport.state, 'connected')
+  })
+
+  it('somebody answers, and no connection opens: the dial returns the one that is there after 10 s, and the next ones at once', async () => {
+    const { w, first } = await connected('hi', { reload: false })
+    back(w, 'hi')
+    offerTo(w, 'stranger')
+    const o = outcome(w.hi.coord.connectToPeer(LO))
+    await run(9000)
+    assert.equal(o.session, undefined)
+    await run(1500)
+    assert.equal(o.session, first)
+    const next = outcome(w.hi.coord.connectToPeer(LO))
+    await flush()
+    assert.equal(next.session, first)
+  })
+
   it('an offer names the connection that is still open, and only then', async () => {
     const { w } = await connected('lo')
     back(w, 'lo')

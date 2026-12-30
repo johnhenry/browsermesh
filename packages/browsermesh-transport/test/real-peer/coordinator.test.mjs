@@ -167,6 +167,20 @@ describeIfReal('HandshakeCoordinator over real WebRTC', () => {
     })
   }
 
+  for (const dials of ['lo', 'hi']) {
+    it(`lo dials to look, hi still has the connection and closes it later, and ${dials} dials again (#562)`, async () => {
+      const p = pair()
+      const first = await p.lo.coord.connectToPeer(HI)
+      p.says('lo', 'absent')
+      p.says('lo', 'registered')
+      assert.equal(await p.lo.coord.connectToPeer(HI), first)
+      await p.hi.sessions[0].close()
+      await waitFor(() => first.transport.state === 'closed', 'the close to arrive')
+      const again = await p[dials].coord.connectToPeer(dials === 'lo' ? HI : LO, { timeout: 10_000 })
+      assert.equal(again.transport.state, 'connected')
+    })
+  }
+
   it('only the answering side loses the first connection, and it dials: the dial connects all the same (#570)', async () => {
     const p = pair({ described: (me, n, pc) => { if (me === HI && n === 1) setTimeout(() => ndc.RTCPeerConnection.prototype.close.call(pc), 0) } })
     await p.hi.coord.connectToPeer(LO, { timeout: 15_000 })
