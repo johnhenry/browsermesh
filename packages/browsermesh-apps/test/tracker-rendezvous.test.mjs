@@ -22,7 +22,7 @@ const settle = async () => { for (let i = 0; i < 50; i += 1) await new Promise((
 
 /** A tracker as the reference one: it gives each offer to another member of the swarm, and passes answers on. */
 function fakeTracker() {
-  const tracker = { members: new Set(), opened: 0, announces: [], relay: (kind, message) => message, reply: { interval: 120 }, pick: (others) => others }
+  const tracker = { members: new Set(), opened: 0, announces: [], relay: (kind, message) => message, reply: { interval: 120 } }
   tracker.WebSocket = class {
     readyState = 0
     constructor(url) {
@@ -40,10 +40,10 @@ function fakeTracker() {
       }
       this.peerId = message.peer_id
       this.infoHash = message.event === 'stopped' ? null : message.info_hash
-      tracker.announces.push({ member: this, event: message.event, offers: message.offers?.length ?? 0, peerId: message.peer_id })
+      tracker.announces.push({ member: this, event: message.event, offers: message.offers?.length ?? 0, first: message.offers?.[0], peerId: message.peer_id })
       if (message.event === 'stopped') return
       this.receive({ action: 'announce', info_hash: message.info_hash, ...tracker.reply })
-      const others = tracker.pick([...tracker.members].filter((m) => m !== this && m.infoHash === message.info_hash))
+      const others = [...tracker.members].filter((m) => m !== this && m.infoHash === message.info_hash)
       message.offers.slice(0, others.length).forEach(({ offer, offer_id }, i) => {
         const passed = tracker.relay('offer', { info_hash: message.info_hash, peer_id: message.peer_id, offer_id, offer })
         if (passed) others[i].receive(passed)
@@ -154,21 +154,20 @@ describe('tracker rendezvous', () => {
     for (let run = 0; run < 10; run += 1) {
       const tracker = fakeTracker()
       const held = []
-      tracker.pick = (others) => others
       const [a, b] = [await member(tracker, 'pod-a', { maxOffers: 1 }), await member(tracker, 'pod-b', { maxOffers: 1 })]
       // Both are in the swarm before either offer is given out.
       const deliver = tracker.WebSocket.prototype.receive
       tracker.WebSocket.prototype.receive = function (message) { if (message.offer) held.push([this, message]); else deliver.call(this, message) }
       await started(tracker, a, b)
-      const box = await seal(await topicKeys('a long random name'), 'offer', { v: 1, from: 'pod-a', ts: Date.now(), description: { type: 'offer', sdp: a.made[0].id }, candidates: [] })
       // The offer of `a` was dropped, since it was alone. Give it to `b` now, under the id it has.
-      const offerIds = []
-      for (const [to, message] of held) { offerIds.push(message.offer_id); deliver.call(to, message) }
+      assert.equal(held.length, 1)
+      for (const [to, message] of held) deliver.call(to, message)
       const [sa, sb] = [...tracker.members]
-      deliver.call(sb, { info_hash: sb.infoHash, peer_id: sa.peerId, offer_id: 'x'.repeat(20), offer: { type: 'offer', sdp: box } })
+      deliver.call(sb, { info_hash: sb.infoHash, peer_id: sa.peerId, ...tracker.announces[0].first })
       await until(() => a.links.length && b.links.length, 'the link')
       await settle()
       assert.deepEqual([a.links.length, b.links.length], [1, 1])
+      assert.equal(a.links[0].conn, a.made[0])
       assert.equal(a.links[0].conn.peer, b.links[0].conn)
     }
   })
@@ -374,7 +373,7 @@ describe('createMeshNode({ rendezvous })', () => {
       iceGatheringState = 'complete'
       createDataChannel(label) { return { label, close() {} } }
       async createOffer() { return { type: 'offer', sdp: 'v=0\r\na=fingerprint:sha-256 AA\r\n' } }
-      async setLocalDescription() {}
+      async setLocalDescription() { this.onicegatheringstatechange() }
       close() {}
     }
     try {
