@@ -300,7 +300,8 @@ several machines gives each ledger a **disjoint `serialStart`**. Nothing verifie
 - an **authority-less form**: no root key and no issuers; the id is the hash of the **name, roles and a salt only**. The
   rendezvous information (relays, signalling URLs) is carried as **unsigned, replaceable hints** outside the hash, so a dead
   relay no longer orphans the realm. It can never gain privileged roles. Anyone can publish hints, so a joiner treats them
-  as candidates, not as authority.
+  as candidates, not as authority. **Not taken by a node:** the descriptor store answers `wrong-form` (decided in #479: this
+  stays so until somebody needs such a realm).
 
 `guest` peers and links are subject to the same caps as strangers in 5.5, and an open realm should publish limits (links,
 channels, relay slots) in its descriptor.

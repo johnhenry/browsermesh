@@ -92,7 +92,7 @@ Beyond issuing and verifying a credential, the package exports:
 - **Root rotation**: `createRotation(fields, outgoing, successor)` (or `signRotation` then `countersignRotation`), checked with `verifyRotation` and `verifyChain`.
 - **Ledger**: `createLedger()` allocates serials and records revocations; `revokedSerials({ now })` feeds the descriptor's `revoked` list; `export()` and `importLedger(text)` save and restore it. It is in memory only.
 - **Stale-credential tracking**: `createCredentialTracker()` refuses an older serial or epoch than one it has seen.
-- **Open realms with no authority**: `createAuthorityless` / `verifyAuthorityless`, one `guest` role and no signature.
+- **Open realms with no authority**: `createAuthorityless` / `verifyAuthorityless`, one `guest` role and no signature. No node joins one yet: `createMeshNode({ realm })` takes signed descriptors only and answers `wrong-form`. For an open realm that nodes can join, use one with a root key.
 - **The exchange over a link**: `createDescriptorStore`, `createRealmVerifier` and `createRealmProver`.
 
 Things to know:
