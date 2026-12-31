@@ -484,9 +484,9 @@ export class MeshRelayHost {
         this.#onLog('mesh-relay-host:data:write-failed', {
           connId: conn.connId, error: err?.message || String(err),
         })
-        // The service closed its socket: it will read nothing more, so the connection is over (a service that only finished
-        // sending still reads, and its writes do not fail).
-        if (conn.socket.closed === true) this.#closeConnection(key, conn, { notifyPeer: true, reason: 'service closed' })
+        // The service closed its socket: it will read nothing more, so the connection is over (one that only finished sending
+        // still reads, and this write would not have failed).
+        this.#closeConnection(key, conn, { notifyPeer: true, reason: 'service closed' })
       }
     } finally {
       const left = (this.#peerBuffered.get(conn.fromPubKey) ?? n) - n

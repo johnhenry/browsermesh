@@ -133,7 +133,7 @@ describe('GatewayBackend: an idle bound on a half-closed connection', () => {
     await tick();
     assert.equal(await socket.read(), null);
     // a write on the user side after the end is refused anyway; the peer end sees the reason
-    assert.equal(closes(client).length, 1, 'our GatewayClose was already sent; one is enough');
+    assert.deepEqual(closes(client).map((m) => m.reason), [undefined, 'discarded'], 'our half-close was sent before; now the host hears that nobody reads');
     await backend.close();
   });
 

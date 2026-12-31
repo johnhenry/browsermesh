@@ -296,7 +296,11 @@ function resolveMeshRelayBackendClass() {
       try {
         await conn.socket.write(bytes)
       } catch (err) {
-        if (!conn.closed) this.#onLog('mesh-relay-backend:data:write-failed', { connId, error: err?.message || String(err) })
+        if (!conn.closed) {
+          this.#onLog('mesh-relay-backend:data:write-failed', { connId, error: err?.message || String(err) })
+          // The application closed its socket after it had finished sending: it reads nothing more, so the host has to stop.
+          this.#closeConnection(connId, conn, { notifyHost: true, reason: 'closed by client' })
+        }
       } finally {
         conn.rx.consumed(bytes.length)
       }
