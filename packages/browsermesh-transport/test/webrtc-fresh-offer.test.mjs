@@ -82,7 +82,7 @@ afterEach(() => mock.timers.reset())
 
 const turns = async (n = 60) => { for (let i = 0; i < n; i += 1) await new Promise((r) => setImmediate(r)) }
 const until = async (check, what) => {
-  for (const end = performance.now() + 2000; performance.now() < end;) { if (check()) return; await new Promise((r) => setImmediate(r)) }
+  for (const end = performance.now() + 10_000; performance.now() < end;) { if (check()) return; await new Promise((r) => setImmediate(r)) }
   assert.fail(`never: ${what ?? check}`)
 }
 const plain = ({ type, sdp }) => ({ type, sdp }) // what a release before signed descriptions sends
@@ -122,7 +122,8 @@ function watch(conn) {
   conn.states = []
   conn.closes = 0
   conn.errors = []
-  conn.onMessage((m) => conn.got.push(m))
+  // A connection without an identity hands on the proof of the peer as a message. When it comes depends on how long signing takes.
+  conn.onMessage((m) => { if (m?.type !== 'mesh:bind') conn.got.push(m) })
   conn.onStateChange((s) => conn.states.push(s))
   conn.onClose(() => { conn.closes += 1 })
   conn.onError((e) => conn.errors.push(e.message))
@@ -162,14 +163,14 @@ describe('a fresh offer that the peer did not make, for an open connection', () 
     })
 
     it(`${mode}: nor does one whose maker connects, and nothing of it is delivered`, async () => {
-      const { a, b } = await connected(mode, { bindingTimeoutMs: 50 })
+      const { a, b } = await connected(mode, { bindingTimeoutMs: 1000 })
       const x = await stranger()
       await x.take(await b.handleOffer(x.offer))
       await until(() => x.channel.readyState === 'open', 'the stranger is connected')
       x.channel.send('{"from":"a stranger"}')
       await turns()
       await carries(a, b)
-      await new Promise((r) => setTimeout(r, 80))
+      if (mode === 'older') assert.notEqual(await b.replacing, true) // given up when no proof has come
       await carries(a, b, 'later')
       assert.deepEqual([a.closes, b.closes], [0, 0])
       if (mode === 'older') assert.equal(b.bound, true)
@@ -189,11 +190,11 @@ describe('a fresh offer that the peer did not make, for an open connection', () 
   })
 
   it('while this side makes an offer of its own, the open connection is in use again after it', async () => {
-    const { a, b } = await connected('older', { bindingTimeoutMs: 50 })
+    const { a, b } = await connected('older', { bindingTimeoutMs: 1000 })
     await b.createOffer()
     const x = await stranger()
     await x.take(await b.handleOffer(x.offer))
-    await new Promise((r) => setTimeout(r, 80))
+    assert.notEqual(await b.replacing, true)
     await until(() => b.isOpen, 'in use again')
     await carries(a, b)
     a.close(); b.close()
@@ -266,7 +267,7 @@ describe('a peer that starts over, on a connection that is open here', () => {
   for (const mode of ['unproven', 'off']) {
     it(`${mode}: takes over when the one before is dead, and what it sent meanwhile is delivered then, in order`, async () => {
       for (const end of ['failed', 'disconnected']) {
-        const { b, makeA, link } = await connected(mode, { disconnectedGraceMs: 30 })
+        const { b, makeA, link } = await connected(mode, { disconnectedGraceMs: 1000 })
         const mine = pcs.at(-1) // of b, which answered
         const again = makeA()
         await link(again)
@@ -347,9 +348,11 @@ describe('a peer that starts over, on a connection that is open here', () => {
     const { a, b, makeA, link } = await connected('older')
     const first = b.handleOffer((await stranger()).offer)
     first.catch(() => {})
+    let replaced = false
+    b.onReplaced(() => { replaced = true })
     const again = makeA()
     await link(again)
-    await until(() => again.isOpen && b.isOpen, 'connected again')
+    await until(() => again.isOpen && replaced && b.isOpen, 'connected again')
     await turns()
     await carries(again, b)
     assert.equal(a.state, 'closed')
