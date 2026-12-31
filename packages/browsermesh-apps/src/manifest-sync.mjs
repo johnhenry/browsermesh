@@ -100,7 +100,8 @@
  * write, the one whose clock is ahead wins. An entry that is more than ten years ahead of the
  * clock of the receiver is not taken over until it is within that limit
  * (`internal/entry-clock.mjs`); until then it waits in memory
- * (`internal/early-entries.mjs`), and is not sent again.
+ * (`internal/early-entries.mjs`), and is not sent again. The answer to its
+ * page names it in `early`, so its writer learns of it.
  *
  * Revoked access: an entry with a later time than the revocation of its
  * writer's `write` counts as older than every other one, so nobody can keep a
@@ -121,12 +122,15 @@
  *   - Only the entries this peer wrote itself are sent. A receiver refuses
  *     every other one (see the attribution rule above), 0.31.0 too.
  *   - Each page has a number (`page`), and a receiver answers it once the
- *     entries are stored: `{docId, answer: {page, ok, epoch}}`. What a peer
+ *     entries are stored: `{docId, answer: {page, ok, epoch, early?}}`. What a peer
  *     has confirmed is not sent to it again on the next change. `ok: false`
  *     means that it does not (yet) accept entries from this peer. `epoch` is
  *     new for each `attach()`: a peer that was restarted gets the whole list.
  *     At most `WINDOW` pages wait for an answer. `stored()` waits for the
  *     answer about one key: `put()` calls an object `replicated` only then.
+ *     `early` is there if entries of the page wait for their time (see
+ *     "Clocks that differ"): their keys. Earlier releases do not send it,
+ *     and do not look at it.
  *   - 0.31.0 does not answer. It gets the whole list on every change, as
  *     before; if that is more than one page, at most once a second.
  *   - If a page cannot be sent, is refused or is not answered, the rest is tried again
@@ -169,6 +173,9 @@
  *   - `manifest-sync:peer-confirms` `{bucketId, pubKey}` -- a peer has stored
  *     a page: the first one ever, or the first since it refused one or did
  *     not answer.
+ *   - `manifest-sync:entries-early` `{bucketId, pubKey, keys}` -- the clock of
+ *     this peer is more than ten years ahead of the one of `pubKey`, which
+ *     does not take these entries over until it is within that limit.
  *   - `manifest-sync:entry-not-sent` `{bucketId, pubKey, key, bytes, error}`
  *     -- one entry alone is larger than a message may be, and the link to
  *     `pubKey` refused it: `pubKey` does not learn of this object.
@@ -193,6 +200,7 @@ const WINDOW = 4
 /** How long a page waits for an answer: from a peer that has never answered (0.31.0 does not), and from one that has. */
 const FIRST_ANSWER_MS = 2000
 const ANSWER_MS = 30_000
+const EARLY = { ok: false, reason: 'the clock of this device is more than ten years ahead of the clock of the peer, which does not list the object until that has changed' }
 const REPLACED = { ok: false, reason: 'the object was replaced meanwhile', replaced: true }
 
 /** Pause after `WINDOW` pages, and after a list of more than one page, to a peer that does not answer. */
@@ -288,7 +296,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
 
       /**
        * What is known about each peer the list is sent to.
-       * @type {Map<string, {watched: boolean, confirmed: Map<string, number>, epoch: string|null, answers: boolean|null, refused: boolean, silence: any,
+       * @type {Map<string, {watched: boolean, confirmed: Map<string, number>, early: Map<string, number>, epoch: string|null, answers: boolean|null, refused: boolean, silence: any,
        *   wanted: Set<{key: string, timestamp: number, settle: (result: {ok: boolean, reason?: string}) => void}>,
        *   waiting: Map<number, {entries: Array<[string, object]>, settle: (ok: boolean) => void, done: Promise<boolean>}>,
        *   confirms: boolean,
@@ -309,7 +317,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         let target = targets.get(pubKey)
         if (!target) {
           target = {
-            watched: false, confirmed: new Map(), epoch: null, answers: null, refused: false, confirms: false, silence: null, wanted: new Set(), waiting: new Map(),
+            watched: false, confirmed: new Map(), early: new Map(), epoch: null, answers: null, refused: false, confirms: false, silence: null, wanted: new Set(), waiting: new Map(),
             tail: Promise.resolve(), queued: null, notBefore: 0, retryMs: RETRY_MS, timer: null,
           }
           targets.set(pubKey, target)
@@ -376,7 +384,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         })
       })
 
-      /** @type {Map<string, {entries: Map<string, {reg: object, bytes: number}>, bytes: number, pages: number[], clock: number}>} Accepted, not stored yet, per sender. */
+      /** @type {Map<string, {entries: Map<string, {reg: object, bytes: number}>, bytes: number, pages: Array<[page: number, early: string[]]>, clock: number}>} Accepted, not stored yet, per sender. */
       const pending = new Map()
       let storing = false
 
@@ -404,9 +412,9 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         },
       })
 
-      function answer(pubKey, page, ok) {
+      function answer(pubKey, page, ok, waits = []) {
         if (page === null) return
-        ctx.sendTo(pubKey, envelopeType, { docId, answer: { page, ok, epoch } }).catch((err) => {
+        ctx.sendTo(pubKey, envelopeType, { docId, answer: { page, ok, epoch, ...(waits.length > 0 ? { early: waits } : {}) } }).catch((err) => {
           log('manifest-sync:answer-failed', { bucketId, to: pubKey, error: err?.message || String(err) })
         })
       }
@@ -423,6 +431,8 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
 
         /** @type {Array<[string, object]>} */
         const accepted = []
+        /** @type {string[]} */
+        const waits = []
         let refused = 0
         for (const [key, regState] of Object.entries(rawEntries)) {
           if (!regState || typeof regState !== 'object') continue
@@ -451,11 +461,14 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
             continue
           }
 
-          if (early.hold(fromPubKey, key, regState)) continue
+          if (early.hold(fromPubKey, key, regState)) {
+            waits.push(key)
+            continue
+          }
 
           accepted.push([key, regState])
         }
-        if (accepted.length === 0) return answer(fromPubKey, page, refused === 0)
+        if (accepted.length === 0) return answer(fromPubKey, page, refused === 0, waits)
 
         let batch = pending.get(fromPubKey)
         if (!batch) pending.set(fromPubKey, batch = { entries: new Map(), bytes: 0, pages: [], clock: 0 })
@@ -472,7 +485,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
           batch.entries.set(key, { reg, bytes })
         }
         // An honest sender has at most WINDOW pages waiting.
-        if (page !== null && refused === 0 && batch.pages.length < 4 * WINDOW) batch.pages.push(page)
+        if (page !== null && refused === 0 && batch.pages.length < 4 * WINDOW) batch.pages.push([page, waits])
         // Only the sender's own count: a clock with many other names in it would be kept, and sent on, for good.
         const clock = payload.version?.[fromPubKey]
         if (Number.isSafeInteger(clock)) batch.clock = Math.max(batch.clock, clock)
@@ -543,7 +556,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
           }
           ctx.emit('manifest-sync:entry-merged', { bucketId, from, keys: fresh.map(([key]) => key) })
         }
-        for (const page of pages) answer(from, page, allowed)
+        for (const [page, waits] of pages) answer(from, page, allowed, waits)
       }
 
       /** After a revocation or a grant: take over the entries that count now. */
@@ -558,7 +571,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       }
 
       /** A peer has stored a page of ours (`ok`), or refused it. */
-      function handleAnswer(fromPubKey, { page, ok, epoch: theirs }) {
+      function handleAnswer(fromPubKey, { page, ok, epoch: theirs, early: waits }) {
         const target = targets.get(fromPubKey)
         const sent = target?.waiting.get(page)
         if (!sent) return
@@ -566,12 +579,18 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
         target.answers = true
         if (typeof theirs === 'string' && theirs !== target.epoch) {
           target.confirmed.clear()
+          target.early.clear()
           const restarted = target.epoch !== null
           target.epoch = theirs
           if (restarted) ctx.emit('manifest-sync:peer-restarted', { bucketId, pubKey: fromPubKey })
         }
-        if (ok === true) for (const [key, reg] of sent.entries) target.confirmed.set(key, reg.timestamp)
-        else {
+        if (ok === true) {
+          for (const [key, reg] of sent.entries) target.confirmed.set(key, reg.timestamp)
+          const named = new Set(Array.isArray(waits) ? waits : [])
+          const keys = sent.entries.filter(([key]) => named.has(key))
+          for (const [key, reg] of keys) target.early.set(key, reg.timestamp)
+          if (keys.length > 0) ctx.emit('manifest-sync:entries-early', { bucketId, pubKey: fromPubKey, keys: keys.map(([key]) => key) })
+        } else {
           target.refused = true
           if (target.watched) retry(fromPubKey, target) // it may not know of this peer's grant yet
         }
@@ -699,7 +718,7 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       function settleWanted(target) {
         for (const want of target.wanted) {
           const has = target.confirmed.get(want.key)
-          if (has === want.timestamp) want.settle({ ok: true })
+          if (has === want.timestamp) want.settle(target.early.get(want.key) === has ? EARLY : { ok: true })
           else if (has > want.timestamp) want.settle(REPLACED)
         }
       }
@@ -723,6 +742,10 @@ export function createManifestSyncService({ bucketId, cloudStorageBackend, envel
       async function stored(pubKey, key, timestamp) {
         const target = targets.get(pubKey)
         if (!target?.watched) return { ok: false, reason: 'a replica gets entries of the object list only from the peer that designated it' }
+        if (target.early.get(key) === timestamp) { // it may be in time by now: ask again
+          target.early.delete(key)
+          target.confirmed.delete(key)
+        }
         const result = new Promise((resolve) => {
           const want = { key, timestamp, settle: (answer) => { target.wanted.delete(want); resolve(answer) } }
           target.wanted.add(want)

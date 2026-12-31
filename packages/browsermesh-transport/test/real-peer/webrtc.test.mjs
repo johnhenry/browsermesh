@@ -156,6 +156,28 @@ describeIfReal('WebRTC against real peers', () => {
     }
   })
 
+  it('one message each way, and it is not known who answers: an open offer with all its candidates (#506)', async () => {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const alice = new webrtc.WebRTCPeerConnection({ localPodId: ida.podId, openOffer: true, iceServers: [], identity: ida })
+    const bob = new webrtc.WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+    try {
+      const send = (message) => JSON.parse(JSON.stringify(message))
+      const offer = send({ description: await alice.createOffer(), ...await alice.gatherCandidates() })
+      assert.equal(offer.complete, true)
+      assert.ok(offer.candidates.length > 0)
+      const description = await bob.handleOffer(offer.description)
+      for (const candidate of offer.candidates) bob.addIceCandidate(candidate)
+      const answer = send({ from: idb.podId, description, ...await bob.gatherCandidates() })
+      await alice.handleAnswer(answer.description, { from: answer.from })
+      for (const candidate of answer.candidates) alice.addIceCandidate(candidate)
+      await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'both data channels to open')
+      assert.deepEqual([alice.remotePodId, alice.bound, bob.bound], [idb.podId, true, true])
+    } finally {
+      alice.close(); bob.close()
+    }
+  })
+
   it('moves real bytes in both directions and counts them', async () => {
     const peers = pair()
     try {

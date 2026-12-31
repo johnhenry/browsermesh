@@ -270,6 +270,17 @@ function isOfOtherGeneration(candidate, sdp) {
   return ufrag !== null && !hasUfrag(sdp, ufrag)
 }
 
+/** A candidate as it goes into JSON. */
+const plainCandidate = (candidate) => (typeof candidate.toJSON === 'function'
+  ? candidate.toJSON()
+  : { candidate: candidate.candidate, sdpMid: candidate.sdpMid ?? null, sdpMLineIndex: candidate.sdpMLineIndex ?? null })
+
+/**
+ * The local candidates of the gathering that is under way on a connection, or was the last one.
+ * @type {WeakMap<RTCPeerConnection, { candidates: object[], complete: boolean, done: Promise<void>, finish: () => void }>}
+ */
+const gatherings = new WeakMap()
+
 /** Whether a candidate names an ICE generation that this description has. */
 function isOfGeneration(candidate, sdp) {
   const ufrag = ufragOf(candidate)
@@ -309,6 +320,8 @@ function answerTo({ sdp }) {
  *   3. Both sides:   exchange ICE candidates via onIceCandidate / addIceCandidate
  *   4. DataChannel opens -> state becomes 'connected'
  *   5. close() tears down everything
+ *
+ * If it is not known who will answer, see `openOffer` in the constructor.
  */
 export class WebRTCPeerConnection {
   #localPodId
@@ -450,7 +463,12 @@ export class WebRTCPeerConnection {
   /**
    * @param {object} opts
    * @param {string} opts.localPodId  - This pod's identifier
-   * @param {string} opts.remotePodId - Target pod's identifier
+   * @param {string} opts.remotePodId - Target pod's identifier. Leave it out with `openOffer`.
+   * @param {boolean} [opts.openOffer=false] - For an offer that goes out before it is known who answers, for example through a
+   *   tracker that picks the peer. `remotePodId` is null until `handleAnswer(answer, { from })` says who answered, and does not
+   *   change after that. `from` is a claim, like everything in signalling: with an `identity`, the peer has to prove that pod id
+   *   on the connection before a message of it is delivered. The offer has no `auth`, as that names the peer, so a peer with
+   *   `requireSignedDescription` refuses it. Such a connection can only offer first, not answer.
    * @param {{ podId: string, sign: Function, rawPublicKey: Function }} [opts.identity] - This pod's
    *   identity (a `PodIdentity`). When given, each side proves possession of its pod key over the
    *   DTLS fingerprints of BOTH session descriptions, on the control channel, and the peer's proof
@@ -506,7 +524,7 @@ export class WebRTCPeerConnection {
   constructor({
     localPodId, remotePodId, iceServers, iceTransportPolicy, onLog, disconnectedGraceMs = 5000,
     identity, requirePeerBinding = true, bindingTimeoutMs = DEFAULT_BINDING_TIMEOUT_MS,
-    requireSignedDescription = false,
+    openOffer = false, requireSignedDescription = false,
     checkCertificate = true, requireCertificateCheck = false,
     sendBuffer, closeOnPageHide = true,
   } = {}) {
@@ -514,7 +532,9 @@ export class WebRTCPeerConnection {
     this.#sendBuffer = resolveSendBuffer(sendBuffer)
     this.#closeOnPageHide = closeOnPageHide !== false
     this.#requireSignedDescription = requireSignedDescription === true
-    if (!remotePodId) throw new Error('remotePodId is required')
+    if (openOffer === true ? remotePodId !== undefined && remotePodId !== null : !remotePodId) {
+      throw new Error(openOffer === true ? 'openOffer is for a peer that is not known yet: leave remotePodId out' : 'remotePodId is required')
+    }
     this.#checkCertificate = checkCertificate !== false
     this.#requireCertificateCheck = requireCertificateCheck === true
     if (identity) {
@@ -527,7 +547,7 @@ export class WebRTCPeerConnection {
       this.#bindingTimeoutMs = bindingTimeoutMs
     }
     this.#localPodId = localPodId
-    this.#remotePodId = remotePodId
+    this.#remotePodId = remotePodId ?? null
     this.#iceServers = iceServers || [...DEFAULT_ICE_SERVERS]
     this.#iceTransportPolicy = resolveIceTransportPolicy(iceTransportPolicy, this.#iceServers)
     this.#onLog = onLog || null
@@ -539,7 +559,7 @@ export class WebRTCPeerConnection {
   /** Local pod identifier. */
   get localPodId() { return this.#localPodId }
 
-  /** Remote pod identifier. */
+  /** Remote pod identifier. Null while an open offer has no answer (see `openOffer` in the constructor). */
   get remotePodId() { return this.#remotePodId }
 
   /** Current connection state. */
@@ -673,8 +693,32 @@ export class WebRTCPeerConnection {
     const auth = await this.#signOutgoing('offer', offer.sdp)
     this.#ensureCurrent(pc)
     this.#setState('connecting')
-    this.#log(`Created offer for ${this.#remotePodId}`)
+    this.#log(this.#remotePodId === null ? 'Created an open offer' : `Created offer for ${this.#remotePodId}`)
     return { type: 'offer', sdp: offer.sdp, ...auth }
+  }
+
+  /**
+   * Wait until all ICE candidates of this side are known, for signalling that takes one message each way and no candidates after it.
+   * Call it after `createOffer()` or `handleOffer()`, and send the candidates with the description; the peer gives each of them to
+   * `addIceCandidate()`.
+   *
+   * @param {object} [options]
+   * @param {number} [options.timeoutMs=5000] - A STUN or TURN server that does not answer can hold it up for long. After this time
+   *   you get the ones that are known.
+   * @returns {Promise<{ candidates: object[], complete: boolean }>} Plain objects. `complete`: there will be no more.
+   * @throws {Error} If there is no connection yet, or it is closed or replaced meanwhile.
+   */
+  async gatherCandidates({ timeoutMs = 5000 } = {}) {
+    const pc = this.#pc
+    if (!pc) throw new Error('No peer connection — call createOffer() or handleOffer() first')
+    const gathered = gatherings.get(pc)
+    let timer
+    try {
+      await this.#step(pc, () => Promise.race([gathered.done, new Promise((resolve) => { timer = setTimeout(resolve, timerMs(timeoutMs)) })]))
+    } finally {
+      clearTimeout(timer)
+    }
+    return { candidates: [...gathered.candidates], complete: gathered.complete }
   }
 
   /**
@@ -784,6 +828,7 @@ export class WebRTCPeerConnection {
    */
   async handleOffer(offer) {
     this.#ensureNotClosed()
+    if (this.#remotePodId === null) throw new Error('A connection with openOffer can only offer: make another one to answer')
     if (!offer || !offer.sdp) throw new Error('Invalid offer: missing sdp')
     // Before anything is applied: a description that does not verify never reaches the RTCPeerConnection.
     // The signalling path may hand over the candidates that follow the offer without waiting for this call; with
@@ -1167,14 +1212,36 @@ export class WebRTCPeerConnection {
    * as a renegotiation offer, see `handleOffer()`.
    *
    * @param {{type: string, sdp: string}} answer
+   * @param {object} [options]
+   * @param {string} [options.from] - The pod id of the sender. Needed for an open offer (see `openOffer` in the constructor): the
+   *   connection is with that pod from here on. Otherwise an answer of another pod than `remotePodId` is refused.
    * @throws {Error} If the answer cannot be applied, or is one to an earlier
-   *   offer that came late (`ignored` is then `true` on the error).
+   *   offer that came late (`ignored` is then `true` on the error). An open
+   *   offer whose answer was refused stays open for another one.
    */
-  async handleAnswer(answer) {
-    const applied = this.#applyAnswer(answer)
+  async handleAnswer(answer, { from } = {}) {
+    const applied = this.#applyAnswerFrom(answer, from)
     const settled = applied.catch(() => {}).then(() => { if (this.#answering === settled) this.#answering = null })
     this.#answering = settled
     return applied
+  }
+
+  async #applyAnswerFrom(answer, from) {
+    if (this.#remotePodId !== null) {
+      if (from !== undefined && from !== this.#remotePodId) throw new Error(`Answer refused: it is from another pod than ${this.#remotePodId}`)
+      return this.#applyAnswer(answer)
+    }
+    if (typeof from !== 'string' || !from) throw new Error('This offer names nobody: handleAnswer(answer, { from }) needs the pod id of the sender')
+    if (from === this.#localPodId) throw new Error('Answer refused: it is from this pod')
+    const pc = this.#pc
+    this.#remotePodId = from
+    try {
+      return await this.#applyAnswer(answer)
+    } catch (err) {
+      // Not if the answer is in use, and something after that failed.
+      if (this.#state !== 'closed' && !pc?.remoteDescription?.sdp) this.#remotePodId = null
+      throw err
+    }
   }
 
   async #applyAnswer(answer) {
@@ -2035,7 +2102,35 @@ export class WebRTCPeerConnection {
   }
 
   #setupIceHandling() {
-    this.#pc.onicecandidate = (event) => { if (event.candidate) this.#fireIceCandidate(event.candidate) }
+    const pc = this.#pc
+    // A connection that takes the place of another one comes here a second time, and has its candidates already.
+    let gathered = gatherings.get(pc)
+    const start = () => {
+      const next = gathered = { candidates: [], complete: false, done: null, finish: null }
+      next.done = new Promise((resolve) => { next.finish = () => { next.complete = true; resolve() } })
+      gatherings.set(pc, next)
+    }
+    if (!gathered) start()
+    // `node-datachannel` gathers on another thread: its state can say `complete` before the events for the candidates have come. The
+    // local description has them all by then.
+    const finishIfAll = () => {
+      if (pc.iceGatheringState !== 'complete') return
+      const known = pc.localDescription?.sdp?.match(/^a=candidate:/gm)?.length ?? 0
+      if (gathered.candidates.length >= known) gathered.finish()
+    }
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === 'gathering' && gathered.complete) start() // an ICE restart
+      finishIfAll()
+    }
+    pc.onicecandidate = ({ candidate }) => {
+      if (!candidate) gathered.finish()
+      else if (candidate.candidate) { // an empty one only ends a generation
+        if (gathered.complete) start()
+        gathered.candidates.push(plainCandidate(candidate))
+        finishIfAll()
+      }
+      if (candidate) this.#fireIceCandidate(candidate)
+    }
   }
 
   #fireIceCandidate(candidate) {
@@ -2297,6 +2392,7 @@ export class WebRTCPeerConnection {
     // A description that names no DTLS fingerprint cannot be signed (a mock, or a stack that omits it); it goes out
     // unsigned and the proof on the connection refuses it later (`no-fingerprint`), exactly as before.
     if (!extractDtlsFingerprints(sdp).length) return {}
+    if (this.#remotePodId === null) return {} // an open offer: the signature would have to name the peer
     const auth = await signDescription(this.#identity, { kind, peerPodId: this.#remotePodId, sdp, offerSdp })
     return { auth }
   }

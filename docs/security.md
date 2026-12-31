@@ -312,6 +312,29 @@ What the clients here do:
   as a header only, refuses to send it over plain `http` to a non-loopback host,
   and never follows a redirect with it.
 
+### Meeting through a tracker (`createMeshNode({ rendezvous })`)
+
+Off by default. A WebTorrent tracker passes one offer and one answer between two pods that name the same topic
+([design](design/tracker-rendezvous.md)).
+
+| Who | Sees | Can do |
+| --- | --- | --- |
+| The tracker | each member's IP address, a hash of the topic, when members come and go, the size of what they send | drop, delay, repeat or swap messages, or refuse service |
+| The tracker, with `seal: false` | also the session descriptions, with local addresses | the same |
+| Who can guess the topic | that it has members; as a member, the pod ids, addresses and certificates of those it is paired with | join as itself |
+
+- **Authenticated:** the peer, by the proof of its pod key on the connection (as above). The option refuses to run with
+  `webrtcIdentityBinding: false`, and `webrtcAllowUnboundPeers` does not apply to these links. The pod id that comes through the
+  tracker is only a claim that the proof has to match.
+- **Confidential:** descriptions and candidates, from the tracker (AES-GCM, key from the topic by HKDF). Not from other members.
+  The seal does not say who sent a message: every member can make one.
+- **Bounded:** offers per announce, offers answered at one time (8), the size (65,536 characters) and the age (2 minutes) of a
+  message, repeats (hashes of the last 1000 offers that could be read). When the connection to a tracker ends, its offers are closed
+  at once, and the pause before the next one grows until a connection has worked for 30 s.
+- **Not protected:** that these IP addresses have a topic in common. A member can use up the offers of others, so that they meet
+  later or not at all.
+- **Verified:** unit, and real peers with the reference tracker. Never with a public tracker.
+
 ### The wsh link
 
 Protected, between two pods that both run it:
@@ -1073,7 +1096,7 @@ Package: `browsermesh-sync`.
 - **Integrity.** File chunks are content-addressed (SHA-256 hex by default;
   `format: 'cidv1'` is opt-in) and a received chunk whose hash does not match is
   refused. There is no sender authentication or encryption.
-- **Bounded.** Chunk size 256 KiB, 16 concurrent chunks, offer expiry 5 minutes.
+- **Bounded.** Chunk size 128 KiB, 16 concurrent chunks, offer expiry 5 minutes.
   No cap on total transfer size (the offer's `totalSize` is the sender's), and
   `DeltaLog` has no size limit by default.
 - **Replicated stores in `browsermesh-apps`** add checks on top: `mesh-kv`

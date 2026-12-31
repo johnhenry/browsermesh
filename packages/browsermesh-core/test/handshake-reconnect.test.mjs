@@ -91,9 +91,9 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
   }
 
   const pod = (me) => {
-    pods[me] = { on: { offer: new Set(), answer: new Set(), ask: new Set(), failed: new Set(), absent: new Set(), registered: new Set() }, made: [] }
+    pods[me] = { on: { offer: new Set(), answer: new Set(), ask: new Set(), failed: new Set(), absent: new Set(), registered: new Set(), gone: new Set() }, made: [] }
     const on = (kind) => (cb) => { pods[me].on[kind].add(cb); return () => pods[me].on[kind].delete(cb) }
-    const signalingClient = { connected: true, sendOffer: (to, offer) => deliver(me, to, 'offer', { offer }), onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to, fields) => deliver(me, to, 'ask', { ...fields }), onPeerAbsent: on('absent'), onPeerRegistered: on('registered'), onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => deliver(me, to, 'failed', { iceUfrag }) }
+    const signalingClient = { connected: true, sendOffer: (to, offer) => deliver(me, to, 'offer', { offer }), onOffer: on('offer'), onAnswer: on('answer'), onRequestOffer: on('ask'), requestOffer: (to, fields) => deliver(me, to, 'ask', { ...fields }), onPeerAbsent: on('absent'), onPeerRegistered: on('registered'), onPeerGone: on('gone'), onOfferFailed: on('failed'), sendOfferFailed: (to, iceUfrag) => deliver(me, to, 'failed', { iceUfrag }) }
     const transportFactory = {
       async negotiate(_me, other, signaler) { return new Transport(me, other, signaler) },
       async create(_type, { remotePodId }) { return new Transport(me, remotePodId) },
@@ -112,7 +112,7 @@ function world({ delay = 0, drop = () => false, twice = false, code = 'WEBRTC_TW
     return Object.assign(self, { coord, signalingClient, accepted, connected, made: pods[me].made, live: () => pods[me].made.filter((t) => t.state === 'connecting' || t.state === 'connected') })
   }
   /** What the signalling server says to `me` about the other pod. */
-  const say = (me, what) => { for (const cb of [...pods[me].on[what]]) cb(me === LO ? HI : LO) }
+  const say = (me, what, ...more) => { for (const cb of [...pods[me].on[what]]) cb(me === LO ? HI : LO, ...more) }
   return { lo: pod(LO), hi: pod(HI), sent, deliver, say, reload: pod }
 }
 
@@ -592,6 +592,64 @@ describe('HandshakeCoordinator: which offer replaces another (#566)', () => {
       assert.deepEqual(answers(w), [sdpOf('good'), sdpOf('next')])
     })
   }
+
+  /** An offer is answered, its ICE is connected, and `next` offers came 300 ms later. Then the server says that a page is gone. */
+  const gone = async (session, next, ms = 0) => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const w = world({ drop: (kind) => kind === 'answer' })
+    offerTo(w, 'good', { sourceVerified: true, sourceSession: 'page-1' })
+    await flush()
+    w.hi.made[0].getStats = () => ({ iceState: 'connected', iceConnectedMs: 300 })
+    mock.timers.tick(300)
+    for (const [id, extra] of next) offerTo(w, id, extra)
+    await flush()
+    w.say(HI, 'gone', session)
+    await flush()
+    mock.timers.tick(ms)
+    await flush()
+    return w
+  }
+  const page2 = { sourceVerified: true, sourceSession: 'page-2' }
+
+  it('the page of the one being answered has left the server: one of its new page takes over at once (#576)', async () => {
+    const w = await gone('page-1', [['next', page2]])
+    assert.deepEqual(answers(w), [sdpOf('good'), sdpOf('next')])
+
+    const v = await (mock.timers.reset(), gone('page-1', []))
+    assert.equal(v.hi.live().length, 1, 'without another offer it goes on')
+    offerTo(v, 'next', page2)
+    await flush()
+    assert.deepEqual(answers(v), [sdpOf('good'), sdpOf('next')])
+  })
+
+  it('only then: not for word of another page, one more offer of the same page, or an offer that nobody vouches for (#576)', async () => {
+    for (const [session, extra, turn] of [
+      ['page-0', page2, 1800],
+      ['page-1', { sourceVerified: true, sourceSession: 'page-1' }, 1800],
+      ['page-1', { sourceSession: 'page-2' }, 3000],
+      ['page-1', { sourceVerified: false }, 3000],
+    ]) {
+      mock.timers.reset()
+      const w = await gone(session, [['next', extra]], 90)
+      assert.equal(w.hi.made.length, 1)
+      for (let ms = 390; ms < turn; ms += 10) { mock.timers.tick(10); await flush() }
+      assert.deepEqual(answers(w), [sdpOf('good'), sdpOf('next')])
+    }
+  })
+
+  it('word that the page is gone does not end its connection, nor the attempt that is under way (#576)', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const w = world({ drop: (kind) => kind === 'answer' })
+    offerTo(w, 'good', { sourceSession: 'page-1' })
+    await flush()
+    w.say(HI, 'gone', 'page-1')
+    await flush()
+    w.sent.find((m) => m.kind === 'answer').data.answer.accept()
+    assert.deepEqual(await Promise.all(w.hi.accepted), ['connected'])
+    w.say(HI, 'gone', 'page-1')
+    await flush()
+    assert.equal(w.hi.live().length, 1)
+  })
 
   it('one that the signalling server does not vouch for waits 3 s for one that it does, and does not push one out', async () => {
     const w = await pending()
