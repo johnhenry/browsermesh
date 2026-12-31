@@ -259,6 +259,33 @@ for (const without of [[], ['glare']]) {
   })
 }
 
+test('reconnect() while an offer of the peer is being answered gives null or an offer, never an error', async ({ servers, open }) => {
+  const results = []
+  for (let later = 0; later < 10; later += 1) {
+    const { alice, bob } = await pair(open, servers.a, { identity: true })
+    await alice.evaluate(() => window.bm.rtcOffer())
+    await until(alice, () => window.bm.rtcOpen())
+    await until(bob, () => window.bm.rtcOpen())
+    const offer = await alice.evaluate(() => window.bm.rtc.conn.reconnect({ force: true }))
+    results.push(await bob.evaluate(async ({ offer, later }) => {
+      const { conn } = window.bm.rtc
+      const answered = conn.handleOffer(offer)
+      // Turns of the event loop: a timer would wait longer than all of it takes.
+      const { port1, port2 } = new MessageChannel()
+      for (let i = 0; i < later; i += 1) await new Promise((resolve) => { port1.onmessage = resolve; port2.postMessage(0) })
+      const own = await conn.reconnect({ force: true }).then((made) => made?.type ?? null, (err) => `${err.name}: ${err.message}`)
+      return { own, answer: (await answered).type }
+    }, { offer, later }))
+    await alice.close()
+    await bob.close()
+  }
+  for (const { own, answer } of results) {
+    expect([null, 'offer']).toContain(own)
+    expect(answer).toBe('answer')
+  }
+  expect(results.map((r) => r.own)).toContain(null)
+})
+
 test('the side that answered restarts ICE while its page is busy', async ({ servers, open }) => {
   const { alice, bob } = await pair(open, servers.a, { identity: true })
   await bob.evaluate(() => window.bm.rtcWatch())

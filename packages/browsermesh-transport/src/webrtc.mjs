@@ -379,6 +379,8 @@ export class WebRTCPeerConnection {
 
   /** The connection whose stack may have an offer of `reconnect()` that was never given out: `createOffer()` began meanwhile and was given up, or signing it failed. */
   #halfMade = null
+  /** `{ pc }` while an offer of the peer is applied and answered on that connection. `signalingState` says so only from the middle on. */
+  #answeringOffer = null
 
   /** The connection that `createOffer()` made last, until an answer to its offer has been applied. */
   #unanswered = null
@@ -951,10 +953,7 @@ export class WebRTCPeerConnection {
 
     this.#listenForChannels(pc)
 
-    await this.#applyRemote(pc, offer)
-    await this.#flushPendingCandidates()
-    const answer = await this.#step(pc, () => pc.createAnswer())
-    await this.#step(pc, () => pc.setLocalDescription(answer))
+    const answer = await this.#makeAnswer(pc, offer, (made) => this.#step(pc, () => pc.setLocalDescription(made)))
     this.#offerSdp = offer.sdp
     this.#answerSdp = answer.sdp
     this.#ownGenerations.push(generationOf(answer.sdp))
@@ -1182,13 +1181,24 @@ export class WebRTCPeerConnection {
    */
   async #answerRenegotiation(pc, offer) {
     this.#describesCurrent()
-    await this.#applyRemote(pc, offer)
-    await this.#flushPendingCandidates()
-    const answer = await this.#step(pc, () => pc.createAnswer())
-    await this.#setLocal(pc, answer)
+    const answer = await this.#makeAnswer(pc, offer, (made) => this.#setLocal(pc, made))
     this.#ownGenerations.push(generationOf(answer.sdp))
     this.#log(`Created renegotiation answer for ${this.#remotePodId}`)
     return { type: 'answer', sdp: answer.sdp, renegotiation: true, ...answerTo(offer), ...(await this.#signOutgoing('answer', answer.sdp, offer.sdp)) }
+  }
+
+  /** Apply an offer of the peer and the answer to it. Until that is done `reconnect()` makes no offer. */
+  async #makeAnswer(pc, offer, setLocal) {
+    const mine = this.#answeringOffer = { pc }
+    try {
+      await this.#applyRemote(pc, offer)
+      await this.#flushPendingCandidates()
+      const answer = await this.#step(pc, () => pc.createAnswer())
+      await setLocal(answer)
+      return answer
+    } finally {
+      if (this.#answeringOffer === mine) this.#answeringOffer = null
+    }
   }
 
   /** Apply a description of the peer. From here on, those of the generation before it are old. */
@@ -1603,9 +1613,10 @@ export class WebRTCPeerConnection {
    * DataChannel, and the state machine is driven by the channel's own events.
    *
    * It also declines while a negotiation is already in flight
-   * (`signalingState !== 'stable'`), so a retry loop cannot stack offers on
-   * top of each other. If the answer to a renegotiation offer does not come
-   * for five seconds, it gives out the same offer again.
+   * (`signalingState !== 'stable'`, or an offer of the peer is just being
+   * answered), so a retry loop cannot stack offers on top of each other. If the
+   * answer to a renegotiation offer does not come for five seconds, it gives
+   * out the same offer again.
    *
    * When the peer offers at the same moment, one of the two offers is used:
    * `handleOffer()` refuses the peer's (`ignored`), or takes it, and this
@@ -1651,6 +1662,10 @@ export class WebRTCPeerConnection {
     const made = this.#halfMade === pc && signalingState === 'have-local-offer' && pc.localDescription?.sdp ? { type: 'offer', sdp: pc.localDescription.sdp } : null
     if (signalingState !== undefined && signalingState !== 'stable' && !made) {
       this.#log(`ICE restart for ${this.#remotePodId} skipped: negotiation already in flight (${signalingState})`)
+      return null
+    }
+    if (this.#answeringOffer?.pc === pc) {
+      this.#log(`ICE restart for ${this.#remotePodId} skipped: an offer of the peer is being answered`)
       return null
     }
     if (!force && this.#isHealthy()) {
