@@ -21,8 +21,11 @@
 // libdatachannel, ~9 MB installed). When it is absent these tests skip rather
 // than fail, so `npm test` still works on a bare checkout.
 
-import { describe, it, before, after } from 'node:test'
+import { describe, it as start, before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { patient, watched } from './_patience.mjs'
+
+const it = patient(start)
 
 /** @type {any} */ let ndc = null
 /** @type {any} */ let ndcMain = null
@@ -73,7 +76,7 @@ describeIfReal('WebRTC against real peers', () => {
     // package's _setup-globals.mjs does not define them at all, which is why
     // supportsWebRTC() is false everywhere else in this suite.
     Object.assign(globalThis, {
-      RTCPeerConnection: ndc.RTCPeerConnection,
+      RTCPeerConnection: watched(ndc.RTCPeerConnection),
       RTCIceCandidate: ndc.RTCIceCandidate,
       RTCSessionDescription: ndc.RTCSessionDescription,
     })
@@ -105,7 +108,8 @@ describeIfReal('WebRTC against real peers', () => {
   /** Run the offer/answer exchange and wait for both DataChannels to open. */
   async function connect({ alice, bob }) {
     /*
-     * No retry. There was one until node-datachannel 0.33.4, which is the
+     * No retry here; `patient()` starts a whole test over in one known case.
+     * There was a retry here until node-datachannel 0.33.4, which is the
      * first release whose prebuilt binary is built against libdatachannel
      * v0.24.5 — the release carrying #1584, the unsynchronised BIO write that
      * made roughly 1 handshake in 130 report a fatal I/O error that never
@@ -274,10 +278,13 @@ describeIfReal('WebRTC against real peers', () => {
           await waitFor(() => x.channel.readyState === 'open' || isOver(x.pc), 15_000, 'the stranger to connect')
           most = Math.max(most, there())
           // With node-datachannel 0.33.7 a new connection rarely closes by itself right after the answer (#570). Then there is one
-          // more round. It is not that if bob has closed it.
+          // more round. It is not that if bob has closed it. TAKE THIS OUT together with `_patience.mjs`.
           assert.equal(cutOff.has(made.at(-1)), false, 'bob closed the connection of the last offer')
-          if (x.channel.readyState !== 'open' || isOver(x.pc)) again += 1
-          assert.ok(again <= 2, `${again} connections closed by themselves`)
+          if (x.channel.readyState !== 'open' || isOver(x.pc)) {
+            again += 1
+            console.error(`#570: the connection of offer ${i + 1} closed by itself; there is one more round`)
+          }
+          assert.ok(again <= 1, `${again} connections closed by themselves`)
         }
         assert.equal(made.length, 21 + again)
         assert.ok(most <= 2, `${most} connections at once`)

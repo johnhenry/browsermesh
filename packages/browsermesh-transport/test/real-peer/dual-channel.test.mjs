@@ -27,8 +27,11 @@
 //      fires for a message from either channel) and writes fall back to the
 //      control channel when the bulk one is missing.
 
-import { describe, it, before, after } from 'node:test'
+import { describe, it as start, before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { patient, watched } from './_patience.mjs'
+
+const it = patient(start)
 
 /** @type {any} */ let ndc = null
 /** @type {any} */ let ndcMain = null
@@ -70,7 +73,7 @@ describeIfReal('Dual data channels against real peers', () => {
 
   before(async () => {
     Object.assign(globalThis, {
-      RTCPeerConnection: ndc.RTCPeerConnection,
+      RTCPeerConnection: watched(ndc.RTCPeerConnection),
       RTCIceCandidate: ndc.RTCIceCandidate,
       RTCSessionDescription: ndc.RTCSessionDescription,
     })
