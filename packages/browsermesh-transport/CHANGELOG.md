@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.20.1
+
+### Patch Changes
+
+- 7c006b3: `gatherCandidates()` right after an ICE restart, by `reconnect()` or in the answer to one of the peer, waits for the new candidates. It could return those from before the restart, with `complete: true`. After `abandonOffer()` it gives those of the connection that is in use again. (#766)
+
 ## 0.20.0
 
 ### Minor Changes
