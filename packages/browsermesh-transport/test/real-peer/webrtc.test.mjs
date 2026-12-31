@@ -246,6 +246,29 @@ describeIfReal('WebRTC against real peers', () => {
     } finally { alice.close(); bob.close() }
   })
 
+  it('a named channel that the other side has closed can be opened again, by either side', async () => {
+    const both = pair()
+    const { alice, bob } = both
+    try {
+      await connect(both)
+      const got = []
+      alice.onMessage((message) => got.push(message))
+      bob.onMessage((message) => got.push(message))
+      const has = (conn) => () => conn.channels.includes('again')
+      let n = 0
+      for (const [opens, closes] of [[alice, bob], [bob, alice], [alice, alice]]) {
+        const channel = opens.openChannel('again')
+        const other = opens === alice ? bob : alice
+        await waitFor(() => channel.readyState === 'open' && has(other)(), 10_000, 'the channel')
+        n += 1
+        opens.send({ n }, { channel: 'again' })
+        await waitFor(() => got.at(-1)?.n === n, 10_000, `message ${n}`)
+        assert.equal(closes.closeChannel('again'), true)
+        await waitFor(() => !has(alice)() && !has(bob)(), 10_000, 'closed on both sides')
+      }
+    } finally { alice.close(); bob.close() }
+  })
+
   for (const binding of [true, false]) {
     it(`many offers of a stranger who does not hang up do not leave connections behind, ${binding ? 'with' : 'without'} binding`, async () => {
       const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
