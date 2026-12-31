@@ -137,6 +137,12 @@ send what it gives. An offer that has waited for more than 5 s then still counts
 Both sides also need each other's new ICE candidates. When a restart cannot reach the peer, Firefox ends the connection after about 5 s
 although the old path still works (seen in 159); Chromium goes on with the old path.
 
+### A new connection that never opens
+
+Rarely, two sides do not connect although all was passed on correctly, so give a dial a time limit and dial again after it. Seen with
+plain `RTCPeerConnection`s, without this package, in Playwright's WebKit on Linux: 177 of 92,629, with twelve pairs connecting at a time.
+Chromium and Firefox had none. Whether Safari does it was not checked.
+
 ### The last message before a close
 
 If the last messages before `close()` matter, wait for the other side's answer to them before you close. A peer that runs in Node with
