@@ -1325,4 +1325,83 @@ describe('gatherCandidates() (#506)', () => {
     conn.close()
     await assert.rejects(waits, /closed/i)
   })
+
+  /** Connections whose descriptions have an ICE generation, and which gather for each new one once `setLocalDescription()` is done. */
+  const withGenerations = async (run, { restarts = true, early = false } = {}) => {
+    const { RTCPeerConnection } = globalThis
+    const made = []
+    globalThis.RTCPeerConnection = class extends RTCPeerConnection {
+      generation = 0
+      #describe(type) {
+        if (restarts || this.generation === 0) this.generation += 1
+        return { type, sdp: `v=0\r\na=ice-ufrag:g${this.generation}\r\n` }
+      }
+      constructor(...args) { super(...args); made.push(this) }
+      async createOffer() { return this.#describe('offer') }
+      async createAnswer() { return this.#describe('answer') }
+      async setLocalDescription(description) {
+        const isNew = description.sdp !== this.localDescription?.sdp && !(this.localDescription && !restarts)
+        this.localDescription = description
+        if (isNew && early) this.#gather()
+        else if (isNew) setTimeout(() => this.#gather(), 5)
+      }
+      async setRemoteDescription() {}
+      #gather() {
+        this.iceGatheringState = 'gathering'
+        this.onicegatheringstatechange?.()
+        this.onicecandidate?.({ candidate: { candidate: `candidate:${this.generation}`, sdpMid: '0' } })
+        this.iceGatheringState = 'complete'
+        this.onicegatheringstatechange?.()
+        this.onicecandidate?.({ candidate: null })
+      }
+    }
+    const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b', iceServers: [] })
+    try { await run(conn, made) } finally { globalThis.RTCPeerConnection = RTCPeerConnection; conn.close() }
+  }
+  const theirs = (n) => ({ type: 'offer', sdp: `v=0\r\na=ice-ufrag:theirs${n}\r\n`, ...(n > 1 ? { renegotiation: true } : {}) })
+
+  for (const early of [false, true]) {
+    it(`after an ICE restart, waits for the new candidates when gathering starts ${early ? 'before' : 'after'} the description is set (#766)`, async () => {
+      await withGenerations(async (conn) => {
+        await conn.createOffer()
+        assert.deepEqual(await conn.gatherCandidates(), { candidates: [candidate(1)], complete: true })
+        await conn.reconnect({ force: true })
+        assert.deepEqual(await conn.gatherCandidates(), { candidates: [candidate(2)], complete: true })
+      }, { early })
+      await withGenerations(async (conn) => {
+        for (const n of [1, 2, 3]) {
+          await conn.handleOffer(theirs(n))
+          assert.deepEqual(await conn.gatherCandidates(), { candidates: [candidate(n)], complete: true })
+        }
+      }, { early })
+    })
+  }
+
+  it('does not wait after a renegotiation that keeps the ICE generation (#766)', async () => {
+    await withGenerations(async (conn) => {
+      await conn.handleOffer(theirs(1))
+      await conn.gatherCandidates()
+      await conn.handleOffer(theirs(2))
+      assert.deepEqual(await conn.gatherCandidates({ timeoutMs: 50 }), { candidates: [candidate(1)], complete: true })
+    }, { restarts: false })
+  })
+
+  it('gives those of the connection before again after abandonOffer() (#766)', async () => {
+    const { RTCPeerConnection } = globalThis
+    const made = []
+    globalThis.RTCPeerConnection = class extends RTCPeerConnection { constructor(...args) { super(...args); made.push(this) } }
+    const [a, b] = [['a', 'b'], ['b', 'a']].map(([localPodId, remotePodId]) => new WebRTCPeerConnection({ localPodId, remotePodId, iceServers: [] }))
+    try {
+      await a.handleAnswer(await b.handleOffer(await a.createOffer()))
+      for (let i = 0; i < 200 && !a.isOpen; i += 1) await new Promise((r) => setTimeout(r, 5))
+      assert.equal(a.isOpen, true)
+      const found = (pc, n) => { pc.onicecandidate({ candidate: { candidate: `candidate:${n}`, sdpMid: '0' } }); pc.onicecandidate({ candidate: null }) }
+      found(made[0], 1)
+      await a.createOffer()
+      found(made.at(-1), 2)
+      assert.deepEqual(await a.gatherCandidates(), { candidates: [candidate(2)], complete: true })
+      assert.equal(a.abandonOffer(), true)
+      assert.deepEqual(await a.gatherCandidates(), { candidates: [candidate(1)], complete: true })
+    } finally { globalThis.RTCPeerConnection = RTCPeerConnection; a.close(); b.close() }
+  })
 })

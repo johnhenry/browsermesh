@@ -64,3 +64,44 @@ test('WebRTC data channel survives an ICE-restart renegotiation', async ({ serve
   expect(await alice.evaluate(() => window.bm.rtcOpen())).toBe(true)
   expect(await bob.evaluate(() => window.bm.rtcOpen())).toBe(true)
 })
+
+test('gatherCandidates() right after an ICE restart gives the new candidates, on both sides (#766)', async ({ servers, open }) => {
+  const { alice, bob } = await connectRtc(open, servers.a)
+  // The ICE generations: of the description, and of the candidates that say it.
+  const check = ({ sdp, before, candidates, complete }) => {
+    const ufrags = (text) => [...text.matchAll(/^a=ice-ufrag:(\S+)/gm)].map((m) => m[1])
+    expect(ufrags(sdp)).not.toEqual(ufrags(before))
+    expect(complete).toBe(true)
+    expect(candidates.length).toBeGreaterThan(0)
+    const named = candidates.map((c) => c.usernameFragment ?? / ufrag (\S+)/.exec(c.candidate)?.[1]).filter(Boolean)
+    expect(named.length).toBeGreaterThan(0)
+    for (const ufrag of named) expect(ufrags(sdp)).toContain(ufrag)
+  }
+  for (const page of [alice, bob]) await page.evaluate(() => window.bm.rtc.conn.gatherCandidates())
+  for (let round = 0; round < 3; round++) {
+    const offer = await alice.evaluate(async () => {
+      const { conn } = window.bm.rtc
+      const before = window.sdp ?? ''
+      const description = await conn.reconnect({ force: true })
+      const gathered = await conn.gatherCandidates()
+      window.sdp = description.sdp
+      return { description, before, sdp: description.sdp, ...gathered }
+    })
+    check(offer)
+    const answer = await bob.evaluate(async (description) => {
+      const { conn } = window.bm.rtc
+      const before = window.sdp ?? ''
+      const answered = await conn.handleOffer(description)
+      const gathered = await conn.gatherCandidates()
+      window.sdp = answered.sdp
+      return { description: answered, before, sdp: answered.sdp, ...gathered }
+    }, offer.description)
+    check(answer)
+    await alice.evaluate((description) => window.bm.rtc.conn.handleAnswer(description), answer.description)
+    for (const [page, { candidates }] of [[bob, offer], [alice, answer]]) {
+      await page.evaluate((list) => Promise.all(list.map((c) => window.bm.rtc.conn.addIceCandidate(c))), candidates)
+    }
+    await alice.evaluate((n) => window.bm.rtcSend({ round: n }), round)
+    await until(bob, (n) => window.bm.rtc.inbox.length === n, round + 1)
+  }
+})
