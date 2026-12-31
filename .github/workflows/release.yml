@@ -6,7 +6,7 @@ name: Release
 # been merged, runs scripts/staggered-publish.sh. Versions already on the
 # registry are skipped, so re-runs are safe. scripts/github-releases.mjs then
 # pushes a git tag and makes a GitHub Release per published package; a re-run
-# makes those that are missing. Nobody creates them by hand.
+# makes those that are missing. Nobody creates them by hand, unless it says so.
 on:
   push:
     branches: [main]

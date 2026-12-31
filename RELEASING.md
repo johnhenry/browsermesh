@@ -34,8 +34,13 @@ a publish.
    script prints a `New tag:  <name>@<version>` line and creates the local tag;
    `scripts/github-releases.mjs` pushes the tags and creates one GitHub Release
    per package, for example `@johnhenry/browsermesh-pod@0.1.0`. It tries again
-   when GitHub's API fails. If a page is still missing, run the Release job
-   again: it publishes nothing twice and makes only what is missing. A package
+   when GitHub's API fails. If a tag or a page is still missing, the job is
+   red: use "Re-run failed jobs" on that run. It publishes nothing twice and
+   makes only what is missing. For a version that is on npm without a tag, it
+   takes the commit from npm's provenance; if that is not certain (for example
+   for a package published by hand), it tags nothing and prints the commands to
+   run. It looks only at the current versions, so repair a red run before the
+   next release. A package
    that was skipped or failed emits no tag line. Older `v<version>` tags predate this and are historical.
 
 5. **Verify against the registry, not against the tree:**

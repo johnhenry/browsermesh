@@ -5,8 +5,10 @@
 // Release job after everything was on npm, without the page, and without the check of the registry that follows. This tries again,
 // and running the job again makes what is still missing.
 //
-// A page is only made for a tag that exists here. staggered-publish.sh makes the tag when it has published a version, and the job
-// fetches the earlier ones. A version without a tag was not published by this workflow: it is named, and nothing is made for it.
+// staggered-publish.sh makes the tag here when it has published a version, and the job fetches the earlier ones. If a version has
+// no tag but is on npm, its tag was lost on the way: the push failed in an earlier run. Then the commit comes from the provenance
+// that npm keeps for the version. If that does not name the commit for certain, nothing is tagged: the job fails and says what to
+// run by hand. A tag that exists is never moved. A version that is not on npm is only named.
 //
 // Needs GITHUB_TOKEN (contents: write) and GITHUB_REPOSITORY. `--dry-run` only says what is missing.
 import { execFileSync } from 'node:child_process'
@@ -31,53 +33,170 @@ export function changelogEntry(changelog, version) {
 const isPassing = (status, headers) => status >= 500 || status === 429 || status === 408 ||
   (status === 403 && (headers.has('retry-after') || headers.get('x-ratelimit-remaining') === '0'))
 
-/**
- * One request to GitHub, tried again after a passing error.
- * @returns {Promise<{ status: number, body: any }>} The first answer that is not a passing error.
- * @throws {Error} After the last try, with what GitHub said.
- */
-export async function request(url, { fetch = globalThis.fetch, wait = (ms) => new Promise((r) => { setTimeout(r, ms) }), tries = 6, log = console.log, ...init } = {}) {
+const sleep = (ms) => new Promise((r) => { setTimeout(r, ms) })
+
+/** An error that another try cannot change. */
+class Final extends Error {}
+
+/** Call `run` until it does not throw. `err.after`: how many seconds to wait at least. */
+async function withTries(what, run, { wait = sleep, tries = 6, log = console.log }) {
   for (let n = 1; ; n += 1) {
-    let problem, after = 0
     try {
-      const response = await fetch(url, init)
-      const text = await response.text()
-      if (!isPassing(response.status, response.headers)) {
-        let body = null
-        try { body = JSON.parse(text) } catch { /* not JSON */ }
-        return { status: response.status, body }
-      }
-      problem = `HTTP ${response.status} ${text.slice(0, 200)}`
-      after = Number(response.headers.get('retry-after')) || 0
+      return await run()
     } catch (err) {
-      problem = err.cause?.message ?? err.message
+      if (err instanceof Final) throw err
+      if (n === tries) throw new Error(`${what}: ${err.message} (${tries} tries)`)
+      const ms = Math.min(Math.max((err.after ?? 0) * 1000, 2000 * 2 ** (n - 1)), 120_000)
+      log(`${what}: ${err.message}; trying again in ${ms / 1000} s`)
+      await wait(ms)
     }
-    const what = `${init.method ?? 'GET'} ${url}: ${problem}`
-    if (n === tries) throw new Error(`${what} (${tries} tries)`)
-    const ms = Math.min(Math.max(after * 1000, 2000 * 2 ** (n - 1)), 120_000)
-    log(`${what}; trying again in ${ms / 1000} s`)
-    await wait(ms)
   }
 }
 
 /**
- * @param {{ name: string, version: string, changelog: string|null }[]} packages
- * @param {{ api: string, token: string, hasTag: (tag: string) => boolean, pushTag: (tag: string) => void, dryRun?: boolean, log?: (line: string) => void }} options
- * @returns {Promise<{ made: string[], there: string[], untagged: string[], failed: string[] }>}
+ * One request, tried again after a passing error.
+ * @returns {Promise<{ status: number, body: any }>} The first answer that is not a passing error.
+ * @throws {Error} After the last try, with what the server said.
  */
-export async function makeReleases(packages, { api, token, hasTag, pushTag, dryRun = false, log = console.log, ...more }) {
-  const result = { made: [], there: [], untagged: [], failed: [] }
+export function request(url, { fetch = globalThis.fetch, wait, tries, log, ...init } = {}) {
+  return withTries(`${init.method ?? 'GET'} ${url}`, async () => {
+    let response, text
+    try {
+      response = await fetch(url, init)
+      text = await response.text()
+    } catch (err) {
+      throw new Error(err.cause?.message ?? err.message)
+    }
+    if (isPassing(response.status, response.headers)) {
+      throw Object.assign(new Error(`HTTP ${response.status} ${text.slice(0, 200)}`), { after: Number(response.headers.get('retry-after')) || 0 })
+    }
+    let body = null
+    try { body = JSON.parse(text) } catch { /* not JSON */ }
+    return { status: response.status, body }
+  }, { wait, tries, log })
+}
+
+/**
+ * The commit that a version on npm was published from, by the provenance that npm keeps for it. npm has checked its signature when
+ * the version was published; here it has to fit the package file, this repository, its Release workflow on main, and the version
+ * in that commit.
+ * @param {{ name: string, version: string, dir: string }} pkg
+ * @param {{ repository: string, registry?: string, versionAt: (commit: string, dir: string) => string|null }} options
+ *   `versionAt`: `name@version` of the package in a commit, or null if that commit is not in the history of this one.
+ * @returns {Promise<{ published: boolean, commit?: string, problem?: string }>}
+ */
+export async function releasedFrom({ name, version, dir }, { repository, registry = 'https://registry.npmjs.org', versionAt, ...more }) {
+  const id = `${name}@${version}`, path = name.replace('/', '%2f')
+  const get = async (url) => {
+    const { status, body } = await request(`${registry}${url}`, more)
+    if (status === 404) return null
+    if (status !== 200 || !body) throw new Error(`npm answered HTTP ${status} for ${id}`)
+    return body
+  }
+  const manifest = await get(`/${path}/${version}`)
+  if (!manifest) return { published: false }
+  const unknown = (problem) => ({ published: true, problem })
+
+  const all = (await get(`/-/npm/v1/attestations/${path}@${version}`))?.attestations ?? []
+  const provenances = all.filter((a) => a.predicateType === 'https://slsa.dev/provenance/v1')
+  if (provenances.length !== 1) return unknown(`npm has ${provenances.length || 'no'} provenance for it`)
+  try {
+    const { subject, predicate } = JSON.parse(Buffer.from(provenances[0].bundle.dsseEnvelope.payload, 'base64').toString())
+    const { externalParameters: { workflow }, resolvedDependencies } = predicate.buildDefinition
+    const home = `https://github.com/${repository}`
+    const digest = Buffer.from(manifest.dist.integrity.replace(/^sha512-/, ''), 'base64').toString('hex')
+    if (subject.length !== 1 || subject[0].name !== `pkg:npm/${name.replace('@', '%40')}@${version}` || subject[0].digest.sha512 !== digest) return unknown('its provenance is of another package file')
+    if (workflow.repository !== home || workflow.path !== '.github/workflows/release.yml' || workflow.ref !== 'refs/heads/main') return unknown('it was not published by the Release workflow on main')
+    const [source, ...others] = resolvedDependencies
+    const commit = source.digest.gitCommit
+    if (others.length || source.uri !== `git+${home}@refs/heads/main` || !/^[0-9a-f]{40}$/.test(commit)) return unknown('its provenance does not name one commit of main')
+    if (manifest.gitHead && manifest.gitHead !== commit) return unknown(`its provenance names ${commit}, but its gitHead is ${manifest.gitHead}`)
+    if (versionAt(commit, dir) !== id) return unknown(`${commit}, which its provenance names, is not a commit before this one with that version`)
+    return { published: true, commit }
+  } catch (err) {
+    return unknown(`its provenance cannot be read (${err.message})`)
+  }
+}
+
+/** What this script needs of the git repository in `cwd`. */
+export function gitIn(cwd) {
+  const git = (...args) => {
+    try {
+      return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+    } catch (err) {
+      throw new Error((err.stderr || err.message).trim().split('\n').join(' | '))
+    }
+  }
+  return {
+    hasTag: (tag) => git('tag', '--list', tag) === tag,
+    commitOf: (tag) => git('rev-parse', `refs/tags/${tag}^{commit}`),
+    makeTag: (tag, commit) => { git('tag', tag, commit) },
+    /** Without force, so a tag that is there is not moved. */
+    pushTag: (tag) => {
+      try {
+        git('push', 'origin', `refs/tags/${tag}`)
+      } catch (err) {
+        const there = git('ls-remote', '--refs', 'origin', `refs/tags/${tag}`).split('\t')[0]
+        if (!there) throw err
+        // The push may have worked, although its answer said otherwise.
+        if (there !== git('rev-parse', `refs/tags/${tag}`)) throw new Final(`GitHub has this tag already, at another commit (${there}). It was not moved`)
+      }
+    },
+    versionAt: (commit, dir) => {
+      try {
+        git('merge-base', '--is-ancestor', commit, 'HEAD')
+        const { name, version } = JSON.parse(git('show', `${commit}:${dir}/package.json`))
+        return `${name}@${version}`
+      } catch {
+        return null
+      }
+    },
+  }
+}
+
+/** What to do by hand for what is still missing, line by line. */
+function byHand({ tag, name, version, commit, tagged }, repository, err) {
+  if (err instanceof Final) return ['Look at this by hand, nothing was changed:', `git ls-remote origin 'refs/tags/${tag}'`]
+  return [
+    commit || tagged ? 'Re-run the failed job to try again, or run by hand:' : 'Find the commit it was published from. Then run, with that commit:',
+    ...(tagged ? [] : [
+      'git fetch origin',
+      `git tag '${tag}' ${commit ?? '<commit>'}`,
+      `git push origin 'refs/tags/${tag}'`,
+    ]),
+    `gh release create '${tag}' --repo ${repository} --verify-tag --title '${tag}' --notes 'https://www.npmjs.com/package/${name}/v/${version}'${version.includes('-') ? ' --prerelease' : ''}`,
+  ]
+}
+
+/**
+ * @param {{ name: string, version: string, dir: string, changelog: string|null }[]} packages
+ * @param {{ api: string, token: string, repository: string, hasTag: (tag: string) => boolean, commitOf: (tag: string) => string, makeTag: (tag: string, commit: string) => void, pushTag: (tag: string) => void, versionAt: (commit: string, dir: string) => string|null, dryRun?: boolean, log?: (line: string) => void }} options
+ * @returns {Promise<{ made: string[], there: string[], unpublished: string[], failed: { tag: string, problem: string, help: string[] }[] }>}
+ */
+export async function makeReleases(packages, { api, token, repository, hasTag, commitOf, makeTag, pushTag, versionAt, dryRun = false, log = console.log, ...more }) {
+  const result = { made: [], there: [], unpublished: [], failed: [] }
   const headers = { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', ...(token ? { authorization: `Bearer ${token}` } : {}) }
   const ask = (path, init) => request(`${api}${path}`, { headers, log, ...more, ...init })
-  for (const { name, version, changelog } of packages) {
+  for (const pkg of packages) {
+    const { name, version, changelog } = pkg
     const tag = `${name}@${version}`
+    const state = { tag, name, version, commit: null, tagged: false }
     try {
+      if (hasTag(tag)) state.commit = commitOf(tag)
       const { status, body } = await ask(`/releases/tags/${encodeURIComponent(tag)}`)
       if (status === 200) { result.there.push(tag); continue }
       if (status !== 404) throw new Error(`HTTP ${status} ${body?.message ?? ''}`)
-      if (!hasTag(tag)) { result.untagged.push(tag); continue }
+      if (!state.commit) {
+        const { published, commit, problem } = await releasedFrom(pkg, { repository, versionAt, log, ...more })
+        if (!published) { result.unpublished.push(tag); continue }
+        if (!commit) throw new Error(`it is on npm but has no git tag, and the commit it was published from is not known for certain: ${problem}`)
+        state.commit = commit
+        log(`${tag} is on npm but has no git tag. Its provenance names ${commit}`)
+        if (!dryRun) makeTag(tag, commit)
+      }
       if (dryRun) { result.made.push(tag); continue }
-      pushTag(tag)
+      await withTries(`git push of ${tag}`, () => pushTag(tag), { log, ...more })
+      state.tagged = true
       const entry = changelog === null ? null : changelogEntry(changelog, version)
       const text = entry || `https://www.npmjs.com/package/${name}/v/${version}`
       const made = await ask('/releases', {
@@ -90,7 +209,7 @@ export async function makeReleases(packages, { api, token, hasTag, pushTag, dryR
       result.made.push(tag)
     } catch (err) {
       log(`${tag}: ${err.message}`)
-      result.failed.push(tag) // the others still get theirs
+      result.failed.push({ tag, problem: err.message, help: byHand(state, repository, err) }) // the others still get theirs
     }
   }
   return result
@@ -102,7 +221,7 @@ async function publicPackages() {
     if (!entry.isDirectory()) continue
     const dir = join(ROOT, 'packages', entry.name)
     const { name, version, private: isPrivate } = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'))
-    if (!isPrivate) out.push({ name, version, changelog: await readFile(join(dir, 'CHANGELOG.md'), 'utf8').catch(() => null) })
+    if (!isPrivate) out.push({ name, version, dir: `packages/${entry.name}`, changelog: await readFile(join(dir, 'CHANGELOG.md'), 'utf8').catch(() => null) })
   }
   return out
 }
@@ -111,15 +230,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { GITHUB_TOKEN: token, GITHUB_REPOSITORY: repository = 'johnhenry/browsermesh', GITHUB_API_URL: base = 'https://api.github.com' } = process.env
   const dryRun = process.argv.includes('--dry-run')
   if (!token && !dryRun) throw new Error('GITHUB_TOKEN is not set')
-  const git = (...args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim()
-  const { made, there, untagged, failed } = await makeReleases(await publicPackages(), {
-    api: `${base}/repos/${repository}`, token, dryRun,
-    hasTag: (tag) => git('tag', '--list', tag) === tag,
-    pushTag: (tag) => git('push', 'origin', `refs/tags/${tag}`),
+  const { made, there, unpublished, failed } = await makeReleases(await publicPackages(), {
+    api: `${base}/repos/${repository}`, token, repository, dryRun, ...gitIn(ROOT),
   })
   console.log(`${there.length} release pages are there already`)
   for (const tag of made) console.log(`${dryRun ? 'Missing' : 'Made'}: ${tag}`)
-  for (const tag of untagged) console.log(`::warning title=No release page::${tag} has no git tag, so no release page was made`)
-  for (const tag of failed) console.log(`::error title=No release page::${tag}. The package itself may be on npm. Run this job again to make the page.`)
+  for (const tag of unpublished) console.log(`::warning title=Not on npm::${tag} has no git tag and is not on npm, so no release page was made`)
+  for (const { tag, problem, help } of failed) {
+    console.log(`::error title=No release page::${[`${tag}: ${problem}`, ...help].join('\n').replaceAll('%', '%25').replaceAll('\n', '%0A')}`)
+  }
   if (failed.length) process.exitCode = 1
 }
