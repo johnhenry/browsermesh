@@ -14,6 +14,7 @@ The application layer of browsermesh. Its main entry is `createMeshNode()`, whic
 - [GPU compute](#gpu-compute)
 - [Connecting a real mesh node: `createMeshNode()`](#connecting-a-real-mesh-node-createmeshnode)
   - [TURN server configuration](#turn-server-configuration)
+- [Meeting through a tracker, without a signalling server: `createMeshNode({ rendezvous })`](#meeting-through-a-tracker-without-a-signalling-server-createmeshnode-rendezvous-)
 - [Sealed, key-authenticated links: `createMeshNode({ wsh })`](#sealed-key-authenticated-links-createmeshnode-wsh-)
 - [Link admission: holding an unknown peer on a restricted link](#link-admission-holding-an-unknown-peer-on-a-restricted-link)
 - [Realms: `createMeshNode({ realm })`](#realms-createmeshnode-realm-)
@@ -451,6 +452,64 @@ It has no wsh links, discovery strategies (a peer is reached by its pod id) or o
 succeed: `connectToPeer` rejects with the negotiation's own error where `createMeshNode`'s default negotiator would fall through to a
 session with no transport. Its imports of `-core`, `-discovery` and `-transport` are static and named (they are optional peers of
 this package that this entry needs). [`browsermesh-egress`](https://github.com/johnhenry/browsermesh/tree/main/packages/browsermesh-egress)'s `/browser` entry is built on it.
+
+## Meeting through a tracker, without a signalling server: `createMeshNode({ rendezvous })`
+
+Two pods need somebody who passes their first messages on. That can be a WebTorrent tracker instead of a signalling server of
+your own. It is **off by default**: without this option a node contacts no tracker.
+
+```js
+const node = await createMeshNode({
+  rendezvous: {
+    tracker: 'wss://tracker.example',  // or an array of them
+    topic: 'k3J…a long random text…',  // the same for all members
+  },
+  iceServers,                          // as always: needed across networks
+});
+node.onIncomingData((podId, data) => { /* ... */ });
+```
+
+Everybody with the same `topic` is a member. The tracker brings members together, two at a time. Each link is a WebRTC session
+like any other, and you use it with `sendTo()` and `onIncomingData()`. The node leaves the tracker once it has a link, and
+comes back when it has lost it.
+
+**What a tracker sees, and who else can learn it:**
+
+- **The IP address of each member**, and when it comes and goes. So it knows which addresses belong together.
+- **A hash of the topic**, not the topic. Who can guess the topic can find the members and join them, so take a long random one
+  (for example `crypto.randomUUID()`), and give it only to the members.
+- Not the connection details. They are encrypted with a key from the topic. With `seal: false` they are not, and then the
+  tracker sees your local addresses too. Use that only for a tracker that refuses the sealed form.
+- Each member can see the connection details of the others, and so their IP addresses. `peers` does not change that: it limits
+  who gets a link with you, not who sees your address.
+
+**Who a peer is never comes from the tracker.** Each side proves its pod id on the connection, over the certificates in use. A
+tracker, or a member, that pretends to be another pod gets no session. That is why the option does not work with
+`webrtcIdentityBinding: false`. A member that proves its id is still a stranger: what it may do comes from the registry, and with
+`admission` or `realm` it is held first, like every other peer that connects to you.
+
+With `until: 1`, the default, a stranger who knows the topic can be the one link, and the node then leaves the tracker. Give
+`peers` if you know who you want to meet: nobody else gets a link then.
+
+| Option | Default | |
+| --- | --- | --- |
+| `tracker` | required | `wss:` (or `ws:`) address of a WebTorrent tracker, or an array |
+| `topic` | required | what the members have in common |
+| `until` | `1` | leave the tracker with this many links; `Infinity` to stay |
+| `peers` | all | an array of pod ids: link only with these |
+| `maxOffers` | `3` | connection offers for each announce, from 1 to 10 |
+| `seal` | `true` | encrypt the connection details |
+| `onEvent` | | called with `{ type, ... }`: `announced`, `linked`, `link-failed`, `lost`, `offer-dropped` and `answer-dropped` (with a `reason`), `enough-links`, `stopped`, `tracker-error` |
+
+`node.rendezvous.status()` gives `{ state, links, lastAnnounce, lastError }`. `node.rendezvous.stop()` leaves the trackers for
+good and keeps the links. `node.shutdown()` ends both.
+
+- With a `signalingTransport` as well, both are in use. Without one, `connectToPeer()` cannot dial over WebRTC.
+- A link that was made through a tracker cannot be repaired when the network changes, since nobody passes messages on by then.
+  It is lost, and the node meets its peers again through the tracker.
+- Needs a `@johnhenry/browsermesh-transport` with open offers (`openOffer`).
+- Tested with the reference tracker, `bittorrent-tracker`. Other trackers have not been tried. Public trackers are run by others:
+  they can refuse you or go away at any time.
 
 ## Sealed, key-authenticated links: `createMeshNode({ wsh })`
 
