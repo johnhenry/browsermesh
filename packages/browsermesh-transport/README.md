@@ -305,7 +305,9 @@ for (const candidate of answer.candidates) conn.addIceCandidate(candidate)
 `gatherCandidates({ timeoutMs = 5000 })` works on every connection, and is for
 signalling that takes one message each way. It waits until all ICE candidates
 are known and returns `{ candidates, complete }`. After `timeoutMs` you get
-those that are known by then, with `complete: false`.
+those that are known by then, with `complete: false`. They belong to the
+description that this side gave out last, also when that is the answer to a
+[fresh offer on an open connection](#a-fresh-offer-on-an-open-connection).
 
 ### The certificate in use
 

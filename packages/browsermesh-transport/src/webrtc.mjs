@@ -353,8 +353,9 @@ export class WebRTCPeerConnection {
   /**
    * The connection that a fresh offer asks for while an open one is there. Anybody who can write to the signalling may have made that
    * offer, so the open one goes on until this one has shown that it may take its place, see `#weigh()`. It is an instance of its own,
-   * and what it has is moved here then. `sdp` is the offer, `answered` that the answer to it has been given out.
-   * @type {{ conn: WebRTCPeerConnection, sdp: string, answered: boolean, error: Error|null, timer: any, done: Promise<boolean>, settle: (taken: boolean) => void }|null}
+   * and what it has is moved here then. `sdp` is the offer, `answered` that the answer to it has been given out, `latest` that no
+   * description of the other connection was given out after that.
+   * @type {{ conn: WebRTCPeerConnection, sdp: string, answered: boolean, latest: boolean, error: Error|null, timer: any, done: Promise<boolean>, settle: (taken: boolean) => void }|null}
    */
   #trial = null
   /** Of a trial: the connection it is one for. */
@@ -662,6 +663,7 @@ export class WebRTCPeerConnection {
       this.#endTrial(this.#trial, true)
     }
     this.#leavePeerConnection()
+    this.#describesCurrent()
     this.#dropOwnOffer()
     this.#forgetPeerOffers()
     const pc = this.#pc = this.#unanswered = this.#lastMade = new RTCPeerConnection(this.#rtcConfig())
@@ -700,21 +702,29 @@ export class WebRTCPeerConnection {
   /**
    * Wait until all ICE candidates of this side are known, for signalling that takes one message each way and no candidates after it.
    * Call it after `createOffer()` or `handleOffer()`, and send the candidates with the description; the peer gives each of them to
-   * `addIceCandidate()`.
+   * `addIceCandidate()`. They are those of the connection that this description is of, also if a fresh offer was answered beside an
+   * open one (see `handleOffer()`).
    *
    * @param {object} [options]
    * @param {number} [options.timeoutMs=5000] - A STUN or TURN server that does not answer can hold it up for long. After this time
    *   you get the ones that are known.
    * @returns {Promise<{ candidates: object[], complete: boolean }>} Plain objects. `complete`: there will be no more.
-   * @throws {Error} If there is no connection yet, or it is closed or replaced meanwhile.
+   * @throws {Error} If there is no connection yet, or it is closed, given up or replaced meanwhile.
    */
   async gatherCandidates({ timeoutMs = 5000 } = {}) {
-    const pc = this.#pc
+    // The answer to a fresh offer is of the connection beside the open one.
+    const conn = this.#trial?.latest ? this.#trial.conn : this
+    const pc = conn.#pc
     if (!pc) throw new Error('No peer connection — call createOffer() or handleOffer() first')
     const gathered = gatherings.get(pc)
+    const until = performance.now() + timeoutMs
     let timer
     try {
-      await this.#step(pc, () => Promise.race([gathered.done, new Promise((resolve) => { timer = setTimeout(resolve, timerMs(timeoutMs)) })]))
+      await conn.#step(pc, () => Promise.race([gathered.done, new Promise((resolve) => { timer = setTimeout(resolve, timerMs(timeoutMs)) })]))
+    } catch (err) {
+      if (conn === this) throw err
+      this.#ensureCurrent(pc)
+      return this.gatherCandidates({ timeoutMs: Math.max(0, until - performance.now()) }) // it has taken the place of the open one
     } finally {
       clearTimeout(timer)
     }
@@ -847,7 +857,10 @@ export class WebRTCPeerConnection {
     }
 
     const trial = this.#trial
-    if (trial?.answered && offer.renegotiation !== false && sdpSessionId(offer.sdp) !== null && sdpSessionId(offer.sdp) === sdpSessionId(trial.sdp)) return trial.conn.handleOffer(offer)
+    if (trial?.answered && offer.renegotiation !== false && sdpSessionId(offer.sdp) !== null && sdpSessionId(offer.sdp) === sdpSessionId(trial.sdp)) {
+      trial.latest = true
+      return trial.conn.handleOffer(offer)
+    }
 
     if (this.#isRenegotiation(offer)) {
       const pc = this.#pc
@@ -874,6 +887,7 @@ export class WebRTCPeerConnection {
         // It is in use already: the signalling delivered it twice, or the answer did not arrive. An own offer made since
         // stays, but the peer may have ignored it in favour of this one.
         if (this.#ownOffer?.offer) this.#resendOwnOffer()
+        this.#describesCurrent()
         return { ...(await answered.answer), renegotiation: true, repeated: true }
       }
       if (this.#keepsOwnOffer(offer)) {
@@ -978,7 +992,7 @@ export class WebRTCPeerConnection {
     }
     const conn = new WebRTCPeerConnection({
       localPodId: this.#localPodId, remotePodId: this.#remotePodId, iceServers: this.#iceServers, iceTransportPolicy: this.#iceTransportPolicy,
-      onLog: this.#onLog, disconnectedGraceMs: this.#disconnectedGraceMs,
+      onLog: this.#onLog, disconnectedGraceMs: this.#disconnectedGraceMs, closeOnPageHide: this.#closeOnPageHide,
       ...(this.#identity ? {
         identity: this.#identity, requirePeerBinding: this.#bindingRequired, bindingTimeoutMs: this.#bindingTimeoutMs,
         requireSignedDescription: this.#requireSignedDescription, checkCertificate: this.#checkCertificate, requireCertificateCheck: this.#requireCertificateCheck,
@@ -988,7 +1002,7 @@ export class WebRTCPeerConnection {
     conn.#held = { messages: [], bytes: 0 }
     conn.#peerSigns = this.#peerSigns
     conn.#descriptionVerified = this.#descriptionVerified
-    const trial = this.#trial = { conn, sdp: offer.sdp, answered: false, error: null, timer: null, done: null, settle: () => {} }
+    const trial = this.#trial = { conn, sdp: offer.sdp, answered: false, latest: true, error: null, timer: null, done: null, settle: () => {} }
     trial.done = new Promise((resolve) => { trial.settle = resolve })
     trial.timer = setTimeout(() => this.#endTrial(trial), TRIAL_MS)
     trial.timer.unref?.()
@@ -1069,6 +1083,7 @@ export class WebRTCPeerConnection {
     }
     conn.#pc = conn.#dataChannel = conn.#bulkChannel = null
     conn.#extraChannels = new Map()
+    for (const stop of conn.#steps) stop()
 
     this.#pc = pc
     put(this)
@@ -1114,6 +1129,9 @@ export class WebRTCPeerConnection {
     }
   }
 
+  /** The next description is of the connection in use, not of the trial. */
+  #describesCurrent() { if (this.#trial) this.#trial.latest = false }
+
   /** The connection in use is over. If there is a trial, that one is what this instance goes on with. @returns {boolean} */
   #goOnWithTrial() {
     if (!this.#trial || this.#state === 'closed') return false
@@ -1138,6 +1156,7 @@ export class WebRTCPeerConnection {
    * what makes an ICE restart a repair rather than a reconnection.
    */
   async #answerRenegotiation(pc, offer) {
+    this.#describesCurrent()
     await this.#applyRemote(pc, offer)
     await this.#flushPendingCandidates()
     const answer = await this.#step(pc, () => pc.createAnswer())
@@ -1615,6 +1634,7 @@ export class WebRTCPeerConnection {
     }
 
     this.#dropOwnOffer()
+    this.#describesCurrent()
     const own = this.#ownOffer = { offer: null, at: 0, resend: null, restarts: false, stop: () => {} }
     const stopped = new Promise((resolve) => { own.stop = resolve })
     const before = generationOf(pc.localDescription?.sdp)

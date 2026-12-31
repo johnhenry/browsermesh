@@ -289,8 +289,10 @@ describe('a peer that starts over, on a connection that is open here', () => {
 
     it(`${mode}: one that goes over by itself (a new offer on an open connection) is followed`, async () => {
       const { a, b, link } = await connected(mode)
+      let replaced = 0
+      b.onReplaced(() => { replaced += 1 })
       await link(a)
-      await until(() => a.isOpen, 'open here')
+      await until(() => a.isOpen && b.isOpen && replaced === 1, 'open here, and taken over there')
       await turns()
       await carries(a, b)
       assert.deepEqual([a.closes, b.closes], [0, 0])
@@ -395,5 +397,104 @@ describe('a peer that starts over, on a connection that is open here', () => {
     await again.handleAnswer(via(answer))
     await until(() => again.isOpen && b.isOpen)
     a.close(); again.close(); b.close()
+  })
+
+  it('gatherCandidates() after the answer to a fresh offer gives those of the new connection, also when that one takes over meanwhile', async () => {
+    const { a, b, makeA, via } = await connected('older')
+    const [, open] = pcs.slice(-2)
+    const found = (pc, name) => pc.onicecandidate({ candidate: name && { candidate: `candidate:${name}` } })
+    const names = ({ candidates, complete }) => [candidates.map((c) => c.candidate.split(' ')[0].slice(10)), complete]
+    found(open, 'open')
+    found(open, null)
+    assert.deepEqual(names(await b.gatherCandidates()), [['1', 'open'], true])
+    const again = makeA()
+    const answer = await b.handleOffer(via(await again.createOffer()))
+    const next = pcs.at(-1)
+    const all = b.gatherCandidates()
+    found(next, 'new')
+    await again.handleAnswer(via(answer))
+    await until(() => open.connectionState === 'closed' && b.isOpen, 'the new one took over')
+    found(next, 'late')
+    found(next, null)
+    const [which, complete] = names(await all)
+    assert.deepEqual([which.toSorted(), complete], [['1', 'late', 'new'], true])
+    assert.deepEqual(await b.gatherCandidates(), await all)
+    a.close(); again.close(); b.close()
+  })
+
+  it('gatherCandidates() rejects when the new connection is given up, and gives those of the open one after that', async () => {
+    const { a, b } = await connected('older')
+    const [, open] = pcs.slice(-2)
+    open.onicecandidate({ candidate: null })
+    await b.handleOffer((await stranger()).offer)
+    const waits = b.gatherCandidates()
+    pcs.at(-1).become('failed')
+    await assert.rejects(waits, { superseded: true })
+    assert.deepEqual((await b.gatherCandidates()).candidates.map((c) => c.candidate), [`candidate:1 ufrag u${open.id}`])
+    await carries(a, b)
+    a.close(); b.close()
+  })
+
+  it('gatherCandidates() rejects at once when the connection is closed after the new one took over', async () => {
+    const { a, b, makeA, via } = await connected('older')
+    const open = pcs.at(-1)
+    const again = makeA()
+    const answer = await b.handleOffer(via(await again.createOffer()))
+    let ended
+    b.gatherCandidates().catch((err) => { ended = err })
+    await again.handleAnswer(via(answer))
+    await until(() => open.connectionState === 'closed' && b.isOpen, 'the new one took over')
+    b.close()
+    await turns(5)
+    assert.match(ended?.message ?? 'still waits', /closed/)
+    a.close(); again.close()
+  })
+
+  it('gatherCandidates() after an own offer, or the answer to a renegotiation, is about that one, also while another connection waits', async () => {
+    const { a, b } = await connected('off')
+    await b.handleOffer((await stranger()).offer)
+    const [open, waiting] = pcs.slice(-3).filter((pc) => pc.remoteDescription)
+    const first = async () => (await b.gatherCandidates({ timeoutMs: 20 })).candidates[0].candidate
+    assert.equal(await first(), `candidate:1 ufrag u${waiting.id}`)
+    await b.reconnect({ force: true })
+    assert.equal(await first(), `candidate:1 ufrag u${open.id}`)
+    await b.createOffer()
+    assert.equal(await first(), `candidate:1 ufrag u${pcs.at(-1).id}`)
+    b.abandonOffer()
+    assert.equal(await first(), `candidate:1 ufrag u${open.id}`)
+    a.close(); b.close()
+  })
+
+  it('closeOnPageHide counts for the new connection too, before and after it takes over', async () => {
+    const before = globalThis.addEventListener
+    const page = new EventTarget()
+    globalThis.addEventListener = page.addEventListener.bind(page)
+    const hide = () => page.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: false }))
+    try {
+      for (const closeOnPageHide of [true, false]) {
+        const { a, b, makeA, via, link } = await connected('older', { closeOnPageHide })
+        const again = makeA()
+        await b.handleOffer(via(await again.createOffer()))
+        const waiting = pcs.at(-1)
+        hide()
+        assert.equal(waiting.connectionState, closeOnPageHide ? 'closed' : 'new')
+        if (!closeOnPageHide) {
+          let replaced = 0
+          b.onReplaced(() => { replaced += 1 })
+          const third = makeA()
+          await link(third)
+          const next = pcs.at(-1)
+          await until(() => third.isOpen && replaced === 1, 'the new one took over')
+          assert.equal(next.connectionState, 'connected')
+          hide()
+          await carries(third, b)
+          third.close()
+        }
+        a.close(); again.close(); b.close()
+      }
+    } finally {
+      if (before) globalThis.addEventListener = before
+      else delete globalThis.addEventListener
+    }
   })
 })

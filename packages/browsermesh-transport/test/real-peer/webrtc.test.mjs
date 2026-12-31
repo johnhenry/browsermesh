@@ -178,6 +178,40 @@ describeIfReal('WebRTC against real peers', () => {
     }
   })
 
+  it('a peer that starts over while its connection is open is back, with one message each way', async () => {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const start = () => new webrtc.WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+    const bob = new webrtc.WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+    const link = async (from) => {
+      const offer = await from.createOffer()
+      const { candidates } = await from.gatherCandidates()
+      const answer = await bob.handleOffer(offer)
+      for (const candidate of candidates) bob.addIceCandidate(candidate)
+      const theirs = await bob.gatherCandidates()
+      await from.handleAnswer(answer)
+      for (const candidate of theirs.candidates) from.addIceCandidate(candidate)
+      return theirs
+    }
+    const ports = ({ candidates }) => candidates.map((c) => c.candidate.split(' ').slice(4, 6).join(':'))
+    const [alice, again] = [start(), start()]
+    const inbox = []
+    bob.onMessage((message) => inbox.push(message))
+    try {
+      const first = await link(alice)
+      await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'the first connection to open')
+      const second = await link(again)
+      assert.ok(ports(second).length > 0)
+      assert.deepEqual(ports(second).filter((port) => ports(first).includes(port)), [], 'the candidates are of the second connection')
+      await waitFor(() => again.isOpen && !alice.isOpen && bob.isOpen, 15_000, 'the second connection to take over')
+      again.send({ after: 'the start' })
+      await waitFor(() => inbox.length === 1, 10_000, 'the message to arrive')
+      assert.deepEqual([inbox, bob.bound], [[{ after: 'the start' }], true])
+    } finally {
+      alice.close(); again.close(); bob.close()
+    }
+  })
+
   it('moves real bytes in both directions and counts them', async () => {
     const peers = pair()
     try {
