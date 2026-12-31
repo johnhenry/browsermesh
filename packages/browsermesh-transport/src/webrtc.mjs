@@ -205,6 +205,10 @@ const LOST_OFFER_MS = 5000
 const SENT_AGAIN = 3
 /** How many earlier ICE generations of the peer to remember. */
 const MAX_PAST_GENERATIONS = 32
+/** How long `reconnect()` waits after this side has answered an ICE restart of the peer: Firefox may end a connection that restarts again at once (#663). */
+const RESTART_PAUSE_MS = 200
+/** When a restart of the peer was answered on a connection last. @type {WeakMap<RTCPeerConnection, number>} */
+const restartsAnswered = new WeakMap()
 
 // ---------------------------------------------------------------------------
 // Dual data channels: control + bulk
@@ -1186,6 +1190,7 @@ export class WebRTCPeerConnection {
   async #answerRenegotiation(pc, offer) {
     this.#describesCurrent()
     const answer = await this.#makeAnswer(pc, offer, (made) => this.#setLocal(pc, made))
+    if (this.#peerRestarts) restartsAnswered.set(pc, performance.now())
     this.#ownGenerations.push(generationOf(answer.sdp))
     this.#log(`Created renegotiation answer for ${this.#remotePodId}`)
     return { type: 'answer', sdp: answer.sdp, renegotiation: true, ...answerTo(offer), ...(await this.#signOutgoing('answer', answer.sdp, offer.sdp)) }
@@ -1627,6 +1632,10 @@ export class WebRTCPeerConnection {
    * answer to a renegotiation offer does not come for five seconds, it gives
    * out the same offer again.
    *
+   * Within 200 ms after this side has answered an ICE restart of the peer it
+   * waits for the rest of that time first: Firefox can end a connection that
+   * restarts again at once (#663).
+   *
    * When the peer offers at the same moment, one of the two offers is used:
    * `handleOffer()` refuses the peer's (`ignored`), or takes it, and this
    * resolves with `null` if its own had not been given out yet.
@@ -1689,6 +1698,9 @@ export class WebRTCPeerConnection {
     const before = generationOf(pc.localDescription?.sdp)
     const gaveWay = () => this.#ownOffer !== own
     try {
+      const pause = made ? 0 : (restartsAnswered.get(pc) ?? -Infinity) + RESTART_PAUSE_MS - performance.now()
+      if (pause > 0) await this.#step(pc, () => Promise.race([new Promise((resolve) => { setTimeout(resolve, pause) }), stopped]))
+      if (gaveWay()) return null
       const offer = made ?? await this.#step(pc, () => Promise.race([this.#makeOffer(pc), stopped]))
       if (gaveWay()) return null
       if (!made) await this.#setLocal(pc, offer)
