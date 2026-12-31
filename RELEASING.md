@@ -40,8 +40,17 @@ a publish.
    takes the commit from npm's provenance; if that is not certain (for example
    for a package published by hand), it tags nothing and prints the commands to
    run. It looks only at the current versions, so repair a red run before the
-   next release. A package
-   that was skipped or failed emits no tag line. Older `v<version>` tags predate this and are historical.
+   next release. A package that was skipped or failed emits no tag line. Older
+   `v<version>` tags predate this and are historical.
+
+   **The first version of a new package** has to be published by hand, since
+   npm can trust a workflow only for a package that exists. Such a version has
+   no provenance, so tag it yourself right after, at the commit you published:
+
+       git tag '@johnhenry/browsermesh-<pkg>@<version>' <commit>
+       git push origin 'refs/tags/@johnhenry/browsermesh-<pkg>@<version>'
+
+   The next Release job makes its page. Without the tag, that job is red.
 
 5. **Verify against the registry, not against the tree:**
 

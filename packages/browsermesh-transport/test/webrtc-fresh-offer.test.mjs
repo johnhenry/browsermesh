@@ -504,6 +504,42 @@ describe('a peer that starts over, on a connection that is open here', () => {
     again.close(); b.close()
   })
 
+  it('a new connection that is just answering a restart of the peer takes over after that', async () => {
+    const { a, b, makeA, link } = await connected('older')
+    const again = makeA()
+    // The proof of the peer stays away until its restart is being answered.
+    const prove = Channel.prototype.send
+    const held = []
+    Channel.prototype.send = function (data) { if (this.pc !== pcs.at(-1) && String(data).includes('mesh:bind')) held.push(() => prove.call(this, data)); else prove.call(this, data) }
+    let replaced = 0
+    try {
+      await link(again)
+      await until(() => held.length === 1, 'connected')
+      b.onReplaced(() => { replaced += 1 })
+      const next = pcs.at(-1)
+      const apply = next.setRemoteDescription
+      let go
+      const gate = new Promise((resolve) => { go = resolve })
+      next.setRemoteDescription = async (d) => { await gate; return apply.call(next, d) }
+      const restart = plain(await again.reconnect({ force: true }))
+      const answered = b.handleOffer({ ...restart, renegotiation: true })
+      answered.catch(() => {})
+      await turns()
+      held[0]()
+      await new Promise((resolve) => { setTimeout(resolve, 100) }) // it is checked with real cryptography
+      const own = b.reconnect({ force: true })
+      go()
+      const answer = await answered
+      assert.equal(answer.type, 'answer')
+      await own
+      await again.handleAnswer(answer)
+      await until(() => replaced === 1 && again.isOpen && b.isOpen, 'the new one took over')
+      assert.equal(next.signalingState, 'stable')
+      await carries(again, b)
+    } finally { Channel.prototype.send = prove }
+    a.close(); again.close(); b.close()
+  })
+
   it('an own offer that is out is not given up for a connection that waits, and is given back if it comes to nothing', async () => {
     const { b, makeA, link } = await connected('off')
     const again = makeA()

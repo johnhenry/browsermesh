@@ -29,9 +29,8 @@ export function changelogEntry(changelog, version) {
   return lines.slice(start + 1, length < 0 ? undefined : start + 1 + length).join('\n').trim()
 }
 
-/** Whether the same request can work later. */
-const isPassing = (status, headers) => status >= 500 || status === 429 || status === 408 ||
-  (status === 403 && (headers.has('retry-after') || headers.get('x-ratelimit-remaining') === '0'))
+/** Whether the same request can work later. GitHub also answers 403 when there were too many requests, not always with a header that says so. */
+const isPassing = (status, text) => status >= 500 || status === 429 || status === 408 || (status === 403 && !text.includes('Resource not accessible'))
 
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms) })
 
@@ -67,7 +66,7 @@ export function request(url, { fetch = globalThis.fetch, wait, tries, log, ...in
     } catch (err) {
       throw new Error(err.cause?.message ?? err.message)
     }
-    if (isPassing(response.status, response.headers)) {
+    if (isPassing(response.status, text)) {
       throw Object.assign(new Error(`HTTP ${response.status} ${text.slice(0, 200)}`), { after: Number(response.headers.get('retry-after')) || 0 })
     }
     let body = null

@@ -878,7 +878,11 @@ export class WebRTCPeerConnection {
     const trial = this.#trial
     if (trial?.answered && offer.renegotiation !== false && sdpSessionId(offer.sdp) !== null && sdpSessionId(offer.sdp) === sdpSessionId(trial.sdp)) {
       trial.latest = true
-      return trial.conn.handleOffer(offer)
+      try {
+        return await trial.conn.handleOffer(offer)
+      } finally {
+        this.#weigh() // it waited for this
+      }
     }
 
     if (this.#isRenegotiation(offer)) {
@@ -1061,6 +1065,7 @@ export class WebRTCPeerConnection {
     const trial = this.#trial
     if (!trial?.answered || this.#isOwnAttempt()) return
     const { conn } = trial
+    if (conn.#answeringOffer) return // a restart of the peer: moved now, it would get no answer
     if (this.#pc || this.#left) {
       if (!conn.isOpen || !(conn.#bound || this.#isDead())) return
     } else if (conn.#opened && !conn.isOpen) return // its peer is just proving its identity
@@ -1554,11 +1559,13 @@ export class WebRTCPeerConnection {
    *
    * Either side can open one. If both open the same name at once, both can
    * send and receive on it, but `closeChannel()` closes only one of the two.
+   * A name can be opened again once either side has closed its channel.
    *
    * Only open named channels to a peer running a build that has this method;
    * older builds adopt an unrecognised label as their control channel. Up to
    * 0.21.0, the side that made the offer does not see a channel that the
-   * side that answered has opened.
+   * side that answered has opened: the channel looks open here, and what is
+   * sent on it is lost without an error.
    *
    * @param {string} name - 1-64 chars of `A-Za-z0-9._-`; not 'control' or 'bulk'
    * @param {{ ordered?: boolean, maxRetransmits?: number, maxPacketLifeTime?: number }} [opts]
@@ -1569,7 +1576,9 @@ export class WebRTCPeerConnection {
       throw new Error(`Invalid channel name: ${JSON.stringify(name)} (1-64 of A-Za-z0-9._-, not 'control' or 'bulk')`)
     }
     if (!this.#pc) throw new Error('No peer connection — call createOffer() or handleOffer() first')
-    if (this.#extraChannels.has(name)) throw new Error(`Channel ${name} is already open`)
+    const before = this.#extraChannels.get(name)
+    // One that the other side has closed is on its way out, and the event for that is still to come.
+    if (before && before.readyState !== 'closing' && before.readyState !== 'closed') throw new Error(`Channel ${name} is already open`)
     const init = {}
     for (const k of ['ordered', 'maxRetransmits', 'maxPacketLifeTime']) {
       if (opts[k] !== undefined) init[k] = opts[k]

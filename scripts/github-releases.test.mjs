@@ -70,10 +70,10 @@ describe('scripts/github-releases.mjs', () => {
   })
 
   it('tries again after an error that passes', async () => {
-    const answers = [() => answer(502), () => { throw new TypeError('fetch failed') }, () => answer(403, {}, { 'retry-after': '30' }), () => answer(201)]
+    const answers = [() => answer(502), () => { throw new TypeError('fetch failed') }, () => answer(403, {}, { 'retry-after': '30' }), () => answer(403, { message: 'You have exceeded a secondary rate limit' }), () => answer(201)]
     const hub = github({ tags: ['a@1.1.0'], onPost: (n) => answers[n - 1]() })
     assert.deepEqual((await makeReleases([pkg('a')], hub)).made, ['a@1.1.0'])
-    assert.deepEqual(hub.seen.waits, [2000, 4000, 30_000])
+    assert.deepEqual(hub.seen.waits, [2000, 4000, 30_000, 16_000])
   })
 
   it('a page that an earlier try has made after all is no error', async () => {
