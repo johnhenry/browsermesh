@@ -218,7 +218,16 @@ describeIfReal('WebRTC against real peers', () => {
       const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
       const Real = globalThis.RTCPeerConnection
       const made = [] // for bob
-      const Counted = class extends Real { constructor(...args) { super(...args); made.push(this) } }
+      const isOver = (pc) => ['disconnected', 'failed', 'closed'].includes(pc?.connectionState)
+      const cutOff = new Set() // those that bob closed while the connection was not over by itself, seen from either side
+      let last = null // the stranger of the last offer
+      const Counted = class extends Real {
+        constructor(...args) { super(...args); made.push(this) }
+        close() {
+          if (!isOver(this) && !isOver(last)) cutOff.add(this)
+          super.close()
+        }
+      }
       const make = (me, other) => new webrtc.WebRTCPeerConnection({ localPodId: me.podId, remotePodId: other.podId, iceServers: [], ...(binding ? { identity: me } : {}) })
       const [alice, bob] = [make(ida, idb), make(idb, ida)]
       const plain = ({ type, sdp }) => ({ type, sdp }) // as of a peer that does not sign
@@ -249,17 +258,28 @@ describeIfReal('WebRTC against real peers', () => {
         await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'the connection to open')
 
         let most = 0
-        for (let i = 0; i < 20; i += 1) {
+        let again = 0
+        for (let i = 0; i < 20 + again; i += 1) {
           const x = await stranger()
+          last = x.pc
           const answered = plain(await bob.handleOffer(x.offer))
           for (const candidate of x.candidates) bob.addIceCandidate(candidate)
           const mine = await bob.gatherCandidates()
-          await x.pc.setRemoteDescription(answered)
-          for (const candidate of mine.candidates) await x.pc.addIceCandidate(candidate)
-          await waitFor(() => x.channel.readyState === 'open', 15_000, 'the stranger to connect')
+          try {
+            await x.pc.setRemoteDescription(answered)
+            for (const candidate of mine.candidates) await x.pc.addIceCandidate(candidate)
+          } catch (err) {
+            await waitFor(() => isOver(x.pc), 1000, 'the end of the connection that failed').catch(() => { throw err })
+          }
+          await waitFor(() => x.channel.readyState === 'open' || isOver(x.pc), 15_000, 'the stranger to connect')
           most = Math.max(most, there())
+          // With node-datachannel 0.33.7 a new connection rarely closes by itself right after the answer (#570). Then there is one
+          // more round. It is not that if bob has closed it.
+          assert.equal(cutOff.has(made.at(-1)), false, 'bob closed the connection of the last offer')
+          if (x.channel.readyState !== 'open' || isOver(x.pc)) again += 1
+          assert.ok(again <= 2, `${again} connections closed by themselves`)
         }
-        assert.equal(made.length, 21)
+        assert.equal(made.length, 21 + again)
         assert.ok(most <= 2, `${most} connections at once`)
 
         // All at once.
