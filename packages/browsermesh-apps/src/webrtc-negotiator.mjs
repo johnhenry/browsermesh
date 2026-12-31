@@ -398,6 +398,10 @@ export function createWebRTCTransportFactory({
       log('webrtc-negotiator:offer-repeated', { from: fromPodId, connectionId })
       return // the answer to the first copy is one to this
     }
+    if (meshManager.getConnection?.(fromPodId, connectionId)?.isUsedOffer?.(offer)) { // before a dial of this side gives way to it
+      log('webrtc-negotiator:used-offer', { from: fromPodId, connectionId })
+      return
+    }
     let entry = null
     let early = null // the adapter made ahead of the connection opening (see below)
     // A fresh offer for a connection this side still holds is a peer that started over (a page loaded again, a node made

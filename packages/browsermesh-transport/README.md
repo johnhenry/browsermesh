@@ -216,7 +216,7 @@ key, which must hash to `remotePodId`, the pod id claimed in signalling.
   fresh offer, see below.
 - Nothing changes without `identity`. An older peer that receives the proof
   frame sees one extra JSON message of type `mesh:bind` on the control channel.
-  `createMeshNode()` does not enable this yet.
+  `createMeshNode()` of `@johnhenry/browsermesh-apps` enables it by default.
 
 ### A fresh offer on an open connection
 
@@ -230,6 +230,9 @@ when it was made. So the open connection goes on while the new one is made, and
   state is `failed`, or `disconnected` for longer than `disconnectedGraceMs`.
   This is for a peer that proves nothing (no `identity`, or
   `requirePeerBinding: false` and an older peer).
+
+A connection that is not open yet is replaced at once. A signed offer that has
+come before replaces nothing, see below.
 
 If the open one closes first, the instance goes on with the new one and
 reports no close. A peer that proves nothing and went away without a word (a
@@ -280,10 +283,18 @@ description.
   there either way.
 - The signalling path must forward the whole description object, not just
   `sdp`; `browsermesh-apps`' signalling channel already does.
-- Not covered: freshness. A recorded offer can be replayed to the pod it was
-  addressed to; it names ICE credentials and a certificate only its maker can
-  complete, so the most that follows is an answer to a connection that cannot
-  come up.
+- Not covered: freshness. A recorded offer can be sent again to the pod it was
+  addressed to. Only its maker can complete the connection, so it cannot take
+  the place of the peer, and an open connection stays. But it replaces a
+  connection that is not open yet, and a second connection that is being set up
+  beside an open one. Each recording can do that once: a pod remembers the
+  signed offers that have come, and `handleOffer()` throws with `ignored: true`
+  if one of them would replace something again. (The offer of the connection
+  that is being made gets the same answer again.) It remembers the last 64
+  offers of each peer, for an hour after each came last, and 256 peers, for all
+  connections with the same `identity` object, until the page is loaded again.
+  Somebody with more recordings than that, or whose offers are accepted
+  unsigned, can delay a connection for as long as they go on.
 
 ### An offer to a peer that is not known yet
 
