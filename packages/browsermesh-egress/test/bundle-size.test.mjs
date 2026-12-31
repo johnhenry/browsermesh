@@ -16,9 +16,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
  * The limit for the browser entry. A change that needs more says so here.
  * 300,000 at first, about 12% over what it measured. 310,000 since #635: fixes in the transport had brought it to 299,854, and no
  * module came in that a page does not need (the next test). 320,000 since #695: the dial that outlives a reload of the other page
- * brought it to 310,197, again without a new module.
+ * brought it to 310,197, again without a new module. 330,000 since a fresh offer is answered beside the open connection: 322,367.
  */
-const BROWSER_ENTRY_MAX_BYTES = 320_000
+const BROWSER_ENTRY_MAX_BYTES = 330_000
 
 async function bundle(contents) {
   const result = await build({

@@ -85,7 +85,7 @@ Locally you may point Playwright at a browser you already have with
   served from `node_modules` for this (`/vendor/wsh/`), the one third-party module the harness serves; the
   default DOM dialog of that bridge is not used (the harness answers with its own `prompt`).
 - A page that goes away (`page-end.spec.mjs`, #576): the other end hears of a closed tab and of a reload within 3 s.
-- A fresh offer for a connection that is open (`fresh-offer.spec.mjs`): a page that was reloaded without closing its connection is
+- A fresh offer for a connection that is open (`fresh-offer.spec.mjs`): a tab that was closed without closing its connection is
   back, with and without identity binding, and an offer that does not come from the peer leaves the connection as it is. It prints
   how long the way back takes.
 - The `sendBuffer` option on a browser's own data channel (`send-buffer.spec.mjs`, #491): a 4 MiB burst arrives whole and in

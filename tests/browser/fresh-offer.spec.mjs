@@ -30,35 +30,39 @@ async function carries({ alice, bob }, what) {
 }
 
 for (const identity of [true, false]) {
-  test(`a page that is reloaded and does not close its connection is back, ${identity ? 'with' : 'without'} identity binding`, async ({ servers, open, browserName }) => {
-    const { alice, bob, ids, options } = await pair(open, servers.a, { identity })
+  test(`a tab that is closed without closing its connection, and opened again, is back, ${identity ? 'with' : 'without'} identity binding`, async ({ servers, open, browserName }) => {
+    const { alice: first, bob, ids, options } = await pair(open, servers.a, { identity })
     await bob.evaluate(() => {
       window.first = window.bm.rtc.conn
       window.replaced = 0
       window.first.onReplaced(() => { window.replaced += 1 })
     })
     const gone = Date.now()
-    await alice.reload()
+    // Not a reload: the peer hears of that one in Chromium too, and has no open connection then.
+    const context = first.context()
+    await first.close()
+    const alice = await context.newPage()
+    await alice.goto(`${servers.a.origin}/`)
     await alice.waitForFunction(() => window.bmReady === true)
     await exposeHostCandidates(alice)
     if (identity) expect(await alice.evaluate(() => window.bm.rtcIdentityRestore())).toBe(ids.a)
     await alice.evaluate((o) => window.bm.rtcRegister(o), { ...options, local: ids.a, remote: ids.b })
     const before = await bob.evaluate(() => window.bm.rtcOpen())
-    // Chromium does not tell the peer of the reload, so there the new connection has to take the place of an open one. If this fails,
+    // Chromium does not tell the peer of a closed tab, so there the new connection has to take the place of an open one. If this fails,
     // the rest would only test a connection to a peer that has none.
-    if (browserName === 'chromium') expect(before, 'Chromium: after the reload, bob still takes the old connection for open').toBe(true)
+    if (browserName === 'chromium') expect(before, 'Chromium: after the tab was closed, bob still takes the old connection for open').toBe(true)
     const offered = Date.now()
     await alice.evaluate(() => window.bm.rtcOffer())
     await until(alice, () => window.bm.rtcOpen())
-    await alice.evaluate(() => window.bm.rtcSend({ after: 'reload' }))
+    await alice.evaluate(() => window.bm.rtcSend({ after: 'closing' }))
     await bob.waitForFunction(() => window.bm.rtc.inbox.length > 0, undefined, { timeout: 40_000 })
     const back = Date.now()
-    console.log(`MEASURED ${browserName}, ${identity ? 'with' : 'without'} binding: back ${back - offered} ms after the offer, ${back - gone} ms after the reload; bob's connection was ${before ? 'still open' : 'closed'} when the offer came`)
-    expect(await bob.evaluate(() => window.bm.rtc.inbox)).toEqual([{ after: 'reload' }])
+    console.log(`MEASURED ${browserName}, ${identity ? 'with' : 'without'} binding: back ${back - offered} ms after the offer, ${back - gone} ms after the tab was closed; bob's connection was ${before ? 'still open' : 'closed'} when the offer came`)
+    expect(await bob.evaluate(() => window.bm.rtc.inbox)).toEqual([{ after: 'closing' }])
     if (browserName === 'chromium') expect(await bob.evaluate(() => [window.bm.rtc.conn === window.first, window.replaced]), 'the same instance, taken over once').toEqual([true, 1])
     // With a proof it need not wait until the one before is dead.
     if (identity) expect(back - offered).toBeLessThan(4000)
-    await carries({ alice, bob }, 'after the reload')
+    await carries({ alice, bob }, 'after it is back')
   })
 }
 

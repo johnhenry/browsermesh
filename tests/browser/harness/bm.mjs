@@ -213,11 +213,11 @@ const bm = {
     bm.rtcIdentity = await PodIdentity.generate()
     return bm.rtcIdentity.podId
   },
-  /** Keep that identity for the page that comes after a reload, which gets it with `rtcIdentityRestore`. */
-  async rtcIdentityKeep() { sessionStorage.setItem('identity', JSON.stringify(await bm.rtcIdentity.exportPrivateKey('jwk'))) },
+  /** Keep that identity for the next page of this browser, which gets it with `rtcIdentityRestore`. */
+  async rtcIdentityKeep() { localStorage.setItem('identity', JSON.stringify(await bm.rtcIdentity.exportPrivateKey('jwk'))) },
   async rtcIdentityRestore() {
     const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
-    bm.rtcIdentity = await PodIdentity.fromJwk(JSON.parse(sessionStorage.getItem('identity')))
+    bm.rtcIdentity = await PodIdentity.fromJwk(JSON.parse(localStorage.getItem('identity')))
     return bm.rtcIdentity.podId
   },
   /**
