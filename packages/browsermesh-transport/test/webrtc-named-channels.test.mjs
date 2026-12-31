@@ -22,7 +22,7 @@ class MockPC {
 }
 globalThis.RTCPeerConnection = MockPC
 
-const { WebRTCPeerConnection } = await import('../src/webrtc.mjs')
+const { WebRTCMeshManager, WebRTCPeerConnection } = await import('../src/webrtc.mjs')
 
 async function offerer() {
   const c = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
@@ -131,6 +131,64 @@ describe('named data channels (#115)', () => {
     assert.deepEqual(others.map((dc) => dc.sent.length), [0, 0, 0])
     for (const dc of others) dc.close()
     assert.notEqual(c.state, 'closed')
+  })
+
+  describe('what the peer may open (#781)', () => {
+    /** `open(name)`: the peer opens a channel. */
+    async function answerer(opts = {}) {
+      const log = []
+      const c = new WebRTCPeerConnection({ localPodId: 'b', remotePodId: 'a', onLog: (line) => log.push(line), ...opts })
+      await c.handleOffer({ type: 'offer', sdp: 'o' })
+      const open = (name) => { const channel = new MockDC(`mesh-x:${name}`); pcs[0].ondatachannel({ channel }); return channel }
+      pcs[0].ondatachannel({ channel: new MockDC('mesh') })
+      return { c, log, open }
+    }
+
+    it('256 channels at once; one more is closed, and the rest goes on', async () => {
+      const { c, log, open } = await answerer()
+      const channels = Array.from({ length: 256 }, (_, i) => open(`n${i}`))
+      assert.equal(c.channels.length, 257)
+      assert.equal(open('one-more').readyState, 'closed')
+      assert.match(log.at(-1), /one-more of a: it has 256 open already/)
+      assert.equal(c.channels.length, 257)
+      assert.notEqual(c.state, 'closed')
+      c.send('x', { channel: 'n255' })
+      assert.equal(channels[255].sent.length, 1)
+      // Those that are closed give their place back. Own ones have none.
+      channels[0].close()
+      c.openChannel('own')
+      assert.equal(open('next').readyState, 'open')
+      assert.equal(open('one-more').readyState, 'closed')
+    })
+
+    it('the same name again and again counts each time', async () => {
+      const { open } = await answerer({ maxPeerChannels: 2 })
+      assert.deepEqual([open('a'), open('a'), open('a')].map((dc) => dc.readyState), ['open', 'open', 'closed'])
+    })
+
+    it('a name that openChannel() would refuse is refused', async () => {
+      const { c, open } = await answerer()
+      for (const name of ['', 'control', 'bulk', 'a b', 'x'.repeat(65)]) assert.equal(open(name).readyState, 'closed', name)
+      assert.deepEqual(c.channels, ['control'])
+      assert.equal(open('x'.repeat(64)).readyState, 'open')
+    })
+
+    it('counts on the side that offered too, and maxPeerChannels says how many', async () => {
+      const c = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b', maxPeerChannels: 0 })
+      await c.createOffer()
+      const channel = new MockDC('mesh-x:t')
+      pcs[0].ondatachannel({ channel })
+      assert.equal(channel.readyState, 'closed')
+      const { open } = await (pcs = [], answerer({ maxPeerChannels: Infinity }))
+      for (let i = 0; i < 1000; i += 1) assert.equal(open(`n${i}`).readyState, 'open')
+      for (const bad of [-1, 1.5, NaN, '3', null]) assert.throws(() => new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b', maxPeerChannels: bad }), /maxPeerChannels/)
+      assert.throws(() => new WebRTCMeshManager({ localPodId: 'a', maxPeerChannels: -1 }), /maxPeerChannels/)
+      const conn = await new WebRTCMeshManager({ localPodId: 'a', maxPeerChannels: 0 }).connectToPeer('b')
+      await conn.createOffer()
+      const refused = new MockDC('mesh-x:t')
+      pcs.at(-1).ondatachannel({ channel: refused })
+      assert.equal(refused.readyState, 'closed')
+    })
   })
 
   it('a named channel closing does not tear the connection down; close() closes them all', async () => {
