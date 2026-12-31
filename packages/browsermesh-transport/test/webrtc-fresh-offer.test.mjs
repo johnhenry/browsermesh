@@ -739,3 +739,140 @@ describe('a peer that starts over, on a connection that is open here', () => {
     }
   })
 })
+
+// The second connection has opened, and the check of the peer's proof still runs, when this side dials a third time (#772). The peer
+// can be on the second one already, and have closed the first.
+describe('a third dial before the second connection has proven itself', () => {
+  /** `b` has gone over to the second connection, and its proof on it is held back: `prove()` lets it go. `first`: the first one is still there. */
+  async function unproven({ first = false } = {}) {
+    const from = pcs.length
+    const pair = await connected('signed')
+    const { a, b } = pair
+    const [one] = pcs.slice(from)
+    let replaced = 0
+    b.onReplaced(() => { replaced += 1 })
+    const { createDataChannel } = PC.prototype
+    const kept = []
+    let holds = true
+    const offer = await a.createOffer()
+    const two = pcs.at(-1)
+    PC.prototype.createDataChannel = function (label) {
+      const c = createDataChannel.call(this, label)
+      if (this.partner !== two) return c
+      const { send } = c
+      c.send = (data) => { if (holds) kept.push(() => send.call(c, data)); else send.call(c, data) }
+      return c
+    }
+    try {
+      await a.handleAnswer(await b.handleOffer(offer))
+      await until(() => replaced === 1 && kept.length > 0, 'the peer has gone over')
+    } finally { PC.prototype.createDataChannel = createDataChannel }
+    if (!first) await until(() => one.connectionState === 'closed' || one.channels[0].readyState === 'closed', 'the first one is closed')
+    assert.deepEqual([a.isOpen, a.bound, b.isOpen], [false, false, true])
+    const prove = async () => { holds = false; for (const go of kept) go(); await turns() }
+    return { ...pair, one, two, prove, mine: () => pcs.slice(from).filter((pc) => pc.connectionState !== 'closed' && /^offer$/.test(pc.localDescription?.type)) }
+  }
+
+  for (const first of [true, false]) {
+    it(`the connection does not end, and the third takes over (${first ? 'the first is still there' : 'the first is gone'})`, async () => {
+      const { a, b, mine } = await unproven({ first })
+      const offer = await a.createOffer()
+      await turns() // the offer takes longer than a close
+      assert.deepEqual([b.isOpen, b.closes], [true, 0])
+      await a.handleAnswer(await b.handleOffer(offer))
+      await until(() => a.isOpen && b.isOpen && !b.replacing, 'the third is in use')
+      await carries(a, b)
+      assert.deepEqual([a.closes, b.closes, a.errors, b.errors], [0, 0, [], []])
+      a.close(); b.close()
+      assert.deepEqual(mine(), [])
+    })
+
+    for (const when of ['before', 'after']) {
+      it(`the third gets no answer, and it is given up ${when} the proof: the second is in use (${first ? 'the first is still there' : 'the first is gone'})`, async () => {
+        const { a, b, two, prove, mine } = await unproven({ first })
+        await a.createOffer()
+        await turns()
+        if (when === 'after') await prove()
+        a.abandonOffer()
+        if (when === 'before') await prove()
+        await until(() => a.isOpen && a.bound && mine().length === 1, 'the second is in use')
+        assert.equal(mine()[0], two)
+        await carries(a, b)
+        assert.deepEqual([a.closes, b.closes, a.errors, b.errors], [0, 0, [], []])
+        a.close(); b.close()
+        assert.deepEqual(mine(), [])
+      })
+    }
+  }
+
+  it('what the peer sends on the second arrives once it has proven itself, while the third is out and after it has opened', async () => {
+    const { a, b, prove } = await unproven()
+    const offer = await a.createOffer()
+    b.send({ n: 1 })
+    await turns()
+    assert.deepEqual(a.got, [])
+    await prove()
+    b.send({ n: 2 })
+    await turns()
+    assert.deepEqual(a.got, [{ n: 1 }, { n: 2 }])
+    const answer = await b.handleOffer(offer)
+    b.send({ n: 3 })
+    await a.handleAnswer(answer)
+    await until(() => a.isOpen && !b.replacing, 'the third is in use')
+    b.send({ n: 4 })
+    await turns()
+    assert.deepEqual(a.got, [{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }])
+    a.close(); b.close()
+  })
+
+  it('the peer dials too, while the third is out: they are connected', async () => {
+    for (const proves of [true, false]) {
+      const { a, b, prove, mine } = await unproven()
+      await a.createOffer()
+      const answer = await a.handleOffer(await b.createOffer())
+      assert.deepEqual([a.state, b.closes], ['connecting', 0])
+      if (proves) await prove()
+      assert.equal(a.isOpen, false)
+      await b.handleAnswer(answer)
+      await until(() => a.isOpen && b.isOpen, 'connected')
+      await carries(a, b)
+      assert.deepEqual([a.closes, b.closes, a.errors, b.errors], [0, 0, [], []])
+      a.close(); b.close()
+      assert.deepEqual(mine(), [])
+    }
+  })
+
+  it('the third is given up, and the second ends before its proof has come: the connection is closed', async () => {
+    const { a, b, two, mine } = await unproven()
+    await a.createOffer()
+    assert.deepEqual([a.abandonOffer(), a.state], [false, 'connecting'])
+    two.become('closed')
+    await turns()
+    assert.deepEqual([a.state, a.closes, a.errors.length, mine()], ['closed', 1, 1, []])
+    b.close()
+  })
+
+  it('the second fails to prove itself: the first goes on', async () => {
+    const { a, b, one, two, mine } = await unproven({ first: true })
+    await a.createOffer()
+    two.become('failed')
+    await turns()
+    assert.equal(a.abandonOffer(), true)
+    assert.deepEqual([a.isOpen, mine()], [true, [one]])
+    a.close(); b.close()
+  })
+
+  it('no more than three are there, however often it dials', async () => {
+    const { a, b, prove, mine } = await unproven({ first: true })
+    for (let i = 0; i < 10; i += 1) {
+      await a.createOffer()
+      await turns(5)
+      assert.ok(mine().length <= 3, `${mine().length} connections`)
+      if (i === 5) await prove()
+    }
+    a.abandonOffer()
+    await carries(a, b)
+    a.close(); b.close()
+    assert.deepEqual(mine(), [])
+  })
+})

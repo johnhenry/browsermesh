@@ -397,6 +397,45 @@ describeIfReal('WebRTC against real peers', () => {
     }
   })
 
+  it('a third dial, while the proof of the peer on the second connection is still to come: the connection does not end (#772)', async () => {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    // The proof of bob on the second connection is signed late: every signature after his answer to it.
+    let late = null
+    const slowly = { get podId() { return idb.podId }, rawPublicKey: () => idb.rawPublicKey(), sign: async (bytes) => { await late; return idb.sign(bytes) } }
+    const make = (me, other, identity) => new webrtc.WebRTCPeerConnection({ localPodId: me.podId, remotePodId: other.podId, iceServers: [], identity })
+    const [alice, bob] = [make(ida, idb, ida), make(idb, ida, slowly)]
+    alice.onIceCandidate((c) => { try { bob.addIceCandidate(c) } catch { /* no offer yet */ } })
+    bob.onIceCandidate((c) => { alice.addIceCandidate(c) })
+    let [replaced, closes, sign] = [0, 0, () => {}]
+    bob.onReplaced(() => { replaced += 1 })
+    for (const conn of [alice, bob]) conn.onClose(() => { closes += 1 })
+    const got = []
+    bob.onMessage((m) => got.push(m))
+    try {
+      await alice.handleAnswer(await bob.handleOffer(await alice.createOffer()))
+      await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'the first connection to open')
+      const answer = await bob.handleOffer(await alice.createOffer())
+      late = new Promise((resolve) => { sign = resolve })
+      await alice.handleAnswer(answer)
+      await waitFor(() => replaced === 1, 15_000, 'bob to go over to the second')
+      assert.equal(alice.isOpen, false)
+      const offer = await alice.createOffer()
+      await new Promise((resolve) => setTimeout(resolve, 300)) // the offer takes longer than a close
+      assert.deepEqual([bob.isOpen, closes], [true, 0])
+      sign()
+      late = null
+      await alice.handleAnswer(await bob.handleOffer(offer))
+      await waitFor(() => alice.isOpen && bob.isOpen && replaced === 2, 15_000, 'the third to be in use')
+      alice.send({ on: 'the third' })
+      await waitFor(() => got.length === 1, 10_000, 'the message')
+      assert.deepEqual([got, closes], [[{ on: 'the third' }], 0])
+    } finally {
+      sign()
+      alice.close(); bob.close()
+    }
+  })
+
   it('moves real bytes in both directions and counts them', async () => {
     const peers = pair()
     try {
