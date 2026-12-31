@@ -321,6 +321,8 @@ goes to a data channel only while that channel's `bufferedAmount` is at or below
 `highWaterMark`, later frames wait in order on this side, and sending resumes
 when the channel fires `bufferedamountlow` (`lowWaterMark`, default 0). Without
 the option nothing changes: every frame goes straight to `RTCDataChannel.send()`.
+It stays off because it brings no lower latency (measured in #491); what it does is
+keep the browser's own buffer small during a large burst.
 It needs a `@johnhenry/browsermesh-transport` that has the `sendBuffer` option
 (the release after 0.13.4); an older transport ignores it. See the transport
 README for what the queue does when a channel closes or `maxQueuedBytes` is
@@ -1066,7 +1068,9 @@ founder for it.
 - **Clocks that differ.** The newest entry of a key wins. A write takes a later time than the entry that it replaces, so a peer that has
   an entry can replace it, whatever the clocks say. When two peers write the same key without having heard of each other, the one whose
   clock is ahead wins. Entries more than ten years ahead of a peer's clock are not taken over by it until they are within that limit;
-  `put()` on the peer that made them does not tell so. `MeshKv` does the same.
+  on the peer that made them, `put()` answers `'local-only'` with a `reason` that names the clock, if that peer is its replica, and the event
+  `cloud-storage:entries-early` (`{ bucket, pubKey, keys }`) names the peer and the objects. Peers with an earlier release do not tell.
+  `MeshKv` has the same limit, but the peer that wrote does not hear of it.
 - **An entry that is ahead of your clock** and that only some peers have wins there over what you write, and `put()` does not tell so. To
   end that, `revoke()` the `write` of the peer that made it. Entries with a later time than the revocation of their writer count as older
   than all others, on every peer as soon as it knows of the revocation, also over what it was sent before. So the newest entry of another
@@ -1082,13 +1086,14 @@ founder for it.
   changes for up to 30 s after the link is back, or until the next `put()` or `delete()`.
 - **`put()` waits 2 s for a replica.** On a slow link it can answer `'local-only'` before all is sent. The rest is still sent while the
   store is open and the link holds, and the event `cloud-storage:replicated` (`{ bucket, key, to }`) tells when a replica has the object:
-  `store.on('cloud-storage:replicated', …)`. If the link breaks before that, the data is not sent again by itself, unless
-  you turn on `replicaCatchUp`; `put()` the object again.
-- **`replicaCatchUp: true`** (off by default) sends a replica later what it missed: because it was away, the link broke, or it was made a
+  `store.on('cloud-storage:replicated', …)`. If the link breaks before that, the rest is sent when the replica is back.
+- **A replica catches up**: it is sent later what it missed, because it was away, the link broke, or it was made a
   replica after the objects were stored. This happens when it connects and when it is designated, one run at a time for each replica. It is
   asked first what it has, so only the rest is sent, and `cloud-storage:replicated` tells for each object. A peer sends only objects that
   were `put()` on it, and only to replicas that it designated since the store was opened (`becomeAdmin()` does this for `replicaPeers`).
-  With many objects that can be a lot of data as soon as a replica connects. A replica needs no new release for it, except that one with
+  With many objects that is a lot of data after a replica connects. It goes out at most 4 chunks (of up to 128 KiB) at a time for each replica, and 16 for
+  all, so a `put()` in between does not wait for the rest. `replicaCatchUp: false` turns it off: then only `put()` sends data, and an
+  object that a replica missed has to be `put()` again. (Before 0.38.0 it was off by default.) A replica needs no new release for it, except that one with
   0.31.0 or earlier is sent nothing, as it does not confirm the list.
 - **`get()` while the object is still being sent** to this peer works too: it takes each chunk as it arrives. It fails when a chunk is
   missing and the peers with access to the bucket send nothing for 3 s (1.5 s if they have sent nothing since it asked), or much else
@@ -1118,7 +1123,8 @@ founder for it.
   the peer that has the object and the peer that reads it need a later release; then `get()` works and the object need not be stored
   again. A peer that still has an earlier release can read it only after a later release has stored it again.
 - **The list of objects** goes to the other peers in pages, so a bucket can have many objects. A key, content type and metadata that take
-  more than about 260,000 bytes together do not fit one message over WebRTC: that one object stays unknown to the other peer (logged as
+  more than about 260,000 bytes together do not fit one message over WebRTC. They are sent in pieces (see [Large messages](#large-messages)),
+  up to 4 MiB; to a peer with an earlier release, or above that, that one object stays unknown to the other peer (logged as
   `manifest-sync:entry-not-sent`), and all others arrive. A peer that still has 0.31.0 gets the pages too, but cannot send a list of its
   own that is larger than one message.
 - **How many objects.** A bucket is meant for up to about 10,000 objects. The list is stored as one record, and each `put()`, `delete()`
@@ -1163,7 +1169,8 @@ store lives in memory, so there pass it on every start.
 A granted peer that an earlier release let make a key of its own cannot read the
 bucket, and the key it is sent is refused: a stored key is never replaced, because
 objects may need it. Such a peer joins again with a new `dbName`. What it wrote
-under its own key stays readable under the old one.
+under its own key stays readable under the old one. There is no repair in place
+(#518): another tab may be writing with the old key.
 
 Revoking `admin` ends an admin's authority from that point in the log, but the
 order of the log is the signers' own clocks and grants already made stay. To cut
@@ -1405,6 +1412,24 @@ chunk-carrying services -- chunk replication (`chunk-push`,
 send on the bulk lane; requests and acknowledgements stay on control. Use it in
 your own service for any payload that is large or arrives in a burst.
 
+### Large messages
+
+One message over WebRTC may have 262,144 bytes, and over a wsh link 1 MiB. `PeerNode.sendTo()` and `ctx.sendTo()` cut a larger one into
+pieces, up to 4 MiB, and the node of the peer puts it together again, so every service gets it as one message. You need not turn it on.
+
+- **The promise** of such a `sendTo()` resolves when the peer has all of the message. It rejects with the `code` `MESSAGE_TOO_LARGE` above
+  4 MiB, and with `LARGE_MESSAGE_LOST` if the connection ends before that, the peer started over, does not take it, or takes no piece for
+  30 s. It is not sent again by itself. (After `LARGE_MESSAGE_LOST` the peer may have it all the same, if only its last answer was lost.)
+- **Peers with an earlier release** are sent no pieces. The node asks once per connection, when it first has something large. An earlier
+  release does not answer, and after 5 s the message goes to the link whole. The link refuses it, with the same error as before. Later
+  ones get the error at once.
+- **Order.** Smaller messages that are sent meanwhile do not wait, so they arrive before the large one. If the order matters, `await` the
+  large one first. `BrowserMeshWebSocket` keeps the order by itself.
+- **Memory.** At most four pieces of 128 KiB of a message are on their way without an answer, and at most 8 MiB of unfinished messages
+  from one peer are held, over all of its connections. More is refused. A message that stops halfway is dropped after 30 s.
+- A `Blob` is not cut: use its `arrayBuffer()`. For whole files take the file transfer or `CloudStorage`; both send them in chunks.
+- Each service keeps its own limits, for example 1 MiB for a body of `mesh-rpc`.
+
 **Sending to everyone.** `PeerNode.broadcast(data, { channel, exclude, concurrency })`
 sends to every connected peer -- one send per peer, at most `concurrency` (default
 8) in flight. A peer whose send fails does not stop the others: errors are
@@ -1607,9 +1632,11 @@ since ordinary HTTP URL hostname handling can lowercase them.
 
 This is bounded, buffered RPC rather than a streaming HTTP tunnel. The default
 body cap is 1 MiB; `maxBodyBytes` can narrow the fetch adapter's upload cap and
-the RPC service's request/response cap. Transport message-size limits still
-apply: 262,144 bytes for a whole message over WebRTC, so about 190,000 bytes in
-a binary body. A request over the limit rejects. When the answer is over it, the
+the RPC service's request/response cap. A request or an answer that is larger
+than one message of the link is sent in pieces (see [Large messages](#large-messages)).
+If the other peer is on an earlier release, the limit of the link applies:
+262,144 bytes for a whole message over WebRTC, so about 190,000 bytes in a
+binary body. A request over the limit rejects. When the answer is over it, the
 caller gets status 500 with the body `{ error: 'the answer could not be sent: ...' }`;
 the handler has run. Large file transfer needs chunking or a streaming transport.
 

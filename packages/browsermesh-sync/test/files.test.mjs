@@ -28,7 +28,7 @@ describe('TRANSFER_STATES', () => {
 
 describe('TRANSFER_DEFAULTS', () => {
   it('has expected defaults', () => {
-    assert.equal(TRANSFER_DEFAULTS.chunkSize, 256 * 1024);
+    assert.equal(TRANSFER_DEFAULTS.chunkSize, 128 * 1024);
     assert.equal(TRANSFER_DEFAULTS.maxConcurrentChunks, 16);
     assert.equal(TRANSFER_DEFAULTS.offerExpiry, 5 * 60 * 1000);
     assert.equal(TRANSFER_DEFAULTS.resumeTimeout, 30 * 60 * 1000);

@@ -223,6 +223,28 @@ describe('SignalingClient: verified and sourceVerified', () => {
   })
 })
 
+describe('SignalingClient: onPeerGone()', () => {
+  it('hands on the pod and the session, and nothing that is not one', async () => {
+    const { net, server, url } = setup({ mode: 'open' })
+    const connect = server.connect.bind(server)
+    let socket
+    server.connect = (ws) => { socket = ws; return connect(ws) }
+    const a = new SignalingClient({ url, localPodId: 'pa', _WebSocket: net.WebSocket })
+    await a.connect()
+    const seen = []
+    const off = a.onPeerGone((...args) => seen.push(args))
+    const say = async (fields) => { socket._serverSend({ type: 'peer-gone', ...fields }); await new Promise((r) => setTimeout(r, 5)) }
+    await say({ podId: 'pb', session: 's1' })
+    await say({ podId: 'pb' })
+    await say({ podId: 7, session: 's1' })
+    await say({ podId: 'pa', session: 's1' })
+    off()
+    await say({ podId: 'pb', session: 's2' })
+    assert.deepEqual(seen, [['pb', 's1']])
+    a.disconnect()
+  })
+})
+
 describe('SignalingClient: a displaced connection ("replaced")', () => {
   it('names it, stays down, and never reconnects by itself', async () => {
     const { net, server, url } = setup({ mode: 'authenticated', maxConnectionsPerPod: 2 })
