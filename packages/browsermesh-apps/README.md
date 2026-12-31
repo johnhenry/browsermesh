@@ -1159,6 +1159,12 @@ founder for it.
   and change from another peer writes all of it, so the time and memory for one change grow with the number of objects: in Node, with a
   storage in memory, about 60 ms of computing and 70 MB for a moment with 10,000 objects, and 320 ms and 300 MB with 50,000. Deleted
   objects stay in the list as a note that they are deleted. For more, use several buckets.
+- **A large `MeshKv` store can arrive in part.** Every change sends the whole store, in pages of up to 128 KiB when it is larger. A peer
+  that is just checking a changed grant of the sender keeps the last 64 of these messages and drops the ones before. So this needs more
+  than 64 pages, which is 4 to 8 MB depending on the size of the entries, at the moment when somebody's access changes. The receiving peer then lacks some entries: `get()` finds
+  nothing, or the value from before, and `onLog` says `mesh-kv:message-dropped` there. The sender does not hear of it. The next change that
+  the sender makes sends the whole store again and fills the gap. What helps: keep a store well below 4 MB (`CloudStorage` confirms each page and
+  does not have this), change access before you write much, and after such a log line let the sender set a key again.
 
 ### Joining a bucket: pass the founder
 
