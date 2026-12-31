@@ -1621,6 +1621,48 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     }
   })
 
+  describe('right after a restart of the peer was answered (#663)', () => {
+    /** `high` has just answered a restart of `low`. */
+    const answering = async () => {
+      const both = await pair()
+      const answer = await both.high.conn.handleOffer(await restart(both.low))
+      both.high.pc.log = []
+      return { ...both, answer }
+    }
+
+    it('reconnect() makes its offer 200 ms later, and a second call meanwhile gives null', async () => {
+      const { low, high, answer } = await answering()
+      const start = performance.now()
+      const own = restart(high)
+      assert.equal(await restart(high), null)
+      assert.deepEqual(high.pc.log, [])
+      await low.conn.handleAnswer(answer)
+      assert.equal((await own).type, 'offer')
+      assert.ok(performance.now() - start > 150)
+      await high.conn.handleAnswer(await low.conn.handleOffer(await own))
+      const later = performance.now()
+      assert.equal((await restart(high)).type, 'offer')
+      assert.ok(performance.now() - later < 100)
+    })
+
+    it('it gives way to the next offer of the peer', async () => {
+      const { low, high, answer } = await answering()
+      const own = restart(high)
+      await low.conn.handleAnswer(answer)
+      await low.conn.handleAnswer(await high.conn.handleOffer(await restart(low)))
+      assert.equal(await own, null)
+      assert.deepEqual(high.pc.log, ['remote offer', 'local answer'])
+    })
+
+    it('it ends with the connection', async () => {
+      const { high } = await answering()
+      const own = restart(high)
+      own.catch(() => {})
+      high.conn.close()
+      await assert.rejects(own)
+    })
+  })
+
   it('an offer of the peer that cannot be answered does not keep reconnect() from working', async () => {
     const { low, high } = await pair()
     const offer = await restart(low)
@@ -1795,9 +1837,11 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
   })
 
   /** `slow` answers an offer of `first` and restarts itself; that offer arrives before the answer, and is ignored. */
-  async function overtaken(first, slow, pass) {
+  async function overtaken(first, slow, pass, timers) {
     const answer = pass(await slow.conn.handleOffer(pass(await restart(first))))
-    const offer = await restart(slow)
+    const making = restart(slow)
+    timers?.tick(200) // it waits after its answer
+    const offer = await making
     await assert.rejects(first.conn.handleOffer(pass(offer)), isIgnored)
     await first.conn.handleAnswer(answer)
     return offer
@@ -1820,7 +1864,7 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     const [fromLow, fromHigh] = [[], []]
     low.conn.onResendOffer((o) => fromLow.push(o))
     high.conn.onResendOffer((o) => fromHigh.push(o))
-    const offer = await overtaken(low, high, (d) => d)
+    const offer = await overtaken(low, high, (d) => d, t.mock.timers)
     assert.equal(fromLow.length, 1)
     assert.equal((await high.conn.handleOffer(fromLow[0])).repeated, true)
     t.mock.timers.tick(1000)

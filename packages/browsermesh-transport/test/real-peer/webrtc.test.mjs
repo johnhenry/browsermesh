@@ -92,12 +92,12 @@ describeIfReal('WebRTC against real peers', () => {
    * Build two WebRTCPeerConnections wired to each other by direct function
    * call. This is the whole "signaling server": no socket, no rendezvous.
    */
-  function pair() {
+  function pair(opts = {}) {
     const alice = new webrtc.WebRTCPeerConnection({
-      localPodId: 'pod-alice', remotePodId: 'pod-bob', iceServers: [],
+      localPodId: 'pod-alice', remotePodId: 'pod-bob', iceServers: [], ...opts,
     })
     const bob = new webrtc.WebRTCPeerConnection({
-      localPodId: 'pod-bob', remotePodId: 'pod-alice', iceServers: [],
+      localPodId: 'pod-bob', remotePodId: 'pod-alice', iceServers: [], ...opts,
     })
     const relayed = { toBob: 0, toAlice: 0 }
     alice.onIceCandidate((c) => { relayed.toBob += 1; bob.addIceCandidate(c) })
@@ -395,6 +395,27 @@ describeIfReal('WebRTC against real peers', () => {
       clearInterval(timer)
       alice.close(); bob.close()
     }
+  })
+
+  it('of more channels than the peer may open, the last are closed and the rest carries on (#781)', async () => {
+    const both = pair({ maxPeerChannels: 5 })
+    const { alice, bob } = both
+    try {
+      await connect(both)
+      const got = []
+      bob.onMessage((message, channel) => got.push([message, channel]))
+      const channels = Array.from({ length: 8 }, (_, i) => alice.openChannel(`n${i}`))
+      await waitFor(() => channels.filter((dc) => dc.readyState === 'open').length === 5 && channels.filter((dc) => dc.readyState === 'closed').length === 3, 10_000, 'five open and three closed')
+      const open = alice.channels.filter((name) => name.startsWith('n'))
+      assert.equal(open.length, 5)
+      for (const channel of ['control', ...open]) alice.send(channel, { channel })
+      await waitFor(() => got.length === 6, 10_000, 'a message on each')
+      assert.deepEqual([alice.isOpen, bob.isOpen], [true, true])
+      alice.closeChannel(open[0])
+      await waitFor(() => bob.channels.filter((name) => name.startsWith('n')).length === 4, 10_000, 'one is closed')
+      const next = alice.openChannel('next')
+      await waitFor(() => next.readyState === 'open' && bob.channels.includes('next'), 10_000, 'another one in its place')
+    } finally { alice.close(); bob.close() }
   })
 
   it('moves real bytes in both directions and counts them', async () => {
