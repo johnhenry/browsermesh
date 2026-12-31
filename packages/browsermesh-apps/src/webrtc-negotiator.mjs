@@ -400,6 +400,7 @@ export function createWebRTCTransportFactory({
     }
     if (meshManager.getConnection?.(fromPodId, connectionId)?.isUsedOffer?.(offer)) { // before a dial of this side gives way to it
       log('webrtc-negotiator:used-offer', { from: fromPodId, connectionId })
+      dialing.get(key)?.resendIfUnanswered() // if it is the peer that sends it, it may not have our offer
       return
     }
     let entry = null

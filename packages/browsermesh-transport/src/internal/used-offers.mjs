@@ -1,43 +1,37 @@
-/** For one peer: as many offers as this, and for as long after the last time one came. */
-export const MAX_OFFERS = 64
-export const REMEMBER_MS = 60 * 60 * 1000
-/** Peers for each identity. */
-export const MAX_PEERS = 256
+/** Offers for each identity, of all peers and connection ids together. The one that came longest ago goes first. */
+export const MAX_OFFERS = 16_384
 const MAX_KEY_CHARS = 256
 
-/** identity of this pod -> pod id of the peer -> offer -> when it came last. All connections of a pod share it. @type {WeakMap<object, Map<string, Map<string, number>>>} */
+/** identity of this pod -> the offers that have come, the last one at the end. All connections of a pod share it. @type {WeakMap<object, Set<string>>} */
 const used = new WeakMap()
 
-/** What tells one offer from another: each RTCPeerConnection has its own session id. Not the text, which can be long. */
-function keyOf(sdp) {
+/**
+ * What tells one offer from another: each RTCPeerConnection has its own session id. Not the text, which can be long.
+ * The connection id belongs to it: it is not signed, so an offer may have come under another one that the peer did not choose.
+ */
+function keyOf(podId, connectionId, sdp) {
   const session = /^o=\S+ (\S+) /m.exec(sdp)?.[1]
   const ufrag = /^a=ice-ufrag:(\S+)/m.exec(sdp)?.[1]
-  return session && ufrag ? `${session} ${ufrag}`.slice(0, MAX_KEY_CHARS) : null
+  if (!session || !ufrag || connectionId.length > MAX_KEY_CHARS) return null
+  return JSON.stringify([podId, connectionId, `${session} ${ufrag}`.slice(0, MAX_KEY_CHARS)])
 }
 
-/** Whether an offer that this peer signed has come before. */
-export function isUsed(identity, podId, sdp) {
-  const at = used.get(identity)?.get(podId)?.get(keyOf(sdp))
-  return at !== undefined && performance.now() - at < REMEMBER_MS
+/** Whether an offer that this peer signed has come before, for this connection id. */
+export function isUsed(identity, podId, connectionId, sdp) {
+  return used.get(identity)?.has(keyOf(podId, connectionId, sdp)) === true
 }
 
 /** Remember an offer whose signature is good. @returns {boolean} whether it had come before */
-export function markUsed(identity, podId, sdp) {
-  const key = keyOf(sdp)
+export function markUsed(identity, podId, connectionId, sdp) {
+  const key = keyOf(podId, connectionId, sdp)
   if (key === null) return false
-  const before = isUsed(identity, podId, sdp)
-  if (!used.has(identity)) used.set(identity, new Map())
-  const peers = used.get(identity)
-  const offers = peers.get(podId) ?? new Map()
-  // The one that came last goes to the end, so the first is always the oldest.
-  peers.delete(podId)
-  peers.set(podId, offers)
-  offers.delete(key)
-  offers.set(key, performance.now())
-  if (offers.size > MAX_OFFERS) offers.delete(offers.keys().next().value)
-  if (peers.size > MAX_PEERS) peers.delete(peers.keys().next().value)
+  if (!used.has(identity)) used.set(identity, new Set())
+  const offers = used.get(identity)
+  const before = offers.delete(key)
+  offers.add(key)
+  if (offers.size > MAX_OFFERS) offers.delete(offers.values().next().value)
   return before
 }
 
 /** For tests. */
-export const usedOffers = (identity) => [...used.get(identity)?.values() ?? []].map((offers) => offers.size)
+export const usedOffers = (identity) => used.get(identity)?.size ?? 0

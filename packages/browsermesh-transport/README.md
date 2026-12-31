@@ -287,14 +287,14 @@ description.
   addressed to. Only its maker can complete the connection, so it cannot take
   the place of the peer, and an open connection stays. But it replaces a
   connection that is not open yet, and a second connection that is being set up
-  beside an open one. Each recording can do that once: a pod remembers the
-  signed offers that have come, and `handleOffer()` throws with `ignored: true`
-  if one of them would replace something again. (The offer of the connection
-  that is being made gets the same answer again.) It remembers the last 64
-  offers of each peer, for an hour after each came last, and 256 peers, for all
-  connections with the same `identity` object, until the page is loaded again.
-  Somebody with more recordings than that, or whose offers are accepted
-  unsigned, can delay a connection for as long as they go on.
+  beside an open one. Each recording can do that only once, as long as the pod
+  remembers it; the memory is lost when the page is loaded again. An offer that
+  is remembered and would replace something again makes `handleOffer()` throw
+  with `ignored: true`. (The offer of the connection that is being made gets
+  the same answer again.) This does not stop somebody who has many different
+  old offers or sends a very large number of signed offers, nor unsigned offers
+  where the peer is accepted without a signature (an earlier release, or
+  binding off).
 
 ### An offer to a peer that is not known yet
 

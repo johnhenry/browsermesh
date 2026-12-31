@@ -76,8 +76,8 @@ class PC {
 }
 globalThis.RTCPeerConnection = PC
 
-const { WebRTCPeerConnection } = await import('../src/webrtc.mjs')
-const { MAX_OFFERS, MAX_PEERS, REMEMBER_MS, isUsed, markUsed, usedOffers } = await import('../src/internal/used-offers.mjs')
+const { WebRTCMeshManager, WebRTCPeerConnection } = await import('../src/webrtc.mjs')
+const { MAX_OFFERS, isUsed, markUsed, usedOffers } = await import('../src/internal/used-offers.mjs')
 
 afterEach(() => mock.timers.reset())
 
@@ -855,22 +855,39 @@ describe('a signed offer that has come before', () => {
     a.close(); again.close(); b.close()
   })
 
-  it('what is remembered has an end, in number and in time', () => {
+  it('one that somebody sent under another connection id first still counts for the right one', async () => {
+    const { ida, idb, make } = await after()
+    const manager = new WebRTCMeshManager({ localPodId: idb.podId, iceServers: [{ urls: 'stun:none' }], identity: idb })
+    const a = make(ida, idb)
+    const offer = await a.createOffer()
+    const other = await manager.connectToPeer(ida.podId, { connectionId: 'other' })
+    await other.handleOffer(offer)
+    const b = watch(await manager.connectToPeer(ida.podId))
+    await b.createOffer() // a dial that gives way to the offer of the peer
+    assert.equal(b.isUsedOffer(offer), false)
+    await a.handleAnswer(await b.handleOffer(offer))
+    await until(() => a.isOpen && b.isOpen, 'connected')
+    await carries(a, b)
+    // And it is remembered there.
+    const old = await make(ida, idb).createOffer()
+    await other.handleOffer(old)
+    await other.handleOffer(await make(ida, idb).createOffer())
+    await assert.rejects(other.handleOffer(old), ignored)
+    a.close(); b.close(); other.close()
+  })
+
+  it('other peers do not push it out: there is one limit for all, and what came longest ago goes first', () => {
     const identity = {}
     const sdp = (i) => `v=0\r\no=- ${i} 1 IN IP4 0.0.0.0\r\na=ice-ufrag:u${i}\r\n`
-    for (let i = 0; i < MAX_OFFERS * 3; i += 1) {
-      assert.equal(markUsed(identity, 'p', sdp(i)), false)
-      assert.equal(markUsed(identity, 'p', sdp(0)), true) // one that goes on coming is not forgotten
-    }
-    assert.deepEqual(usedOffers(identity), [MAX_OFFERS])
-    assert.deepEqual([isUsed(identity, 'p', sdp(1)), isUsed(identity, 'p', sdp(MAX_OFFERS * 3 - 1)), isUsed(identity, 'q', sdp(0)), isUsed({}, 'p', sdp(0))], [false, true, false, false])
-    for (let i = 0; i < MAX_PEERS * 2; i += 1) { markUsed(identity, `peer ${i}`, sdp(i)); markUsed(identity, 'p', sdp(0)) }
-    assert.equal(usedOffers(identity).length, MAX_PEERS)
-    assert.equal(isUsed(identity, 'p', sdp(0)), true)
-    assert.equal(markUsed(identity, 'p', 'v=0\r\n'), false)
-    const { now } = performance
-    const later = now.call(performance) + REMEMBER_MS + 1
-    performance.now = () => later
-    try { assert.equal(markUsed(identity, 'p', sdp(0)), false) } finally { delete performance.now; if (performance.now !== now) performance.now = now }
+    assert.equal(markUsed(identity, 'p', 'default', sdp(0)), false)
+    for (let i = 1; i < MAX_OFFERS; i += 1) markUsed(identity, `peer ${i}`, 'default', sdp(i))
+    assert.equal(usedOffers(identity), MAX_OFFERS)
+    assert.equal(markUsed(identity, 'p', 'default', sdp(0)), true) // that puts it at the end
+    markUsed(identity, 'q', 'default', sdp(0))
+    assert.equal(usedOffers(identity), MAX_OFFERS)
+    assert.deepEqual([isUsed(identity, 'peer 1', 'default', sdp(1)), isUsed(identity, 'peer 2', 'default', sdp(2)), isUsed(identity, 'p', 'default', sdp(0))], [false, true, true])
+    assert.deepEqual([isUsed(identity, 'p', 'other', sdp(0)), isUsed(identity, 'p', 'default', sdp(1)), isUsed({}, 'p', 'default', sdp(0))], [false, false, false])
+    // Without what tells it from others, or with an id that is too long to keep, it is not remembered.
+    for (const [id, text] of [['default', 'v=0\r\n'], ['x'.repeat(257), sdp(0)]]) assert.deepEqual([markUsed(identity, 'p', id, text), markUsed(identity, 'p', id, text)], [false, false])
   })
 })
