@@ -878,9 +878,11 @@ export class WebRTCPeerConnection {
     const trial = this.#trial
     if (trial?.answered && offer.renegotiation !== false && sdpSessionId(offer.sdp) !== null && sdpSessionId(offer.sdp) === sdpSessionId(trial.sdp)) {
       trial.latest = true
+      trial.busy += 1
       try {
         return await trial.conn.handleOffer(offer)
       } finally {
+        trial.busy -= 1
         this.#weigh() // it waited for this
       }
     }
@@ -1026,7 +1028,7 @@ export class WebRTCPeerConnection {
     conn.#held = { messages: [], bytes: 0 }
     conn.#peerSigns = this.#peerSigns
     conn.#descriptionVerified = this.#descriptionVerified
-    const trial = this.#trial = { conn, sdp: offer.sdp, answered: false, latest: true, error: null, timer: null, done: null, settle: () => {} }
+    const trial = this.#trial = { conn, sdp: offer.sdp, answered: false, busy: 0, latest: true, error: null, timer: null, done: null, settle: () => {} }
     trial.done = new Promise((resolve) => { trial.settle = resolve })
     trial.timer = setTimeout(() => this.#endTrial(trial), TRIAL_MS)
     trial.timer.unref?.()
@@ -1065,7 +1067,7 @@ export class WebRTCPeerConnection {
     const trial = this.#trial
     if (!trial?.answered || this.#isOwnAttempt()) return
     const { conn } = trial
-    if (conn.#answeringOffer) return // a restart of the peer: moved now, it would get no answer
+    if (trial.busy) return // with a restart of the peer: moved now, that would get no answer. It ends with the trial at the latest
     if (this.#pc || this.#left) {
       if (!conn.isOpen || !(conn.#bound || this.#isDead())) return
     } else if (conn.#opened && !conn.isOpen) return // its peer is just proving its identity
@@ -1559,7 +1561,11 @@ export class WebRTCPeerConnection {
    *
    * Either side can open one. If both open the same name at once, both can
    * send and receive on it, but `closeChannel()` closes only one of the two.
-   * A name can be opened again once either side has closed its channel.
+   * A name can be opened again once its channel is closed, by either side. If
+   * both had opened it, only the side that closed can do that: the channel of
+   * the other one is still open. Messages still on the way when a channel is
+   * closed can be lost, or arrive after the first ones of a new channel with
+   * the same name.
    *
    * Only open named channels to a peer running a build that has this method;
    * older builds adopt an unrecognised label as their control channel. Up to

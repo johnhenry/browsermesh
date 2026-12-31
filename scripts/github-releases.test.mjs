@@ -76,6 +76,14 @@ describe('scripts/github-releases.mjs', () => {
     assert.deepEqual(hub.seen.waits, [2000, 4000, 30_000, 16_000])
   })
 
+  it('once waiting has not helped against a 403, it waits no more, but still asks once for each of the others', async () => {
+    const hub = github({ tags: ['a@1.1.0', 'b@1.1.0', 'c@1.1.0'], onPost: (n) => (n < 8 ? answer(403, { message: 'No' }, { 'retry-after': '3600' }) : answer(201)) })
+    const { made, failed } = await makeReleases(['a', 'b', 'c'].map((name) => pkg(name)), hub)
+    assert.deepEqual([made, failed.map(({ tag }) => tag)], [['c@1.1.0'], ['a@1.1.0', 'b@1.1.0']])
+    assert.deepEqual(hub.seen.waits, Array(5).fill(120_000)) // 10 minutes at most
+    assert.match(failed[1].problem, /HTTP 403 .*\(1 try\)/)
+  })
+
   it('a page that an earlier try has made after all is no error', async () => {
     const hub = github({ tags: ['a@1.1.0'], onPost: (n) => (n === 1 ? answer(500) : answer(422, { message: 'Validation Failed', errors: [{ code: 'already_exists' }] })) })
     assert.deepEqual((await makeReleases([pkg('a')], hub)).failed, [])

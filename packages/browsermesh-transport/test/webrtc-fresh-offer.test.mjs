@@ -504,40 +504,76 @@ describe('a peer that starts over, on a connection that is open here', () => {
     again.close(); b.close()
   })
 
-  it('a new connection that is just answering a restart of the peer takes over after that', async () => {
-    const { a, b, makeA, link } = await connected('older')
-    const again = makeA()
-    // The proof of the peer stays away until its restart is being answered.
-    const prove = Channel.prototype.send
-    const held = []
-    Channel.prototype.send = function (data) { if (this.pc !== pcs.at(-1) && String(data).includes('mesh:bind')) held.push(() => prove.call(this, data)); else prove.call(this, data) }
-    let replaced = 0
-    try {
-      await link(again)
-      await until(() => held.length === 1, 'connected')
-      b.onReplaced(() => { replaced += 1 })
-      const next = pcs.at(-1)
-      const apply = next.setRemoteDescription
-      let go
-      const gate = new Promise((resolve) => { go = resolve })
-      next.setRemoteDescription = async (d) => { await gate; return apply.call(next, d) }
-      const restart = plain(await again.reconnect({ force: true }))
-      const answered = b.handleOffer({ ...restart, renegotiation: true })
+  describe('a new connection that is just answering a restart of the peer', () => {
+    /** `again` is connected beside the open one, and its proof is on the way until `prove()`. */
+    async function beside() {
+      const both = await connected('signed')
+      const again = both.makeA()
+      const { send } = Channel.prototype
+      let prove
+      Channel.prototype.send = function (data) {
+        if (this.pc !== pcs.at(-1) && String(data).includes('mesh:bind')) prove = () => send.call(this, data)
+        else send.call(this, data)
+      }
+      try {
+        await both.link(again)
+        await until(() => prove, 'connected')
+      } finally { Channel.prototype.send = send }
+      return { ...both, again, next: pcs.at(-1), prove }
+    }
+
+    // What it waits for: the signature is checked by the instance, and by the new connection of it.
+    for (const step of ['the second check of the signature', 'setRemoteDescription()']) {
+      it(`takes over after that, also when ${step} takes long`, async (t) => {
+        const { a, b, again, next, prove } = await beside()
+        let go, checks = 0, isHeld = false
+        const gate = new Promise((resolve) => { go = resolve })
+        const hold = async () => { isHeld = true; await gate }
+        if (step === 'setRemoteDescription()') {
+          const apply = next.setRemoteDescription
+          next.setRemoteDescription = async (d) => { await hold(); return apply.call(next, d) }
+        } else {
+          const verify = crypto.subtle.verify.bind(crypto.subtle)
+          t.mock.method(crypto.subtle, 'verify', async (...args) => {
+            if (new TextDecoder().decode(args[3]).includes('"kind":"offer"')) checks += 1 // not the proofs
+            if (checks === 2) await hold()
+            return verify(...args)
+          })
+        }
+        let replaced = 0
+        b.onReplaced(() => { replaced += 1 })
+        const answered = b.handleOffer(await again.reconnect({ force: true }))
+        answered.catch(() => {})
+        await until(() => isHeld, 'held')
+        prove()
+        await new Promise((resolve) => { setTimeout(resolve, 100) }) // it is checked with real cryptography
+        assert.equal(replaced, 0)
+        go()
+        await again.handleAnswer(await answered)
+        await until(() => replaced === 1 && again.isOpen && b.isOpen, 'the new one took over')
+        assert.equal(next.signalingState, 'stable')
+        await carries(again, b)
+        a.close(); again.close(); b.close()
+      })
+    }
+
+    it('is given up after 30 s if that never ends, and the open one stays', async () => {
+      mock.timers.enable({ apis: ['setTimeout'] })
+      const { a, b, again, next, prove } = await beside()
+      let isHeld = false
+      next.setRemoteDescription = () => { isHeld = true; return new Promise(() => {}) }
+      const answered = b.handleOffer(await again.reconnect({ force: true }))
       answered.catch(() => {})
+      await until(() => isHeld, 'held')
+      prove()
       await turns()
-      held[0]()
-      await new Promise((resolve) => { setTimeout(resolve, 100) }) // it is checked with real cryptography
-      const own = b.reconnect({ force: true })
-      go()
-      const answer = await answered
-      assert.equal(answer.type, 'answer')
-      await own
-      await again.handleAnswer(answer)
-      await until(() => replaced === 1 && again.isOpen && b.isOpen, 'the new one took over')
-      assert.equal(next.signalingState, 'stable')
-      await carries(again, b)
-    } finally { Channel.prototype.send = prove }
-    a.close(); again.close(); b.close()
+      assert.notEqual(b.replacing, null)
+      mock.timers.tick(30_000)
+      await assert.rejects(answered)
+      assert.equal(b.replacing, null)
+      await carries(a, b)
+      a.close(); again.close(); b.close()
+    })
   })
 
   it('an own offer that is out is not given up for a connection that waits, and is given back if it comes to nothing', async () => {
