@@ -987,6 +987,23 @@ const bm = {
   egressClosed: null,
   async egressNodeStop() { try { await bm.egressNode?.close() } catch { /* gone */ } },
 
+  // -- a node that meets others through a tracker, with no signalling server (#506) --
+
+  met: null,
+  async trackerNode(rendezvous) {
+    const { createMeshNode } = await import('@johnhenry/browsermesh-apps')
+    const events = []
+    const inbox = []
+    const node = await createMeshNode({
+      iceServers: [],
+      rendezvous: { tracker: `${wsBase()}/tracker`, onEvent: (event) => events.push(event), ...rendezvous },
+    })
+    node.onIncomingData((from, data) => inbox.push({ from, data }))
+    bm.met = { node, events, inbox }
+    return node.podId
+  },
+  metPeers() { return bm.met.node.listSessions().map(({ pubKey, transport, identityProven }) => ({ pubKey, transport, identityProven })) },
+
   // -- a page that builds the FULL node, `createMeshNode` from the apps package root, through the signalling server (#479) --
   //
   // Every other node in this harness is wired by hand or comes from `createLeanMeshNode`. This is the one `docs/design/realms.md`

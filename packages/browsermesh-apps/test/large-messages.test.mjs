@@ -253,6 +253,23 @@ describe('what is not complete is bounded', () => {
     assert.equal(b.got.length, 2)
   })
 
+  it('a piece that comes again is answered, but does not keep the message any longer; a new one does', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    const { a, eb, link, frames } = await pair()
+    const data = Buffer.alloc(PIECE_BYTES).toString('base64')
+    const piece = (i) => { link.sent.length = 0; eb.listener({ type: 'mesh:large', kind: 'piece', id: 7, i, bytes: MAX_LARGE_MESSAGE_BYTES, text: false, data }) }
+    const answers = async (ms) => { mock.timers.tick(ms); await settle(); return frames().map((m) => m.frame.kind) }
+    piece(0)
+    assert.deepEqual(await answers(STALL_MS - 1000), ['got'])
+    piece(1)
+    assert.deepEqual(await answers(STALL_MS - 1000), ['got'])
+    piece(1)
+    assert.deepEqual(await answers(999), ['got'])
+    piece(0)
+    assert.deepEqual(await answers(1), ['got', 'no'])
+    await Promise.all([1, 2].map((i) => a.sendTo('b', { i, body: 'x'.repeat(4_000_000) }))) // all the room is there again
+  })
+
   it('many at once wait for each other, and none is refused', async () => {
     const { a, b, frames } = await pair()
     await Promise.all(Array.from({ length: 9 }, (_, i) => a.sendTo('b', { i, body: 'x'.repeat(3_000_000) })))

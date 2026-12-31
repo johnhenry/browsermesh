@@ -1,5 +1,11 @@
 # @johnhenry/browsermesh-realm
 
+## 0.1.4
+
+### Patch Changes
+
+- 27a8857: README: no node joins an authority-less realm yet, why `webrtcSendBuffer` is off by default, and that a bucket key from an old release is not repaired in place.
+
 ## 0.1.3
 
 ### Patch Changes

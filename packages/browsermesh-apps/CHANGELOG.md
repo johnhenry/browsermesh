@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.38.0
+
+### Minor Changes
+
+- 5e94c98: A page that goes away for good (closed, reloaded, another address) now closes its WebRTC connections, so its peers hear of it at once. Before, a tab closed in Chromium counted as connected for up to about 30 s on the other side. A page that the browser may keep and show again is left alone.
+
+  It is on by default. `closeOnPageHide: false` (`WebRTCTransport`, `WebRTCPeerConnection`, `WebRTCMeshManager`, `TransportFactory`) or `webrtcCloseOnPageHide: false` (`createMeshNode()`) turns it off. Nothing changes on the wire. A message that a page sends in its own `pagehide` handler may be lost with the connection: send it earlier, for example on `visibilitychange`.
+
+- 643f18a: `PeerNode.sendTo()` sends messages that are larger than one message of the link (262,144 bytes over WebRTC, 1 MiB over wsh) in pieces, up to 4 MiB. The other node puts them together, so every service gets the message as before: answers of `mesh-rpc`, files, results of `compute`. It works when both peers have this release. A peer with an earlier one is sent no pieces, and the sender gets the error of the link as before, the first time after 5 s. The promise of a large `sendTo()` resolves when the peer has all of it. Small messages that are sent meanwhile arrive before it; `BrowserMeshWebSocket` keeps the order. See "Large messages" in the README. (#565)
+- b5e1c1e: `CloudStorage`: a replica that was away, or whose link broke, is now sent the data that it missed by default. Before, this needed `replicaCatchUp: true`; `replicaCatchUp: false` turns it off.
+
+  With many objects this is a lot of data after a replica connects. At most 4 chunks (of up to 128 KiB) are on the way to each replica at a time, and 16 to all, so a `put()` in between does not wait for the rest. The replica needs no new release.
+
+- 2f78f98: New, and off by default: pods can meet through a WebTorrent tracker, without a signalling server of your own: `createMeshNode({ rendezvous: { tracker, topic } })`. Each peer still has to prove its pod id on the connection. The tracker sees the IP address of each member and a hash of the topic, so read the section in the README first, and take a long random topic. With `rendezvous`, `signalingTransport` is optional. It needs the `@johnhenry/browsermesh-transport` release that has `openOffer`. (#506)
+- 643f18a: `CloudStorage`: when the clock of the peer that stores an object is more than ten years ahead of the clock of a replica, the replica does not list the object yet. `put()` now answers `durability: 'local-only'` then, with a `reason` that names the clock. It said `'replicated'` before. The new event `cloud-storage:entries-early` names the peer and the objects. The replica needs this release too. (#623)
+
+  An entry that is only a little over that limit is taken over as soon as it is within it. When one that is far over it waited too, that took up to a minute.
+
+### Patch Changes
+
+- 525f3f6: Large messages: a message that stops halfway is dropped 30 s after its last new piece. Before, a piece that came again kept it longer. The README says that the limit of 8 MiB is for each peer and adds up over all of them, and what an application on an earlier release sees. (#763)
+- 27a8857: README: no node joins an authority-less realm yet, why `webrtcSendBuffer` is off by default, and that a bucket key from an old release is not repaired in place.
+
 ## 0.37.6
 
 ### Patch Changes
