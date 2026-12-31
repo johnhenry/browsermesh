@@ -7,8 +7,11 @@
 // It also prints how long the same payload takes with the option off and on.
 // That line is a reading for #491, not an assertion: the machine's load moves it.
 
-import { describe, it, before, after } from 'node:test'
+import { describe, it as start, before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { patient, watched } from './_patience.mjs'
+
+const it = patient(start)
 
 /** @type {any} */ let ndc = null
 /** @type {any} */ let ndcMain = null
@@ -55,7 +58,7 @@ describeIfReal('sendBuffer against real peers', () => {
 
   before(async () => {
     Object.assign(globalThis, {
-      RTCPeerConnection: ndc.RTCPeerConnection,
+      RTCPeerConnection: watched(ndc.RTCPeerConnection),
       RTCIceCandidate: ndc.RTCIceCandidate,
       RTCSessionDescription: ndc.RTCSessionDescription,
     })

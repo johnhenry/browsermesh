@@ -19,8 +19,11 @@
 // optional devDependency, `iceServers: []` means host candidates on loopback
 // only, and the whole signaling "server" is two function calls in pair().
 
-import { describe, it, before, after } from 'node:test'
+import { describe, it as start, before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { patient, watched } from './_patience.mjs'
+
+const it = patient(start)
 
 /** @type {any} */ let ndc = null
 /** @type {any} */ let ndcMain = null
@@ -65,7 +68,7 @@ describeIfReal('WebRTC renegotiation against real peers', () => {
 
   before(async () => {
     Object.assign(globalThis, {
-      RTCPeerConnection: ndc.RTCPeerConnection,
+      RTCPeerConnection: watched(ndc.RTCPeerConnection),
       RTCIceCandidate: ndc.RTCIceCandidate,
       RTCSessionDescription: ndc.RTCSessionDescription,
     })
