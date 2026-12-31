@@ -480,12 +480,16 @@ comes back when it has lost it.
   (for example `crypto.randomUUID()`), and give it only to the members.
 - Not the connection details. They are encrypted with a key from the topic. With `seal: false` they are not, and then the
   tracker sees your local addresses too. Use that only for a tracker that refuses the sealed form.
-- Each member can see the connection details of the others, and so their IP addresses.
+- Each member can see the connection details of the others, and so their IP addresses. `peers` does not change that: it limits
+  who gets a link with you, not who sees your address.
 
 **Who a peer is never comes from the tracker.** Each side proves its pod id on the connection, over the certificates in use. A
 tracker, or a member, that pretends to be another pod gets no session. That is why the option does not work with
 `webrtcIdentityBinding: false`. A member that proves its id is still a stranger: what it may do comes from the registry, and with
 `admission` or `realm` it is held first, like every other peer that connects to you.
+
+With `until: 1`, the default, a stranger who knows the topic can be the one link, and the node then leaves the tracker. Give
+`peers` if you know who you want to meet: nobody else gets a link then.
 
 | Option | Default | |
 | --- | --- | --- |
