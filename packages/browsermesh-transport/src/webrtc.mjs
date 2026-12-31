@@ -258,6 +258,16 @@ const BULK_CHANNEL_OPTIONS = Object.freeze({ ordered: false })
  */
 const EXTRA_CHANNEL_PREFIX = 'mesh-x:'
 const EXTRA_CHANNEL_NAME = /^[A-Za-z0-9._-]{1,64}$/
+const isChannelName = (name) => typeof name === 'string' && EXTRA_CHANNEL_NAME.test(name) && name !== 'control' && name !== 'bulk'
+/** How many named channels of the peer may be open at once. */
+const MAX_PEER_CHANNELS = 256
+/** The named channels that the peer has opened on a connection. @type {WeakMap<RTCPeerConnection, Set<RTCDataChannel>>} */
+const peerChannels = new WeakMap()
+
+function resolveMaxPeerChannels(value = MAX_PEER_CHANNELS) {
+  if (value !== Infinity && !(Number.isInteger(value) && value >= 0)) throw new TypeError('maxPeerChannels must be a whole number of 0 or more, or Infinity')
+  return value
+}
 
 // ---------------------------------------------------------------------------
 // WebRTCPeerConnection
@@ -476,6 +486,7 @@ export class WebRTCPeerConnection {
   #certificateCheck = null      // null | 'matched' | 'unavailable' | 'mismatch'
   #certificateDone = null       // promise: the check has finished (and failed the binding if it must)
   #closeOnPageHide = true
+  #maxPeerChannels
   #sendBuffer = null            // null (off) | { highWaterMark, lowWaterMark, maxQueuedBytes }
   #sendQueues = new WeakMap()   // data channel -> DataChannelSendQueue, only with #sendBuffer
 
@@ -539,17 +550,20 @@ export class WebRTCPeerConnection {
    * @param {boolean} [opts.closeOnPageHide=true] - In a browser: close the connection when the page goes away for good (closed,
    *   reloaded, another address), so that the peer hears of it at once. A page that the browser may keep and show again
    *   (`event.persisted`) is left alone.
+   * @param {number} [opts.maxPeerChannels=256] - How many named channels (see `openChannel()`) the peer may have open at the same
+   *   time. One more is closed at once; the connection and the other channels go on. `Infinity` for no limit.
    */
   constructor({
     localPodId, remotePodId, iceServers, iceTransportPolicy, onLog, disconnectedGraceMs = 5000,
     identity, requirePeerBinding = true, bindingTimeoutMs = DEFAULT_BINDING_TIMEOUT_MS,
     openOffer = false, requireSignedDescription = false,
     checkCertificate = true, requireCertificateCheck = false,
-    sendBuffer, closeOnPageHide = true,
+    sendBuffer, closeOnPageHide = true, maxPeerChannels,
   } = {}) {
     if (!localPodId) throw new Error('localPodId is required')
     this.#sendBuffer = resolveSendBuffer(sendBuffer)
     this.#closeOnPageHide = closeOnPageHide !== false
+    this.#maxPeerChannels = resolveMaxPeerChannels(maxPeerChannels)
     this.#requireSignedDescription = requireSignedDescription === true
     if (openOffer === true ? remotePodId !== undefined && remotePodId !== null : !remotePodId) {
       throw new Error(openOffer === true ? 'openOffer is for a peer that is not known yet: leave remotePodId out' : 'remotePodId is required')
@@ -987,6 +1001,10 @@ export class WebRTCPeerConnection {
         this.#setupDataChannel(chan, 'bulk')
       } else if (typeof chan.label === 'string' && chan.label.startsWith(EXTRA_CHANNEL_PREFIX)) {
         const name = chan.label.slice(EXTRA_CHANNEL_PREFIX.length)
+        if (!this.#acceptsChannel(pc, chan, name)) {
+          try { chan.close() } catch (e) { silentCatch('webrtc', 'refused-channel', e) }
+          return
+        }
         this.#extraChannels.set(name, chan)
         this.#setupDataChannel(chan, 'extra', name)
       } else if (onlyNamed) {
@@ -996,6 +1014,22 @@ export class WebRTCPeerConnection {
         this.#setupDataChannel(chan, 'control')
       }
     }
+  }
+
+  /** Whether the peer may open this named channel. If so, it counts for `maxPeerChannels` until it is closed. */
+  #acceptsChannel(pc, chan, name) {
+    if (!isChannelName(name)) {
+      this.#log(`Refused a data channel of ${this.#remotePodId}: ${JSON.stringify(name.slice(0, 64))} is no channel name`)
+      return false
+    }
+    const open = new Set([...peerChannels.get(pc) ?? []].filter((dc) => dc.readyState !== 'closing' && dc.readyState !== 'closed'))
+    peerChannels.set(pc, open)
+    if (open.size >= this.#maxPeerChannels) {
+      this.#log(`Refused the data channel ${name} of ${this.#remotePodId}: it has ${open.size} open already (maxPeerChannels)`)
+      return false
+    }
+    open.add(chan)
+    return true
   }
 
   // -- A fresh offer beside an open connection ------------------------------
@@ -1012,6 +1046,7 @@ export class WebRTCPeerConnection {
     const conn = new WebRTCPeerConnection({
       localPodId: this.#localPodId, remotePodId: this.#remotePodId, iceServers: this.#iceServers, iceTransportPolicy: this.#iceTransportPolicy,
       onLog: this.#onLog, disconnectedGraceMs: this.#disconnectedGraceMs, closeOnPageHide: this.#closeOnPageHide,
+      maxPeerChannels: this.#maxPeerChannels,
       ...(this.#identity ? {
         identity: this.#identity, requirePeerBinding: this.#bindingRequired, bindingTimeoutMs: this.#bindingTimeoutMs,
         requireSignedDescription: this.#requireSignedDescription, checkCertificate: this.#checkCertificate, requireCertificateCheck: this.#requireCertificateCheck,
@@ -1560,12 +1595,15 @@ export class WebRTCPeerConnection {
    * 0.21.0, the side that made the offer does not see a channel that the
    * side that answered has opened.
    *
+   * The peer may have `maxPeerChannels` (see the constructor) open at once. A
+   * side whose channel is refused sees it open and close again.
+   *
    * @param {string} name - 1-64 chars of `A-Za-z0-9._-`; not 'control' or 'bulk'
    * @param {{ ordered?: boolean, maxRetransmits?: number, maxPacketLifeTime?: number }} [opts]
    * @returns {RTCDataChannel}
    */
   openChannel(name, opts = {}) {
-    if (typeof name !== 'string' || !EXTRA_CHANNEL_NAME.test(name) || name === 'control' || name === 'bulk') {
+    if (!isChannelName(name)) {
       throw new Error(`Invalid channel name: ${JSON.stringify(name)} (1-64 of A-Za-z0-9._-, not 'control' or 'bulk')`)
     }
     if (!this.#pc) throw new Error('No peer connection — call createOffer() or handleOffer() first')
@@ -2748,6 +2786,7 @@ export class WebRTCMeshManager {
   #disconnectedGraceMs
   #sendBuffer
   #closeOnPageHide
+  #maxPeerChannels
   #identity
   #requirePeerBinding
   #bindingTimeoutMs
@@ -2776,6 +2815,7 @@ export class WebRTCMeshManager {
    * @param {{ highWaterMark: number, lowWaterMark?: number, maxQueuedBytes?: number }} [opts.sendBuffer] -
    *   Passed to every connection (see `WebRTCPeerConnection`). Off by default.
    * @param {boolean} [opts.closeOnPageHide=true] - Passed to every connection (see `WebRTCPeerConnection`).
+   * @param {number} [opts.maxPeerChannels=256] - Passed to every connection (see `WebRTCPeerConnection`).
    */
   constructor({
     localPodId, iceServers, iceTransportPolicy, onLog,
@@ -2783,11 +2823,12 @@ export class WebRTCMeshManager {
     identity, requirePeerBinding = true, bindingTimeoutMs = DEFAULT_BINDING_TIMEOUT_MS,
     requireSignedDescription = false,
     checkCertificate = true, requireCertificateCheck = false,
-    sendBuffer, closeOnPageHide = true,
+    sendBuffer, closeOnPageHide = true, maxPeerChannels,
   } = {}) {
     if (!localPodId) throw new Error('localPodId is required')
     this.#sendBuffer = resolveSendBuffer(sendBuffer)
     this.#closeOnPageHide = closeOnPageHide !== false
+    this.#maxPeerChannels = resolveMaxPeerChannels(maxPeerChannels)
     this.#requireSignedDescription = requireSignedDescription
     if (identity && identity.podId !== localPodId) throw new Error('identity.podId must equal localPodId')
     this.#checkCertificate = checkCertificate
@@ -2895,6 +2936,7 @@ export class WebRTCMeshManager {
       onLog: this.#onLog,
       disconnectedGraceMs: this.#disconnectedGraceMs,
       closeOnPageHide: this.#closeOnPageHide,
+      maxPeerChannels: this.#maxPeerChannels,
       ...(this.#sendBuffer ? { sendBuffer: this.#sendBuffer } : {}),
       ...(this.#identity ? {
         identity: this.#identity,
