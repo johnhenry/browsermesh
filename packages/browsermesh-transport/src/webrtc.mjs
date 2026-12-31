@@ -276,8 +276,8 @@ const plainCandidate = (candidate) => (typeof candidate.toJSON === 'function'
   : { candidate: candidate.candidate, sdpMid: candidate.sdpMid ?? null, sdpMLineIndex: candidate.sdpMLineIndex ?? null })
 
 /**
- * The local candidates of the gathering that is under way on a connection, or was the last one.
- * @type {WeakMap<RTCPeerConnection, { candidates: object[], complete: boolean, done: Promise<void>, finish: () => void }>}
+ * The local candidates of the gathering that is under way on a connection, or was the last one. `renew` starts a new list.
+ * @type {WeakMap<RTCPeerConnection, { candidates: object[], complete: boolean, done: Promise<void>, finish: () => void, renew: () => void }>}
  */
 const gatherings = new WeakMap()
 
@@ -712,12 +712,12 @@ export class WebRTCPeerConnection {
    * @throws {Error} If there is no connection yet, or it is closed, given up or replaced meanwhile.
    */
   async gatherCandidates({ timeoutMs = 5000 } = {}) {
+    const until = performance.now() + timeoutMs
     // The answer to a fresh offer is of the connection beside the open one.
     const conn = this.#trial?.latest ? this.#trial.conn : this
     const pc = conn.#pc
     if (!pc) throw new Error('No peer connection — call createOffer() or handleOffer() first')
     const gathered = gatherings.get(pc)
-    const until = performance.now() + timeoutMs
     let timer
     try {
       await conn.#step(pc, () => Promise.race([gathered.done, new Promise((resolve) => { timer = setTimeout(resolve, timerMs(timeoutMs)) })]))
@@ -1006,7 +1006,7 @@ export class WebRTCPeerConnection {
     trial.done = new Promise((resolve) => { trial.settle = resolve })
     trial.timer = setTimeout(() => this.#endTrial(trial), TRIAL_MS)
     trial.timer.unref?.()
-    conn.onIceCandidate((candidate) => this.#fireIceCandidate(candidate))
+    conn.#iceCandidateCbs = this.#iceCandidateCbs
     conn.onError((err) => { trial.error = err })
     conn.onStateChange((state) => { if (state === 'failed' || state === 'closed') this.#endTrial(trial) })
     // The candidates may have come before the offer.
@@ -1093,7 +1093,6 @@ export class WebRTCPeerConnection {
     this.#peerSigns ||= conn.#peerSigns
     this.#pendingRemoteCandidates = [...conn.#pendingRemoteCandidates, ...this.#pendingRemoteCandidates].slice(0, MAX_PENDING_REMOTE_CANDIDATES)
     for (const [name, value] of Object.entries(conn.#stats)) this.#stats[name] += value
-    this.#setupIceHandling()
     this.#setupConnectionStateHandling()
     this.#listenForChannels(pc)
     if (this.#dataChannel) this.#setupDataChannel(this.#dataChannel, 'control')
@@ -1160,7 +1159,7 @@ export class WebRTCPeerConnection {
     await this.#applyRemote(pc, offer)
     await this.#flushPendingCandidates()
     const answer = await this.#step(pc, () => pc.createAnswer())
-    await this.#step(pc, () => pc.setLocalDescription(answer))
+    await this.#setLocal(pc, answer)
     this.#ownGenerations.push(generationOf(answer.sdp))
     this.#log(`Created renegotiation answer for ${this.#remotePodId}`)
     return { type: 'answer', sdp: answer.sdp, renegotiation: true, ...answerTo(offer), ...(await this.#signOutgoing('answer', answer.sdp, offer.sdp)) }
@@ -1642,7 +1641,7 @@ export class WebRTCPeerConnection {
     try {
       const offer = made ?? await this.#step(pc, () => Promise.race([this.#makeOffer(pc), stopped]))
       if (gaveWay()) return null
-      if (!made) await this.#step(pc, () => pc.setLocalDescription(offer))
+      if (!made) await this.#setLocal(pc, offer)
       if (gaveWay()) return null
       const auth = await this.#signOutgoing('offer', offer.sdp)
       if (gaveWay()) return null
@@ -2121,16 +2120,26 @@ export class WebRTCPeerConnection {
     }
   }
 
+  /**
+   * Set the description of a renegotiation. If it is one of an ICE restart, the candidates from before do not count from here on:
+   * the event for the new gathering may come after this (#766).
+   */
+  async #setLocal(pc, description) {
+    const [before, generation] = [gatherings.get(pc), generationOf(pc.localDescription?.sdp)]
+    await this.#step(pc, () => pc.setLocalDescription(description))
+    // `node-datachannel` keeps its generation, and gathers nothing new.
+    if (before.complete && gatherings.get(pc) === before && generationOf(pc.localDescription?.sdp) !== generation) before.renew()
+  }
+
   #setupIceHandling() {
     const pc = this.#pc
-    // A connection that takes the place of another one comes here a second time, and has its candidates already.
-    let gathered = gatherings.get(pc)
+    let gathered
     const start = () => {
-      const next = gathered = { candidates: [], complete: false, done: null, finish: null }
+      const next = gathered = { candidates: [], complete: false, done: null, finish: null, renew: start }
       next.done = new Promise((resolve) => { next.finish = () => { next.complete = true; resolve() } })
       gatherings.set(pc, next)
     }
-    if (!gathered) start()
+    start()
     // `node-datachannel` gathers on another thread: its state can say `complete` before the events for the candidates have come. The
     // local description has them all by then.
     const finishIfAll = () => {
@@ -2142,20 +2151,18 @@ export class WebRTCPeerConnection {
       if (pc.iceGatheringState === 'gathering' && gathered.complete) start() // an ICE restart
       finishIfAll()
     }
-    pc.onicecandidate = ({ candidate }) => {
-      if (!candidate) gathered.finish()
-      else if (candidate.candidate) { // an empty one only ends a generation
+    pc.onicecandidate = (event) => {
+      if (!event.candidate) gathered.finish()
+      else if (event.candidate.candidate) { // an empty one only ends a generation
         if (gathered.complete) start()
-        gathered.candidates.push(plainCandidate(candidate))
+        gathered.candidates.push(plainCandidate(event.candidate))
         finishIfAll()
       }
-      if (candidate) this.#fireIceCandidate(candidate)
-    }
-  }
-
-  #fireIceCandidate(candidate) {
-    for (const cb of this.#iceCandidateCbs) {
-      try { cb(candidate) } catch (e) { silentCatch('webrtc', 'swallow', e) }
+      if (event.candidate) {
+        for (const cb of this.#iceCandidateCbs) {
+          try { cb(event.candidate) } catch (e) { silentCatch('webrtc', 'swallow', e) }
+        }
+      }
     }
   }
 

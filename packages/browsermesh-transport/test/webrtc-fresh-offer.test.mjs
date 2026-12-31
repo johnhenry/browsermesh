@@ -411,6 +411,8 @@ describe('a peer that starts over, on a connection that is open here', () => {
     const answer = await b.handleOffer(via(await again.createOffer()))
     const next = pcs.at(-1)
     const all = b.gatherCandidates()
+    const given = []
+    b.onIceCandidate((c) => given.push(c.candidate.slice(10)))
     found(next, 'new')
     await again.handleAnswer(via(answer))
     await until(() => open.connectionState === 'closed' && b.isOpen, 'the new one took over')
@@ -418,6 +420,7 @@ describe('a peer that starts over, on a connection that is open here', () => {
     found(next, null)
     const [which, complete] = names(await all)
     assert.deepEqual([which.toSorted(), complete], [['1', 'late', 'new'], true])
+    assert.deepEqual(given.filter((name) => name === 'new' || name === 'late'), ['new', 'late'])
     assert.deepEqual(await b.gatherCandidates(), await all)
     a.close(); again.close(); b.close()
   })

@@ -44,6 +44,9 @@ for (const identity of [true, false]) {
     if (identity) expect(await alice.evaluate(() => window.bm.rtcIdentityRestore())).toBe(ids.a)
     await alice.evaluate((o) => window.bm.rtcRegister(o), { ...options, local: ids.a, remote: ids.b })
     const before = await bob.evaluate(() => window.bm.rtcOpen())
+    // Chromium does not tell the peer of the reload, so there the new connection has to take the place of an open one. If this fails,
+    // the rest would only test a connection to a peer that has none.
+    if (browserName === 'chromium') expect(before, 'Chromium: after the reload, bob still takes the old connection for open').toBe(true)
     const offered = Date.now()
     await alice.evaluate(() => window.bm.rtcOffer())
     await until(alice, () => window.bm.rtcOpen())
@@ -52,11 +55,7 @@ for (const identity of [true, false]) {
     const back = Date.now()
     console.log(`MEASURED ${browserName}, ${identity ? 'with' : 'without'} binding: back ${back - offered} ms after the offer, ${back - gone} ms after the reload; bob's connection was ${before ? 'still open' : 'closed'} when the offer came`)
     expect(await bob.evaluate(() => window.bm.rtc.inbox)).toEqual([{ after: 'reload' }])
-    // Chromium does not tell the peer of the reload, so here the new connection takes the place of an open one.
-    if (browserName === 'chromium') {
-      expect(before).toBe(true)
-      expect(await bob.evaluate(() => [window.bm.rtc.conn === window.first, window.replaced])).toEqual([true, 1])
-    }
+    if (browserName === 'chromium') expect(await bob.evaluate(() => [window.bm.rtc.conn === window.first, window.replaced]), 'the same instance, taken over once').toEqual([true, 1])
     // With a proof it need not wait until the one before is dead.
     if (identity) expect(back - offered).toBeLessThan(4000)
     await carries({ alice, bob }, 'after the reload')
@@ -76,17 +75,20 @@ for (const [who, options] of Object.entries({
       expect(taken).toMatchObject({ answer: { type: 'answer' }, complete: true })
       await other.evaluate((a) => window.bm.otherAnswered(a), taken)
       await until(other, () => window.bm.other.channel.readyState === 'open')
+      await p.bob.evaluate(() => { window.bm.rtc.inbox.length = 0 })
       await other.evaluate(() => window.bm.other.channel.send('"other"'))
       await other.evaluate(() => new Promise((r) => { setTimeout(r, 300) }))
-      expect(await p.bob.evaluate(() => window.bm.rtcOpen())).toBe(true)
+      expect(await p.bob.evaluate(() => [window.bm.rtcOpen(), window.bm.rtc.inbox]), 'open, and nothing of the other one is delivered').toEqual([true, []])
       await carries(p, `round ${round}`)
+      // `other` is a new connection in each round. All it may get is the proof of bob's identity.
+      await other.waitForTimeout(200)
+      expect((await other.evaluate(() => window.bm.other.got)).filter((text) => !text.includes('mesh:bind')), 'what the other one got').toEqual([])
     }
     if (options.identity) {
-      expect(await p.bob.evaluate(() => window.bm.rtc.conn.replacing)).toBe(false)
+      // `false` when it is given up now, null when it was before.
+      expect([false, null]).toContain(await p.bob.evaluate(() => window.bm.rtc.conn.replacing))
       await carries(p, 'after it was given up')
     }
-    // Nothing of what this page sends goes to the other one, except the proof of its identity.
-    expect((await other.evaluate(() => window.bm.other.got)).filter((text) => !text.includes('mesh:bind'))).toEqual([])
   })
 }
 
