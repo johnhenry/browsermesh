@@ -111,19 +111,25 @@ export function createBeatenEntries({ isNewer, countsLast }, onFull) {
 export function createEarlyEntries({ onDue, onEarly }) {
   const early = createKept()
   let timer = null
+  let timerAt = 0
   let closed = false
 
-  function checkLater() {
-    if (closed || timer || early.kept.size === 0) return
-    const waits = [...early.kept.values()].flatMap(({ entries }) => [...entries.values()].map(({ reg }) => msUntilUsable(reg.timestamp)))
+  /** @param {number} ms - When the next one is due. */
+  function checkIn(ms) {
+    ms = Math.min(ms, CHECK_MS) + 1
+    if (closed || (timer && timerAt <= performance.now() + ms)) return
+    clearTimeout(timer)
+    timerAt = performance.now() + ms
     timer = setTimeout(() => {
       timer = null
       for (const [from, kept] of early.kept) {
         const due = [...kept.entries].filter(([, { reg }]) => msUntilUsable(reg.timestamp) === 0).map(([key]) => [key, early.take(from, key)])
         if (due.length > 0) onDue(from, Object.fromEntries(due))
       }
-      checkLater()
-    }, waits.reduce((a, b) => Math.min(a, b), CHECK_MS) + 1)
+      let next = Infinity
+      for (const { entries } of early.kept.values()) for (const { reg } of entries.values()) next = Math.min(next, msUntilUsable(reg.timestamp))
+      if (early.kept.size > 0) checkIn(next)
+    }, ms)
     timer.unref?.()
   }
 
@@ -138,7 +144,7 @@ export function createEarlyEntries({ onDue, onEarly }) {
       if (usable && msUntilUsable(reg.timestamp) === 0) return false
       const fits = usable && early.put(from, key, reg)
       if (before?.timestamp !== reg.timestamp) onEarly(from, key, reg, fits) // not again for one that waits already
-      checkLater()
+      if (fits) checkIn(msUntilUsable(reg.timestamp))
       return true
     },
     /** @param {(from: string) => boolean} mayWrite - What waits of the other writers is dropped: it would be refused later. */

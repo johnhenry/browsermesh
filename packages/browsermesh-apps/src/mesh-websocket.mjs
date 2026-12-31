@@ -311,6 +311,8 @@ export class BrowserMeshWebSocket {
   static CLOSING = CLOSING
   static CLOSED = CLOSED
 
+  /** Settles when all that was sent has been handed over; null if nothing waits. @type {Promise<void>|null} */
+  #before = null
   /** @type {{podId?: string, sendTo: Function, onIncomingData: Function}} */
   #peerNode
   /** @type {string} */
@@ -503,14 +505,27 @@ export class BrowserMeshWebSocket {
       throw new TypeError('BrowserMeshWebSocket.send(): data must be a string, ArrayBuffer, or ArrayBuffer view (Blob is not supported -- see module doc comment)')
     }
 
-    Promise.resolve(this.#peerNode.sendTo(this.#remotePodId, {
+    this.#inOrder({
       type: this.#envelopeType,
       kind: 'ws-message',
       connectionId: this.#connectionId,
       ...payload,
-    })).catch((err) => {
+    }).catch((err) => {
       this.#dispatch('error', { type: 'error', message: err?.message || String(err) })
     })
+  }
+
+  /**
+   * Send an envelope after the ones before it. A large one goes in pieces, and what is sent meanwhile would arrive before it.
+   * @returns {Promise<void>}
+   */
+  #inOrder(envelope) {
+    const send = () => this.#peerNode.sendTo(this.#remotePodId, envelope)
+    let sent
+    try { sent = Promise.resolve(this.#before ? this.#before.then(send) : send()) } catch (err) { sent = Promise.reject(err) }
+    const done = sent.catch(() => {}).then(() => { if (this.#before === done) this.#before = null })
+    this.#before = done
+    return sent
   }
 
   /**
@@ -520,13 +535,13 @@ export class BrowserMeshWebSocket {
   close(code = 1000, reason = '') {
     if (this.#readyState === CLOSING || this.#readyState === CLOSED) return
     this.#readyState = CLOSING
-    Promise.resolve(this.#peerNode.sendTo(this.#remotePodId, {
+    this.#inOrder({
       type: this.#envelopeType,
       kind: 'ws-close',
       connectionId: this.#connectionId,
       code,
       reason,
-    })).catch(() => {
+    }).catch(() => {
       // Best-effort notification -- see module doc comment's "one-directional,
       // not a two-phase closing handshake" reasoning. Nothing further to do
       // if the peer is already unreachable; we still finalize our own side.
