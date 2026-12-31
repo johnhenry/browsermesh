@@ -270,6 +270,12 @@ const plainCandidate = (candidate) => (typeof candidate.toJSON === 'function'
   ? candidate.toJSON()
   : { candidate: candidate.candidate, sdpMid: candidate.sdpMid ?? null, sdpMLineIndex: candidate.sdpMLineIndex ?? null })
 
+/**
+ * The local candidates of the gathering that is under way on a connection, or was the last one. `renew` starts a new list.
+ * @type {WeakMap<RTCPeerConnection, { candidates: object[], complete: boolean, done: Promise<void>, finish: () => void, renew: () => void }>}
+ */
+const gatherings = new WeakMap()
+
 /** Whether a candidate names an ICE generation that this description has. */
 function isOfGeneration(candidate, sdp) {
   const ufrag = ufragOf(candidate)
@@ -427,8 +433,6 @@ export class WebRTCPeerConnection {
   #requireCertificateCheck = false
   #certificateCheck = null      // null | 'matched' | 'unavailable' | 'mismatch'
   #certificateDone = null       // promise: the check has finished (and failed the binding if it must)
-  /** The local ICE candidates of the gathering under way or last done. @type {{ candidates: object[], complete: boolean, done: Promise<void>, finish: () => void }|null} */
-  #gathered = null
   #closeOnPageHide = true
   #sendBuffer = null            // null (off) | { highWaterMark, lowWaterMark, maxQueuedBytes }
   #sendQueues = new WeakMap()   // data channel -> DataChannelSendQueue, only with #sendBuffer
@@ -674,7 +678,7 @@ export class WebRTCPeerConnection {
   async gatherCandidates({ timeoutMs = 5000 } = {}) {
     const pc = this.#pc
     if (!pc) throw new Error('No peer connection — call createOffer() or handleOffer() first')
-    const gathered = this.#gathered
+    const gathered = gatherings.get(pc)
     let timer
     try {
       await this.#step(pc, () => Promise.race([gathered.done, new Promise((resolve) => { timer = setTimeout(resolve, timerMs(timeoutMs)) })]))
@@ -891,7 +895,7 @@ export class WebRTCPeerConnection {
     await this.#applyRemote(pc, offer)
     await this.#flushPendingCandidates()
     const answer = await this.#step(pc, () => pc.createAnswer())
-    await this.#step(pc, () => pc.setLocalDescription(answer))
+    await this.#setLocal(pc, answer)
     this.#ownGenerations.push(generationOf(answer.sdp))
     this.#log(`Created renegotiation answer for ${this.#remotePodId}`)
     return { type: 'answer', sdp: answer.sdp, renegotiation: true, ...answerTo(offer), ...(await this.#signOutgoing('answer', answer.sdp, offer.sdp)) }
@@ -1366,7 +1370,7 @@ export class WebRTCPeerConnection {
     try {
       const offer = made ?? await this.#step(pc, () => Promise.race([this.#makeOffer(pc), stopped]))
       if (gaveWay()) return null
-      if (!made) await this.#step(pc, () => pc.setLocalDescription(offer))
+      if (!made) await this.#setLocal(pc, offer)
       if (gaveWay()) return null
       const auth = await this.#signOutgoing('offer', offer.sdp)
       if (gaveWay()) return null
@@ -1829,15 +1833,26 @@ export class WebRTCPeerConnection {
     }
   }
 
+  /**
+   * Set the description of a renegotiation. If it is one of an ICE restart, the candidates from before do not count from here on:
+   * the event for the new gathering may come after this (#766).
+   */
+  async #setLocal(pc, description) {
+    const [before, generation] = [gatherings.get(pc), generationOf(pc.localDescription?.sdp)]
+    await this.#step(pc, () => pc.setLocalDescription(description))
+    // `node-datachannel` keeps its generation, and gathers nothing new.
+    if (before.complete && gatherings.get(pc) === before && generationOf(pc.localDescription?.sdp) !== generation) before.renew()
+  }
+
   #setupIceHandling() {
     const pc = this.#pc
+    let gathered
     const start = () => {
-      const gathered = { candidates: [], complete: false, done: null, finish: null }
-      gathered.done = new Promise((resolve) => { gathered.finish = () => { gathered.complete = true; resolve() } })
-      if (this.#pc === pc) this.#gathered = gathered
-      return gathered
+      const next = gathered = { candidates: [], complete: false, done: null, finish: null, renew: start }
+      next.done = new Promise((resolve) => { next.finish = () => { next.complete = true; resolve() } })
+      gatherings.set(pc, next)
     }
-    let gathered = start()
+    start()
     // `node-datachannel` gathers on another thread: its state can say `complete` before the events for the candidates have come. The
     // local description has them all by then.
     const finishIfAll = () => {
@@ -1846,13 +1861,13 @@ export class WebRTCPeerConnection {
       if (gathered.candidates.length >= known) gathered.finish()
     }
     pc.onicegatheringstatechange = () => {
-      if (pc.iceGatheringState === 'gathering' && gathered.complete) gathered = start() // an ICE restart
+      if (pc.iceGatheringState === 'gathering' && gathered.complete) start() // an ICE restart
       finishIfAll()
     }
     pc.onicecandidate = (event) => {
       if (!event.candidate) gathered.finish()
       else if (event.candidate.candidate) { // an empty one only ends a generation
-        if (gathered.complete) gathered = start()
+        if (gathered.complete) start()
         gathered.candidates.push(plainCandidate(event.candidate))
         finishIfAll()
       }
