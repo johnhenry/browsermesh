@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-ingress",
-  "version": "0.9.8",
+  "version": "0.9.9",
   "description": "Real HTTP in, a mesh peer answers: a bounded request forwarder from an HTTP listener to the one browsermesh pod a mapping names, over a protocol channel",
   "type": "module",
   "main": "./src/index.mjs",
@@ -50,14 +50,14 @@
     "@johnhenry/browsermesh-apps": ">=0.21.0 <1.0.0"
   },
   "optionalDependencies": {
-    "@johnhenry/browsermesh-core": "^0.16.7",
+    "@johnhenry/browsermesh-core": "^0.17.0",
     "@johnhenry/browsermesh-discovery": "^0.10.1",
     "@johnhenry/browsermesh-pod": "^0.7.0",
     "@johnhenry/browsermesh-primitives": "^0.8.3",
-    "@johnhenry/browsermesh-transport": "^0.19.0",
+    "@johnhenry/browsermesh-transport": "^0.20.0",
     "node-datachannel": "^0.33.7"
   },
   "devDependencies": {
-    "@johnhenry/browsermesh-apps": "^0.37.6"
+    "@johnhenry/browsermesh-apps": "^0.38.0"
   }
 }
