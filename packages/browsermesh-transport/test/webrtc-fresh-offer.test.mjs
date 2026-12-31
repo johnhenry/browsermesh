@@ -189,6 +189,32 @@ describe('a fresh offer that the peer did not make, for an open connection', () 
     a.close(); b.close()
   })
 
+  for (const mode of ['older', 'off']) {
+    it(`${mode}: many offers one after the other, each of which connects, do not add up`, async () => {
+      // With this, a connection that is closed stays for 3 s, as in a browser, until the peer has let go. These do not.
+      PC.prototype.addEventListener = () => {}
+      try {
+        const { a, b } = await connected(mode)
+        const open = pcs.at(-1)
+        const mine = []
+        for (let i = 0; i < 30; i += 1) {
+          const x = await stranger()
+          const answer = await b.handleOffer(x.offer)
+          mine.push(pcs.at(-1))
+          await x.take(answer)
+          await until(() => x.channel.readyState === 'open', 'the stranger is connected')
+          if (i % 3 === 0) x.channel.send('{"type":"mesh:bind"}') // a false proof ends it, with an identity
+          if (i % 3 === 0) await turns(5)
+          assert.ok(mine.filter((pc) => pc.connectionState !== 'closed').length <= 1, `after ${i + 1} offers`)
+        }
+        assert.equal(open.connectionState, 'connected')
+        await carries(a, b)
+        a.close(); b.close()
+        assert.equal(mine.every((pc) => pc.connectionState === 'closed'), true)
+      } finally { delete PC.prototype.addEventListener }
+    })
+  }
+
   it('while this side makes an offer of its own, the open connection is in use again after it', async () => {
     const { a, b } = await connected('older', { bindingTimeoutMs: 1000 })
     await b.createOffer()
@@ -388,6 +414,22 @@ describe('a peer that starts over, on a connection that is open here', () => {
     assert.deepEqual(sentOnOld, [])
     assert.deepEqual([a.states, a.closes, a.errors, b.closes, b.errors], [['connecting', 'connected'], 0, [], 0, []])
     await carries(a, b)
+    a.close(); b.close()
+  })
+
+  it('it receives until all channels are closed', async () => {
+    const { a, b, old } = await inBetween()
+    const [control, bulk] = ['mesh', 'mesh-bulk'].map((label) => old[1].channels.find((c) => c.label === label))
+    assert.ok(control && bulk)
+    control.close()
+    await turns()
+    assert.equal(old[0].connectionState, 'connected')
+    bulk.send('{"on":"the other channel"}')
+    await turns()
+    assert.deepEqual(a.got, [{ on: 'the other channel' }])
+    bulk.close()
+    await turns()
+    assert.equal(old[0].connectionState, 'closed')
     a.close(); b.close()
   })
 

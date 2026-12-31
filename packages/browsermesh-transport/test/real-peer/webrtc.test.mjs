@@ -212,6 +212,73 @@ describeIfReal('WebRTC against real peers', () => {
     }
   })
 
+  for (const binding of [true, false]) {
+    it(`many offers of a stranger who does not hang up do not leave connections behind, ${binding ? 'with' : 'without'} binding`, async () => {
+      const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+      const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+      const Real = globalThis.RTCPeerConnection
+      const made = [] // for bob
+      const Counted = class extends Real { constructor(...args) { super(...args); made.push(this) } }
+      const make = (me, other) => new webrtc.WebRTCPeerConnection({ localPodId: me.podId, remotePodId: other.podId, iceServers: [], ...(binding ? { identity: me } : {}) })
+      const [alice, bob] = [make(ida, idb), make(idb, ida)]
+      const plain = ({ type, sdp }) => ({ type, sdp }) // as of a peer that does not sign
+      const there = () => made.filter((pc) => pc.connectionState !== 'closed').length
+      const strangers = []
+      /** Nothing here listens for the end of the connection. */
+      const stranger = async () => {
+        const pc = new Real({ iceServers: [] })
+        strangers.push(pc)
+        const channel = pc.createDataChannel('mesh')
+        const candidates = []
+        pc.onicecandidate = ({ candidate }) => { if (candidate) candidates.push(candidate) }
+        await pc.setLocalDescription(await pc.createOffer())
+        await waitFor(() => pc.iceGatheringState === 'complete', 10_000, 'the candidates')
+        return { pc, channel, candidates, offer: plain(pc.localDescription) }
+      }
+      const got = []
+      bob.onMessage((message) => got.push(message))
+      try {
+        const offer = plain(await alice.createOffer())
+        const { candidates } = await alice.gatherCandidates()
+        globalThis.RTCPeerConnection = Counted // from here on only bob makes connections with it
+        const answer = plain(await bob.handleOffer(offer))
+        for (const candidate of candidates) bob.addIceCandidate(candidate)
+        const theirs = await bob.gatherCandidates()
+        await alice.handleAnswer(answer)
+        for (const candidate of theirs.candidates) alice.addIceCandidate(candidate)
+        await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'the connection to open')
+
+        let most = 0
+        for (let i = 0; i < 20; i += 1) {
+          const x = await stranger()
+          const answered = plain(await bob.handleOffer(x.offer))
+          for (const candidate of x.candidates) bob.addIceCandidate(candidate)
+          const mine = await bob.gatherCandidates()
+          await x.pc.setRemoteDescription(answered)
+          for (const candidate of mine.candidates) await x.pc.addIceCandidate(candidate)
+          await waitFor(() => x.channel.readyState === 'open', 15_000, 'the stranger to connect')
+          most = Math.max(most, there())
+        }
+        assert.equal(made.length, 21)
+        assert.ok(most <= 2, `${most} connections at once`)
+
+        // All at once.
+        const more = await Promise.all(Array.from({ length: 10 }, stranger))
+        await Promise.allSettled(more.map((x) => bob.handleOffer(x.offer)))
+        assert.ok(there() <= 2, `${there()} connections after ten offers at once`)
+
+        assert.deepEqual([alice.isOpen, bob.isOpen], [true, true])
+        alice.send({ still: 'here' })
+        await waitFor(() => got.length === 1, 10_000, 'a message of the peer')
+        assert.deepEqual(got, [{ still: 'here' }])
+      } finally {
+        globalThis.RTCPeerConnection = Real
+        alice.close(); bob.close()
+        for (const pc of strangers) pc.close()
+      }
+    })
+  }
+
   it('what a peer sends without a pause while the other one dials again arrives, each message once', async () => {
     const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
     const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]

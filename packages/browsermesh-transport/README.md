@@ -247,8 +247,8 @@ every new connection.
 
 The side that dialled again may use the new connection a moment before the other
 one does. With an `identity` it therefore goes on receiving on the connection
-before, until the other side closes it or for 2 s, and what that side sent in
-between is delivered. Such a message can arrive after the first ones on the new
+before, until the other side closes it or for 2 s, and what that side sends in
+between is delivered, for up to about 2 s. Such a message can arrive after the first ones on the new
 connection. Nothing is sent on the old connection then, and nothing reports it.
 Peers that prove nothing do not have this: what is sent in that moment is lost.
 

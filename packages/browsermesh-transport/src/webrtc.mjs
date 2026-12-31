@@ -356,7 +356,8 @@ export class WebRTCPeerConnection {
    * The connection that was `#left`, once the new one is in use. The peer sends on it until it has checked the proof of this side, so
    * what comes on it is delivered until the peer closes it, or for `RECEIVE_ON_LEFT_MS`. Only if the peer had proven its identity on
    * both. Nothing is sent on it, this side cannot go back to it, and nobody hears of its end.
-   * @type {{ pc: RTCPeerConnection, channels: RTCDataChannel[], timer: any }|null}
+   * It ends when the peer has closed all of its channels: each of them delivers what was sent on it first.
+   * @type {{ pc: RTCPeerConnection, channels: RTCDataChannel[], open: Set<RTCDataChannel>, timer: any }|null}
    */
   #receiving = null
 
@@ -389,6 +390,11 @@ export class WebRTCPeerConnection {
   #opened = null
   /** Ends the last one that was let go and is still there for its close to arrive. */
   #endLast = () => {}
+  /**
+   * False for the instance of a `#trial`. Nothing was agreed on its connection, so nobody has to hear of its end: it goes at once and
+   * does not stay for a moment as others do. Whoever sends one offer after the other would have many of them stay.
+   */
+  #isAgreed = true
   #iceServers
   #iceTransportPolicy
   #onLog
@@ -1009,6 +1015,7 @@ export class WebRTCPeerConnection {
       } : {}),
     })
     conn.#trialOf = this
+    conn.#isAgreed = false
     conn.#held = { messages: [], bytes: 0 }
     conn.#peerSigns = this.#peerSigns
     conn.#descriptionVerified = this.#descriptionVerified
@@ -1021,7 +1028,7 @@ export class WebRTCPeerConnection {
     conn.onStateChange((state) => { if (state === 'failed' || state === 'closed') this.#endTrial(trial) })
     // The candidates may have come before the offer.
     const isIts = (candidate) => !this.#pc || isOfGeneration(candidate, offer.sdp)
-    conn.#pendingRemoteCandidates = [...before, ...this.#pendingRemoteCandidates].filter(isIts)
+    conn.#pendingRemoteCandidates = [...before, ...this.#pendingRemoteCandidates].filter(isIts).slice(0, MAX_PENDING_REMOTE_CANDIDATES)
     this.#pendingRemoteCandidates = this.#pendingRemoteCandidates.filter((candidate) => !isIts(candidate))
     let answer
     try {
@@ -1861,7 +1868,7 @@ export class WebRTCPeerConnection {
       if (this.#pc) {
         const pc = this.#pc
         pc.onicecandidate = null; pc.ondatachannel = null; pc.onconnectionstatechange = null
-        if (local) closePeerConnection(pc)
+        if (local && this.#isAgreed) closePeerConnection(pc)
         else try { pc.close() } catch (e) { silentCatch('webrtc', 'this', e) }
         this.#pc = null
         for (const stop of this.#steps) stop()
@@ -2100,7 +2107,7 @@ export class WebRTCPeerConnection {
     const { pc, channels } = left
     const timer = setTimeout(() => this.#stopReceiving(), RECEIVE_ON_LEFT_MS)
     timer.unref?.()
-    this.#receiving = { pc, channels, timer }
+    this.#receiving = { pc, channels, open: new Set(channels.filter((dc) => dc.readyState === 'open')), timer }
     pc.onicecandidate = null; pc.ondatachannel = null
     pc.onconnectionstatechange = () => { if (['closed', 'failed'].includes(pc.connectionState)) this.#stopReceiving() }
   }
@@ -2414,7 +2421,8 @@ export class WebRTCPeerConnection {
     }
     dc.onclose = () => {
       if (this.#receiving?.pc === pc) {
-        if (kind === 'control') this.#stopReceiving(true)
+        this.#receiving.open.delete(dc)
+        if (this.#receiving.open.size === 0) this.#stopReceiving(true)
         return
       }
       if (this.#left?.pc === pc) {
