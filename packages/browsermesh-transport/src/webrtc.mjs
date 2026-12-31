@@ -37,6 +37,12 @@ const MAX_HELD_TRIAL = 1000
 const MAX_HELD_TRIAL_BYTES = 4 * 1024 * 1024
 /** How long this side goes on receiving on the connection it left, once its new one is in use: the peer may not use that one yet. */
 const RECEIVE_ON_LEFT_MS = 2000
+/**
+ * How long the connection before stays open, unused, once the peer's new one has taken its place. In Node, node-datachannel (0.33.7)
+ * drops a message that has arrived but was not delivered yet when the close of its channel arrives. So the close must not follow the
+ * last message at once (#783). Shorter than `RECEIVE_ON_LEFT_MS`, so that the peer still hears of the close.
+ */
+const KEEP_BEFORE_MS = 1000
 
 // ---------------------------------------------------------------------------
 // Feature detection
@@ -1107,7 +1113,7 @@ export class WebRTCPeerConnection {
     this.#dropCurrent()
     this.#letGo()
     this.#stopReceiving()
-    if (old) this.#end(old)
+    if (old) this.#end(old, KEEP_BEFORE_MS)
 
     const put = conn.#keepState()
     const channels = [conn.#dataChannel, conn.#bulkChannel, conn.#extraChannels]
@@ -2174,14 +2180,25 @@ export class WebRTCPeerConnection {
   }
 
   /** Nothing that comes on it is delivered from here on, so nothing of it can come after what the new connection brings. */
-  #end({ pc, channels }) {
+  #end({ pc, channels }, afterMs = 0) {
     pc.onicecandidate = null; pc.ondatachannel = null; pc.onconnectionstatechange = null
     for (const dc of channels) {
       dc.onopen = null; dc.onmessage = null; dc.onclose = null; dc.onerror = null
-      try { dc.close() } catch (e) { silentCatch('webrtc', 'left-channel', e) }
+    }
+    const close = () => {
+      for (const dc of channels) { try { dc.close() } catch (e) { silentCatch('webrtc', 'left-channel', e) } }
+      return closePeerConnection(pc)
     }
     this.#endLast()
-    this.#endLast = closePeerConnection(pc)
+    const inUse = pc.connectionState === 'connected' && channels.some((dc) => dc.readyState === 'open')
+    if (afterMs === 0 || !inUse) { this.#endLast = close(); return }
+    let end = null
+    const timer = setTimeout(() => { end = close() }, afterMs)
+    this.#endLast = () => {
+      clearTimeout(timer)
+      end ??= close()
+      end()
+    }
   }
 
   /**
