@@ -345,7 +345,10 @@ describe('an admin that is removed', { concurrency: true }, () => {
       await alice.api.grant('erin', 'read')
       await waitFor(() => knows('erin', 'read')(bob), 'bob knows of it')
       await sleep(3000)
-      assert.equal(links.sent.filter(({ to, data }) => to === carol.podId && JSON.stringify(data).includes('erin')).length, 0)
+      // By the record, not by the text: about one in 80 runs has a signature with "erin" in it.
+      const told = links.sent.filter(({ data }) => data.orSet?.elements.some(({ element }) => JSON.parse(element).pubKey === 'erin')).map(({ to }) => to)
+      assert.ok(told.includes(bob.podId))
+      assert.ok(!told.includes(carol.podId))
       assert.equal(knows('erin', 'read')(carol), false)
     })
   }
