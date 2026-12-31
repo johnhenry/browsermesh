@@ -1602,6 +1602,52 @@ describe('WebRTCPeerConnection when both sides offer to renegotiate at once', ()
     }
   })
 
+  it('reconnect() gives null at every moment while an offer of the peer is being answered (#770)', async () => {
+    for (const step of ['setRemoteDescription', 'createAnswer', 'setLocalDescription']) {
+      const { low, high } = await pair()
+      const offer = await restart(low)
+      let go
+      high.pc.gates[step] = new Promise((resolve) => { go = resolve })
+      const answered = high.conn.handleOffer(offer)
+      const turn = () => new Promise((resolve) => { setImmediate(resolve) })
+      await turn()
+      const own = restart(high)
+      await turn()
+      go()
+      assert.equal(await own, null, step)
+      await low.conn.handleAnswer(await answered)
+      assert.deepEqual(high.pc.log, ['remote offer', 'local answer'], step)
+      assert.equal((await restart(high)).type, 'offer', 'afterwards it works again')
+    }
+  })
+
+  it('an offer of the peer that cannot be answered does not keep reconnect() from working', async () => {
+    const { low, high } = await pair()
+    const offer = await restart(low)
+    const apply = high.pc.setRemoteDescription
+    high.pc.setRemoteDescription = async () => { throw new Error('no') }
+    await assert.rejects(high.conn.handleOffer(offer), /no/)
+    high.pc.setRemoteDescription = apply
+    assert.equal((await restart(high)).type, 'offer')
+  })
+
+  it('reconnect() gives null while the first offer is being answered', async () => {
+    const caller = new WebRTCPeerConnection({ localPodId: 'me', remotePodId: 'you' })
+    const conn = new WebRTCPeerConnection({ localPodId: 'me', remotePodId: 'you' })
+    const offer = await caller.createOffer()
+    let go
+    const gate = new Promise((resolve) => { go = resolve })
+    globalThis.RTCPeerConnection = class extends PC { gates = { setRemoteDescription: gate } }
+    try {
+      const answered = conn.handleOffer(offer)
+      await new Promise((resolve) => { setImmediate(resolve) })
+      const own = conn.reconnect({ force: true })
+      go()
+      assert.equal(await own, null)
+      assert.equal((await answered).type, 'answer')
+    } finally { globalThis.RTCPeerConnection = PC }
+  })
+
   it('an earlier release gives way, whichever offer it has', async () => {
     const { low, high } = await pair()
     await restart(high)
