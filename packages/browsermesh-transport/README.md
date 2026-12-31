@@ -262,6 +262,8 @@ The other side closes it 1 s after its last message there.
 A message sent in that moment is still lost:
 
 - if the peers prove nothing (no `identity`);
+- if the side that dialled runs 0.20.0 or older: it does not receive on the old
+  connection at all;
 - if the other side starts to use the new connection more than 2 s after the
   one that dialled;
 - in Node, if the event loop of the receiving side is blocked for more than
