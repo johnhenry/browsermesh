@@ -333,7 +333,7 @@ Off by default. A WebTorrent tracker passes one offer and one answer between two
   at once, and the pause before the next one grows until a connection has worked for 30 s.
 - **Not protected:** that these IP addresses have a topic in common. A member can use up the offers of others, so that they meet
   later or not at all.
-- **Verified:** unit, and real peers with the reference tracker. Never with a public tracker.
+- **Verified:** unit; real peers with the reference tracker; real browser with a test double. Never with a public tracker.
 
 ### The wsh link
 
