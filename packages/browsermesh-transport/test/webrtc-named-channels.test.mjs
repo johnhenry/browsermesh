@@ -98,6 +98,28 @@ describe('named data channels (#115)', () => {
     assert.equal(control.sent.length, 0)
   })
 
+  it('the offerer adopts a remote-opened named channel, and nothing else (#769)', async () => {
+    const c = await offerer()
+    const got = []
+    c.onMessage((d, ch) => got.push([d, ch]))
+    const [control, bulk] = pcs[0].channels
+    const x = new MockDC('mesh-x:telemetry')
+    pcs[0].ondatachannel({ channel: x })
+    assert.deepEqual(c.channels, ['control', 'bulk', 'telemetry'])
+    x.onmessage({ data: JSON.stringify({ a: 1 }) })
+    assert.deepEqual(got, [[{ a: 1 }, 'telemetry']])
+
+    const others = ['mesh', 'mesh-bulk', 'something'].map((label) => new MockDC(label))
+    for (const channel of others) pcs[0].ondatachannel({ channel })
+    c.send('to control')
+    c.send('to bulk', { channel: 'bulk' })
+    c.send('to x', { channel: 'telemetry' })
+    assert.deepEqual([control, bulk, x].map((dc) => dc.sent.length), [1, 1, 1])
+    assert.deepEqual(others.map((dc) => dc.sent.length), [0, 0, 0])
+    for (const dc of others) dc.close()
+    assert.notEqual(c.state, 'closed')
+  })
+
   it('a named channel closing does not tear the connection down; close() closes them all', async () => {
     const c = await offerer()
     const dc = c.openChannel('t')

@@ -223,6 +223,23 @@ for (const older of [false, true]) {
   }
 }
 
+test('either side can open a named channel', async ({ servers, open }) => {
+  const { alice, bob } = await pair(open, servers.a, { identity: true })
+  await alice.evaluate(() => window.bm.rtcOffer())
+  await until(alice, () => window.bm.rtcOpen())
+  await until(bob, () => window.bm.rtcOpen())
+  for (const [from, to, name] of [[alice, bob, 'of-the-offering-side'], [bob, alice, 'of-the-answering-side']]) {
+    await from.evaluate(async (name) => {
+      const { conn } = window.bm.rtc
+      const channel = conn.openChannel(name)
+      if (channel.readyState !== 'open') await new Promise((resolve) => { channel.addEventListener('open', resolve) })
+      conn.send({ n: name }, { channel: name })
+    }, name)
+    await expect.poll(() => to.evaluate(() => window.bm.rtc.inbox.map((m) => m.n))).toContain(name)
+    expect(await to.evaluate(() => window.bm.rtc.conn.channels)).toContain(name)
+  }
+})
+
 for (const without of [[], ['glare']]) {
   test(`the offer of one side overtakes its answer${without.length ? ` (the signalling leaves ${without} out)` : ''}: both can restart afterwards`, async ({ servers, open, browserName }) => {
     test.skip(browserName === 'firefox', 'Firefox often ends a connection that restarts again before the peer has its answer (#663)')

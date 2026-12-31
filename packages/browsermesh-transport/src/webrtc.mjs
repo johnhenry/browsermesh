@@ -690,6 +690,7 @@ export class WebRTCPeerConnection {
     this.#resetBinding('offerer', null, null)
     this.#setupIceHandling()
     this.#setupConnectionStateHandling()
+    this.#listenForChannels(pc, { onlyNamed: true })
 
     this.#dataChannel = pc.createDataChannel(CONTROL_CHANNEL_LABEL, {
       ordered: true,
@@ -967,7 +968,8 @@ export class WebRTCPeerConnection {
     return description
   }
 
-  #listenForChannels(pc) {
+  /** `onlyNamed`: on the side that offered, which has made the control and bulk channels itself. The peer can only add named ones. */
+  #listenForChannels(pc, { onlyNamed = false } = {}) {
     // A fresh offer from a NEW-build peer carries two data channels; one
     // from an OLDER build carries only 'mesh' and this event fires once.
     // Routed by label, not by arrival order -- `ondatachannel` does not
@@ -980,13 +982,15 @@ export class WebRTCPeerConnection {
     pc.ondatachannel = (event) => {
       const chan = event.channel
       if (this.#pc !== pc) return // of a connection before this one
-      if (chan.label === BULK_CHANNEL_LABEL) {
+      if (!onlyNamed && chan.label === BULK_CHANNEL_LABEL) {
         this.#bulkChannel = chan
         this.#setupDataChannel(chan, 'bulk')
       } else if (typeof chan.label === 'string' && chan.label.startsWith(EXTRA_CHANNEL_PREFIX)) {
         const name = chan.label.slice(EXTRA_CHANNEL_PREFIX.length)
         this.#extraChannels.set(name, chan)
         this.#setupDataChannel(chan, 'extra', name)
+      } else if (onlyNamed) {
+        this.#log(`Ignored a data channel of ${this.#remotePodId} with an unknown label`)
       } else {
         this.#dataChannel = chan
         this.#setupDataChannel(chan, 'control')
@@ -1548,8 +1552,13 @@ export class WebRTCPeerConnection {
    * adopts it automatically (listed in `channels`, delivered to `onMessage`
    * callbacks as their second argument).
    *
+   * Either side can open one. If both open the same name at once, both can
+   * send and receive on it, but `closeChannel()` closes only one of the two.
+   *
    * Only open named channels to a peer running a build that has this method;
-   * older builds adopt an unrecognised label as their control channel.
+   * older builds adopt an unrecognised label as their control channel. Up to
+   * 0.21.0, the side that made the offer does not see a channel that the
+   * side that answered has opened.
    *
    * @param {string} name - 1-64 chars of `A-Za-z0-9._-`; not 'control' or 'bulk'
    * @param {{ ordered?: boolean, maxRetransmits?: number, maxPacketLifeTime?: number }} [opts]

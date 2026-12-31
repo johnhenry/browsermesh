@@ -216,6 +216,36 @@ describeIfReal('WebRTC against real peers', () => {
     }
   })
 
+  it('either side can open a named channel, also both the same name at once (#769)', async () => {
+    const both = pair()
+    const { alice, bob } = both
+    try {
+      await connect(both)
+      const got = { alice: [], bob: [] }
+      alice.onMessage((message, channel) => got.alice.push([message, channel]))
+      bob.onMessage((message, channel) => got.bob.push([message, channel]))
+      const isOpen = (dc) => () => dc.readyState === 'open'
+      await waitFor(isOpen(alice.openChannel('from-alice')), 10_000, "alice's channel")
+      await waitFor(isOpen(bob.openChannel('from-bob')), 10_000, "bob's channel")
+      alice.send({ n: 1 }, { channel: 'from-alice' })
+      bob.send({ n: 2 }, { channel: 'from-bob' })
+      await waitFor(() => got.alice.length === 1 && got.bob.length === 1, 10_000, 'a message on each')
+      assert.deepEqual(got, { alice: [[{ n: 2 }, 'from-bob']], bob: [[{ n: 1 }, 'from-alice']] })
+      // And back on the channel that the other side has opened.
+      alice.send({ n: 3 }, { channel: 'from-bob' })
+      await waitFor(() => got.bob.length === 2, 10_000, 'the way back')
+
+      const [a, b] = [alice.openChannel('same'), bob.openChannel('same')]
+      await waitFor(() => isOpen(a)() && isOpen(b)(), 10_000, 'both channels')
+      await new Promise((resolve) => { setTimeout(resolve, 200) })
+      alice.send({ n: 4 }, { channel: 'same' })
+      bob.send({ n: 5 }, { channel: 'same' })
+      await waitFor(() => got.alice.length === 2 && got.bob.length === 3, 10_000, 'a message each way')
+      assert.deepEqual([got.alice[1], got.bob[2]], [[{ n: 5 }, 'same'], [{ n: 4 }, 'same']])
+      assert.deepEqual([alice.isOpen, bob.isOpen], [true, true])
+    } finally { alice.close(); bob.close() }
+  })
+
   for (const binding of [true, false]) {
     it(`many offers of a stranger who does not hang up do not leave connections behind, ${binding ? 'with' : 'without'} binding`, async () => {
       const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
