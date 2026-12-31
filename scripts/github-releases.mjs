@@ -86,7 +86,7 @@ export function request(url, { fetch = globalThis.fetch, wait, tries, log, ...in
  * @returns {Promise<{ published: boolean, commit?: string, problem?: string }>}
  */
 export async function releasedFrom({ name, version, dir }, { repository, registry = 'https://registry.npmjs.org', versionAt, ...more }) {
-  const id = `${name}@${version}`, path = name.replace('/', '%2f')
+  const id = `${name}@${version}`, path = name.replaceAll('/', '%2f')
   const get = async (url) => {
     const { status, body } = await request(`${registry}${url}`, more)
     if (status === 404) return null
@@ -105,7 +105,7 @@ export async function releasedFrom({ name, version, dir }, { repository, registr
     const { externalParameters: { workflow }, resolvedDependencies } = predicate.buildDefinition
     const home = `https://github.com/${repository}`
     const digest = Buffer.from(manifest.dist.integrity.replace(/^sha512-/, ''), 'base64').toString('hex')
-    if (subject.length !== 1 || subject[0].name !== `pkg:npm/${name.replace('@', '%40')}@${version}` || subject[0].digest.sha512 !== digest) return unknown('its provenance is of another package file')
+    if (subject.length !== 1 || subject[0].name !== `pkg:npm/${name.replaceAll('@', '%40')}@${version}` || subject[0].digest.sha512 !== digest) return unknown('its provenance is of another package file')
     if (workflow.repository !== home || workflow.path !== '.github/workflows/release.yml' || workflow.ref !== 'refs/heads/main') return unknown('it was not published by the Release workflow on main')
     const [source, ...others] = resolvedDependencies
     const commit = source.digest.gitCommit

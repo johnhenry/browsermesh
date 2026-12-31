@@ -17,7 +17,7 @@ const COMMIT = 'c'.repeat(40)
 /** What npm has for a version that the Release workflow published from `commit`. */
 function onNpm(name, version, commit, { statement = () => {}, manifest = {} } = {}) {
   const said = {
-    subject: [{ name: `pkg:npm/${name.replace('@', '%40')}@${version}`, digest: { sha512: 'abcd' } }],
+    subject: [{ name: `pkg:npm/${name.replaceAll('@', '%40')}@${version}`, digest: { sha512: 'abcd' } }],
     predicate: { buildDefinition: {
       externalParameters: { workflow: { ref: 'refs/heads/main', repository: 'https://github.com/o/r', path: '.github/workflows/release.yml' } },
       resolvedDependencies: [{ uri: 'git+https://github.com/o/r@refs/heads/main', digest: { gitCommit: commit } }],
