@@ -32,10 +32,11 @@ a publish.
 
 4. **Tags and Releases are by-products.** For each package it publishes, the
    script prints a `New tag:  <name>@<version>` line and creates the local tag;
-   `changesets/action` (`createGithubReleases: true`) pushes the tags and
-   creates one GitHub Release per package, for example
-   `@johnhenry/browsermesh-pod@0.1.0`. A package that was skipped or failed
-   emits no tag line. Older `v<version>` tags predate this and are historical.
+   `scripts/github-releases.mjs` pushes the tags and creates one GitHub Release
+   per package, for example `@johnhenry/browsermesh-pod@0.1.0`. It tries again
+   when GitHub's API fails. If a page is still missing, run the Release job
+   again: it publishes nothing twice and makes only what is missing. A package
+   that was skipped or failed emits no tag line. Older `v<version>` tags predate this and are historical.
 
 5. **Verify against the registry, not against the tree:**
 

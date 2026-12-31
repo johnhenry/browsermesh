@@ -4,8 +4,9 @@ name: Release
 # On every push to main, changesets/action either opens/updates the
 # "Version Packages" PR (when changesets are pending) or, when that PR has just
 # been merged, runs scripts/staggered-publish.sh. Versions already on the
-# registry are skipped, so re-runs are safe. The action creates a git tag and a
-# GitHub Release per published package; nobody creates those by hand.
+# registry are skipped, so re-runs are safe. scripts/github-releases.mjs then
+# pushes a git tag and makes a GitHub Release per published package; a re-run
+# makes those that are missing. Nobody creates them by hand.
 on:
   push:
     branches: [main]
@@ -53,15 +54,23 @@ jobs:
           publish: ./scripts/staggered-publish.sh
           title: 'chore: version packages'
           commit: 'chore: version packages'
-          createGithubReleases: true
+          # All at once and one try each: see scripts/github-releases.mjs.
+          createGithubReleases: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           DELAY_BETWEEN_PACKAGES: '2'
           DELAY_BETWEEN_BATCHES: '5'
 
+      # Also when a package failed to publish: the others need their page.
+      - name: Tags and GitHub Releases
+        if: ${{ !cancelled() && steps.changesets.outputs.hasChangesets == 'false' }}
+        run: node scripts/github-releases.mjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Verify published versions are on the registry
-        if: steps.changesets.outputs.published == 'true'
+        if: ${{ !cancelled() && steps.changesets.outputs.published == 'true' }}
         uses: johnhenry/workflows/.github/actions/verify-published@v1
         with:
           from-workspaces: true

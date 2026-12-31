@@ -56,10 +56,10 @@ publish_package() {
     if output=$(npm publish --workspace="$pkg" --access public $PROVENANCE 2>&1); then
       echo "$output"
       echo -e "  ${GREEN}Published successfully${NC}"
-      # By-product for changesets/action: it parses "New tag:" lines from this
-      # script's output and pushes the tags (so they must exist locally) to create
-      # one git tag + GitHub Release per newly published package. Skipped and
-      # failed packages emit nothing, so re-runs never re-tag.
+      # changesets/action parses "New tag:" lines from this script's output to
+      # know what was published. scripts/github-releases.mjs pushes the tag that
+      # is made here and creates the GitHub Release. Skipped and failed packages
+      # emit nothing, so re-runs never re-tag.
       local version
       version=$(npm pkg get version --workspace="$pkg" --json | node -p 'Object.values(JSON.parse(require("fs").readFileSync(0,"utf8")))[0]')
       git tag "$pkg@$version" 2>/dev/null || true
