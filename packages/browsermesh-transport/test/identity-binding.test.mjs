@@ -1189,3 +1189,140 @@ describe('identity binding: a connection that changes', () => {
     p.a.close()
   })
 })
+
+describe('an open offer: made before it is known who answers (#506)', () => {
+  const swarm = async (bOpts = {}) => {
+    const [ida, idb, idc] = [await PodIdentity.generate(), await PodIdentity.generate(), await PodIdentity.generate()]
+    const a = new WebRTCPeerConnection({ localPodId: ida.podId, openOffer: true, iceServers: [], identity: ida })
+    const answerer = (id, opts = {}) => new WebRTCPeerConnection({ localPodId: id.podId, remotePodId: ida.podId, iceServers: [], identity: id, ...opts })
+    return { a, b: answerer(idb, bOpts), answerer, ida, idb, idc }
+  }
+  const settled = async (check) => { for (const end = Date.now() + 5000; !check() && Date.now() < end;) await new Promise((r) => setImmediate(r)) }
+
+  it('the answer says who the peer is, who then proves it on the connection', async () => {
+    const { a, b, ida, idb } = await swarm()
+    assert.equal(a.remotePodId, null)
+    const offer = await a.createOffer()
+    assert.deepEqual(Object.keys(offer).sort(), ['sdp', 'type'], 'no signature: it would name the peer')
+    const got = []
+    b.onMessage((m) => got.push(m))
+    await a.handleAnswer(await b.handleOffer(offer), { from: idb.podId })
+    assert.equal(a.remotePodId, idb.podId)
+    assert.throws(() => a.send({ early: true }), /not verified/)
+    await settled(() => a.isOpen && b.isOpen)
+    assert.deepEqual([a.bound, b.bound, a.descriptionVerified, b.remotePodId], [true, true, true, ida.podId])
+    a.send({ hello: 'b' })
+    await settled(() => got.length > 0)
+    assert.deepEqual(got, [{ hello: 'b' }])
+    assert.ok((await a.createOffer()).auth, 'the next offer names the peer')
+    a.close(); b.close()
+  })
+
+  it('whoever answers under the pod id of somebody else does not get through', async () => {
+    for (const signed of [true, false]) {
+      const { a, b, answerer, idb, idc } = await swarm()
+      const offer = await a.createOffer()
+      const c = answerer(idc)
+      const answer = await c.handleOffer(offer)
+      if (signed) {
+        await assert.rejects(a.handleAnswer(answer, { from: idb.podId }), /refused/)
+        assert.equal(a.remotePodId, null, 'and the offer stays open')
+        await a.handleAnswer(await b.handleOffer(offer), { from: idb.podId })
+        await settled(() => a.isOpen)
+        assert.deepEqual([a.isOpen, a.remotePodId], [true, idb.podId])
+      } else {
+        await a.handleAnswer({ type: answer.type, sdp: answer.sdp }, { from: idb.podId }).catch(() => {})
+        await settled(() => a.state === 'closed')
+        assert.deepEqual([a.state, a.bound], ['closed', false])
+        assert.match(a.bindingFailure, /wrong-pod-id|bad-signature/)
+      }
+      a.close(); b.close(); c.close()
+    }
+  })
+
+  it('it is set once: an answer that names nobody, this pod, or another pod later is refused', async () => {
+    const { a, b, ida, idb, idc } = await swarm()
+    const answer = await b.handleOffer(await a.createOffer())
+    for (const options of [undefined, {}, { from: '' }, { from: 7 }]) await assert.rejects(a.handleAnswer(answer, options), /names nobody/)
+    await assert.rejects(a.handleAnswer(answer, { from: ida.podId }), /from this pod/)
+    const first = a.handleAnswer(answer, { from: idb.podId })
+    await assert.rejects(a.handleAnswer(answer, { from: idc.podId }), /another pod/)
+    await first
+    await assert.rejects(a.handleAnswer(answer, { from: idc.podId }), /another pod/)
+    assert.equal(a.remotePodId, idb.podId)
+    a.close(); b.close()
+  })
+
+  it('a connection that knows its peer refuses an answer that says it is from another pod', async () => {
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const a = new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+    const b = new WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+    const answer = await b.handleOffer(await a.createOffer())
+    await assert.rejects(a.handleAnswer(answer, { from: 'somebody' }), /another pod/)
+    await a.handleAnswer(answer, { from: idb.podId })
+    await settled(() => a.isOpen)
+    assert.equal(a.isOpen, true)
+    a.close(); b.close()
+  })
+
+  it('it cannot answer, needs the option, and is refused by a peer that wants every description signed', async () => {
+    const { a, b, ida } = await swarm({ requireSignedDescription: true })
+    await assert.rejects(a.handleOffer({ type: 'offer', sdp: sdpFor('sha-256 AA') }), /can only offer/)
+    await assert.rejects(b.handleOffer(await a.createOffer()), /unsigned/)
+    assert.throws(() => new WebRTCPeerConnection({ localPodId: ida.podId }), /remotePodId is required/)
+    assert.throws(() => new WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: 'b', openOffer: true }), /leave remotePodId out/)
+    a.close(); b.close()
+  })
+})
+
+describe('gatherCandidates() (#506)', () => {
+  const start = async () => {
+    const conn = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b', iceServers: [] })
+    await assert.rejects(conn.gatherCandidates(), /createOffer/)
+    const { RTCPeerConnection } = globalThis
+    let pc
+    globalThis.RTCPeerConnection = class extends RTCPeerConnection { constructor(...args) { super(...args); pc = this } }
+    try { await conn.createOffer() } finally { globalThis.RTCPeerConnection = RTCPeerConnection }
+    const gathering = (state) => { pc.iceGatheringState = state; pc.onicegatheringstatechange() }
+    return { conn, pc, gathering, found: (n) => pc.onicecandidate({ candidate: { candidate: `candidate:${n}`, sdpMid: '0' } }) }
+  }
+  const candidate = (n) => ({ candidate: `candidate:${n}`, sdpMid: '0', sdpMLineIndex: null })
+
+  it('waits for all of them, also for those that came before the call, and after an ICE restart for the new ones', async () => {
+    const { conn, pc, gathering, found } = await start()
+    gathering('gathering')
+    found(1)
+    const all = conn.gatherCandidates()
+    found(2)
+    pc.onicecandidate({ candidate: { candidate: '' } })
+    gathering('complete')
+    assert.deepEqual(await all, { candidates: [candidate(1), candidate(2)], complete: true })
+    assert.deepEqual(await conn.gatherCandidates(), { candidates: [candidate(1), candidate(2)], complete: true })
+    gathering('gathering')
+    found(3)
+    pc.onicecandidate({ candidate: null })
+    assert.deepEqual(await conn.gatherCandidates(), { candidates: [candidate(3)], complete: true })
+    conn.close()
+  })
+
+  it('waits for the candidates that the local description has, when the state says `complete` before their events come', async () => {
+    const { conn, pc, gathering, found } = await start()
+    pc.localDescription = { sdp: 'v=0\r\na=candidate:1\r\na=candidate:2\r\n' }
+    gathering('complete')
+    const all = conn.gatherCandidates()
+    found(1)
+    assert.equal(await Promise.race([all, new Promise((r) => setTimeout(r, 10, 'waits'))]), 'waits')
+    found(2)
+    assert.deepEqual(await all, { candidates: [candidate(1), candidate(2)], complete: true })
+    conn.close()
+  })
+
+  it('gives those that are known when the time is over, and rejects when the connection is closed', async () => {
+    const { conn, found } = await start()
+    found(1)
+    assert.deepEqual(await conn.gatherCandidates({ timeoutMs: 20 }), { candidates: [candidate(1)], complete: false })
+    const waits = conn.gatherCandidates()
+    conn.close()
+    await assert.rejects(waits, /closed/i)
+  })
+})

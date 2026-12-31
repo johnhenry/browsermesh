@@ -1,7 +1,8 @@
 # Tracker rendezvous: two pods meet through a WebTorrent tracker
 
-Status: **Proposed** (nothing in `src/` yet). For [#506](https://github.com/johnhenry/browsermesh/issues/506); waiting for the
-owner's approval of this page before any implementation. Written 2026-12-23 against `main` (`@johnhenry/browsermesh-apps`
+Status: **Partly built**, approved, off by default. For [#506](https://github.com/johnhenry/browsermesh/issues/506). Done: step 1
+of section 9, the open offer and `gatherCandidates()` in `browsermesh-transport`. Nothing uses them yet, and there is no
+`rendezvous` option. Written 2026-12-23 against `main` (`@johnhenry/browsermesh-apps`
 0.30.4, `@johnhenry/browsermesh-transport` 0.13.4) and `bittorrent-tracker` 11.2.3, the reference tracker, which is in the
 development tree through the devDependency `webtorrent`.
 
@@ -152,6 +153,9 @@ Public trackers apply their own limits (members per address in a swarm, announce
 was measured for this note; rule 5 is the behaviour that respects them without knowing them.
 
 ## 5. Open point: the offerer does not know who will answer
+
+Decided and built: option A below. An open offer is not signed, since a signature would have to name the peer. So a peer with
+`requireSignedDescription` refuses it; the proof on the connection is what counts. The text below is from before.
 
 Checked in `packages/browsermesh-transport/src/webrtc.mjs`: `WebRTCPeerConnection` takes `remotePodId` in its constructor
 and it cannot be changed; a signed offer names it (`signDescription({ kind, peerPodId: remotePodId, ... })`); and the

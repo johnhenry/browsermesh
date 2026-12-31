@@ -251,6 +251,35 @@ description.
   complete, so the most that follows is an answer to a connection that cannot
   come up.
 
+### An offer to a peer that is not known yet
+
+Some signalling picks the peer for you, for example a tracker: you learn who
+answered only from the answer. For that there is the open offer:
+
+```js
+const conn = new WebRTCPeerConnection({ localPodId, identity, openOffer: true }) // no remotePodId
+const description = await conn.createOffer()
+const { candidates } = await conn.gatherCandidates()
+// ... send { from: localPodId, description, candidates }, and get the same from whoever answers
+await conn.handleAnswer(answer.description, { from: answer.from })
+for (const candidate of answer.candidates) conn.addIceCandidate(candidate)
+```
+
+- `remotePodId` is `null` until an answer is applied, and stays the same after
+  that. An answer that is refused leaves the offer open for another one.
+- **`from` is only a claim.** Anybody who sees the offer can answer it under
+  any pod id. With an `identity` the peer has to prove that pod id on the
+  connection, as always. Without one, you do not know who it is.
+- The offer carries no `auth`, since that names the addressee. A peer with
+  `requireSignedDescription: true` refuses it. The answer is signed as usual.
+- The answering side needs nothing special: it reads who offers from the
+  message, and gives that as its `remotePodId`.
+
+`gatherCandidates({ timeoutMs = 5000 })` works on every connection, and is for
+signalling that takes one message each way. It waits until all ICE candidates
+are known and returns `{ candidates, complete }`. After `timeoutMs` you get
+those that are known by then, with `complete: false`.
+
 ### The certificate in use
 
 With `identity`, once the control channel is open the connection also compares
