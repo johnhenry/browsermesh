@@ -137,12 +137,19 @@ send what it gives. An offer that has waited for more than 5 s then still counts
 Both sides also need each other's new ICE candidates. When a restart cannot reach the peer, Firefox ends the connection after about 5 s
 although the old path still works (seen in 159); Chromium goes on with the old path.
 
+### A new connection that never opens
+
+Rarely, two sides do not connect although all was passed on correctly, so give a dial a time limit and dial again after it. Seen with
+plain `RTCPeerConnection`s, without this package, in Playwright's WebKit on Linux: 177 of 92,629, with twelve pairs connecting at a time.
+Chromium and Firefox had none. Whether Safari does it was not checked.
+
 ### The last message before a close
 
 If the last messages before `close()` matter, wait for the other side's answer to them before you close. A peer that runs in Node with
-`node-datachannel` loses messages that are still waiting when the close of the channel arrives, which happens when its event loop is busy
-(measured with 0.33.7: a message sent 100 ms before the close, to a receiver that was busy for 300 ms, never arrived). A pause before
-`close()` is not enough, as the receiver can be busy for longer.
+`node-datachannel` loses messages that are still waiting when the close of the channel arrives. That happens when its event loop is busy
+(measured with 0.33.7: a message sent 100 ms before the close, to a receiver that was busy for 300 ms, never arrived), but also when it is
+not: with `close()` right after `send()`, the last message was lost in 20 of 300 tries, with 5 ms between them in none of 300. If you
+cannot wait for an answer, a pause before `close()` makes the loss rarer, but it is not enough when the receiver is busy for longer.
 
 The sending side loses messages too, in browsers as well: what has not left within the 3 s after `close()` is lost. Most of a large send
 right before `close()` arrives in Chromium; up to 0.15.0 only the first messages did (measured: 1 to 5 of 128). Do not
@@ -255,6 +262,8 @@ The other side closes it 1 s after its last message there.
 A message sent in that moment is still lost:
 
 - if the peers prove nothing (no `identity`);
+- if the side that dialled runs 0.20.0 or older: it does not receive on the old
+  connection at all;
 - if the other side starts to use the new connection more than 2 s after the
   one that dialled;
 - in Node, if the event loop of the receiving side is blocked for more than
