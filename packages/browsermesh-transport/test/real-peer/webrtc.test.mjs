@@ -212,6 +212,44 @@ describeIfReal('WebRTC against real peers', () => {
     }
   })
 
+  it('what a peer sends without a pause while the other one dials again arrives, each message once', async () => {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const make = (me, other) => new webrtc.WebRTCPeerConnection({ localPodId: me.podId, remotePodId: other.podId, iceServers: [], identity: me })
+    const [alice, bob] = [make(ida, idb), make(idb, ida)]
+    alice.onIceCandidate((c) => { bob.addIceCandidate(c) })
+    bob.onIceCandidate((c) => { alice.addIceCandidate(c) })
+    const dial = async () => alice.handleAnswer(await bob.handleOffer(await alice.createOffer()))
+    const [got, sent] = [[], []]
+    const text = 'x'.repeat(20_000)
+    alice.onMessage(({ n }) => got.push(n))
+    let replaced = 0
+    bob.onReplaced(() => { replaced += 1 })
+    let timer
+    try {
+      await dial()
+      await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'the first connection to open')
+      let n = 0
+      timer = setInterval(() => {
+        try { bob.send({ n, text }) } catch { return } // refused: whoever sends knows
+        sent.push(n++)
+      }, 1)
+      for (let round = 1; round <= 3; round += 1) {
+        await dial()
+        await waitFor(() => alice.isOpen && replaced === round, 15_000, 'the new connection to take over')
+        const before = sent.length
+        await waitFor(() => sent.length > before + 20, 10_000, 'more to be sent')
+      }
+      clearInterval(timer)
+      await waitFor(() => got.length >= sent.length, 10_000, `${sent.length} messages`).catch(() => {})
+      const missing = sent.filter((m) => !got.includes(m))
+      assert.deepEqual([missing, got.length], [[], sent.length])
+    } finally {
+      clearInterval(timer)
+      alice.close(); bob.close()
+    }
+  })
+
   it('moves real bytes in both directions and counts them', async () => {
     const peers = pair()
     try {

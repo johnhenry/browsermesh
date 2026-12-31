@@ -35,6 +35,8 @@ const TRIAL_MS = 30_000
 /** What may come on it until then. Past either limit it is given up. */
 const MAX_HELD_TRIAL = 1000
 const MAX_HELD_TRIAL_BYTES = 4 * 1024 * 1024
+/** How long this side goes on receiving on the connection it left, once its new one is in use: the peer may not use that one yet. */
+const RECEIVE_ON_LEFT_MS = 2000
 
 // ---------------------------------------------------------------------------
 // Feature detection
@@ -349,6 +351,14 @@ export class WebRTCPeerConnection {
    * @type {{ pc: RTCPeerConnection, open: boolean, usable: boolean, proven: boolean, quiet: any, channels: RTCDataChannel[], restore: () => void }|null}
    */
   #left = null
+
+  /**
+   * The connection that was `#left`, once the new one is in use. The peer sends on it until it has checked the proof of this side, so
+   * what comes on it is delivered until the peer closes it, or for `RECEIVE_ON_LEFT_MS`. Only if the peer had proven its identity on
+   * both. Nothing is sent on it, this side cannot go back to it, and nobody hears of its end.
+   * @type {{ pc: RTCPeerConnection, channels: RTCDataChannel[], timer: any }|null}
+   */
+  #receiving = null
 
   /**
    * The connection that a fresh offer asks for while an open one is there. Anybody who can write to the signalling may have made that
@@ -1066,8 +1076,17 @@ export class WebRTCPeerConnection {
     if (this.#trial !== trial || this.#pc !== before || conn.#pc !== pc) return
     this.#trial = null
     clearTimeout(trial.timer)
+    // What was sent on the one before has to arrive, so that one is not cut off.
+    const old = conn.#bound && before ? { pc: before, channels: [this.#dataChannel, this.#bulkChannel, ...this.#extraChannels.values()].filter(Boolean) } : null
+    if (old) {
+      this.#pc = this.#dataChannel = this.#bulkChannel = null
+      this.#extraChannels.clear()
+      for (const stop of this.#steps) stop()
+    }
     this.#dropCurrent()
     this.#letGo()
+    this.#stopReceiving()
+    if (old) this.#end(old)
 
     const put = conn.#keepState()
     const channels = [conn.#dataChannel, conn.#bulkChannel, conn.#extraChannels]
@@ -2007,6 +2026,7 @@ export class WebRTCPeerConnection {
     this.#extraChannels.clear()
     this.#pc = null
     for (const stop of this.#steps) stop()
+    this.#stopReceiving()
     if (this.#left?.open) { this.#end(left); return }
     this.#letGo()
     this.#left = left
@@ -2070,6 +2090,31 @@ export class WebRTCPeerConnection {
     this.#end(left)
   }
 
+  /** The new connection is in use: the one that was left goes, or only receives for a moment, see `#receiving`. */
+  #retireLeft() {
+    const left = this.#left
+    if (!left?.open || !left.proven || !this.#identity || !this.#bound) { this.#letGo(); return }
+    this.#left = null
+    clearTimeout(left.quiet)
+    this.#stopReceiving()
+    const { pc, channels } = left
+    const timer = setTimeout(() => this.#stopReceiving(), RECEIVE_ON_LEFT_MS)
+    timer.unref?.()
+    this.#receiving = { pc, channels, timer }
+    pc.onicecandidate = null; pc.ondatachannel = null
+    pc.onconnectionstatechange = () => { if (['closed', 'failed'].includes(pc.connectionState)) this.#stopReceiving() }
+  }
+
+  /** @param {boolean} [closedByPeer] - It waits for nothing, so the connection goes at once. */
+  #stopReceiving(closedByPeer = false) {
+    const old = this.#receiving
+    if (!old) return
+    this.#receiving = null
+    clearTimeout(old.timer)
+    this.#end(old)
+    if (closedByPeer) this.#endLast()
+  }
+
   /** Nothing that comes on it is delivered from here on, so nothing of it can come after what the new connection brings. */
   #end({ pc, channels }) {
     pc.onicecandidate = null; pc.ondatachannel = null; pc.onconnectionstatechange = null
@@ -2109,11 +2154,14 @@ export class WebRTCPeerConnection {
 
   #setState(next, keepTrial = false) {
     if (this.#state === next) return
-    if (next === 'closed') this.#clearDisconnectedGrace()
+    if (next === 'closed') {
+      this.#clearDisconnectedGrace()
+      this.#stopReceiving()
+    }
     this.#state = next
     if (next === 'connected') {
       if (!keepTrial) this.#endTrial() // an own attempt has connected before it
-      this.#letGo()
+      this.#retireLeft()
     }
     for (const cb of this.#stateChangeCbs) {
       try { cb(next) } catch (e) { silentCatch('webrtc', 'swallow', e) }
@@ -2340,7 +2388,7 @@ export class WebRTCPeerConnection {
     dc.onmessage = (event) => {
       // With an identity, a frame counts for the connection it came on: one that was left counts if it was proven.
       const left = this.#pc !== pc
-      if (left && this.#identity && !(this.#left?.pc === pc && this.#left.proven)) return
+      if (left && this.#identity && !(this.#left?.pc === pc && this.#left.proven) && this.#receiving?.pc !== pc) return
       const rawLen = event.data?.length || 0
       this.#stats.bytesReceived += rawLen
       this.#stats.messagesIn += 1
@@ -2365,6 +2413,10 @@ export class WebRTCPeerConnection {
       this.#fireMessage(parsed, name, rawLen)
     }
     dc.onclose = () => {
+      if (this.#receiving?.pc === pc) {
+        if (kind === 'control') this.#stopReceiving(true)
+        return
+      }
       if (this.#left?.pc === pc) {
         if (kind === 'control') {
           this.#letGo(pc)
@@ -2391,7 +2443,7 @@ export class WebRTCPeerConnection {
       if (this.#dataChannel === dc && this.#state !== 'closed' && !this.#goOnWithTrial()) this.#close(false) // not that of a connection before this one
     }
     dc.onerror = (event) => {
-      if (this.#left?.pc === pc) return // the peer has closed it: that says nothing about the connection there is now
+      if (this.#left?.pc === pc || this.#receiving?.pc === pc) return // the peer has closed it: that says nothing about the connection there is now
       if (kind === 'control' && this.#dataChannel === dc && this.#goOnWithTrial()) return
       this.#fireError(event?.error || new Error(`DataChannel (${kind}) error`))
       if (kind === 'extra') {

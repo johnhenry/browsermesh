@@ -344,6 +344,109 @@ describe('a peer that starts over, on a connection that is open here', () => {
     assert.deepEqual([again.state, b.state, b.closes], ['closed', 'closed', 1])
   })
 
+  /**
+   * `a` has dialled again and uses the new connection. `b` does not yet, as the proof of `a` is kept back until `prove()`.
+   * `old`: the connection before, of `a` and of `b`.
+   */
+  async function inBetween(opts) {
+    const { a, b, ...rest } = await connected('signed', opts)
+    const old = pcs.slice(-2)
+    const sentOnOld = []
+    for (const c of old[0].channels) { const send = c.send.bind(c); c.send = (data) => { sentOnOld.push(data); send(data) } }
+    let replaced = 0
+    b.onReplaced(() => { replaced += 1 })
+    a.states.length = 0
+    const { createDataChannel } = PC.prototype
+    const kept = []
+    let proving = false
+    let offer
+    PC.prototype.createDataChannel = function (label) {
+      const c = createDataChannel.call(this, label)
+      const send = c.send
+      c.send = (data) => { if (proving) send.call(c, data); else kept.push(() => send.call(c, data)) } // the proof is the first
+      return c
+    }
+    try { offer = await a.createOffer() } finally { PC.prototype.createDataChannel = createDataChannel }
+    await a.handleAnswer(await b.handleOffer(offer))
+    await until(() => a.isOpen && a.bound && kept.length > 0, 'open for a')
+    await turns()
+    assert.equal(replaced, 0)
+    const prove = async () => { proving = true; for (const go of kept) go(); await until(() => replaced === 1, 'taken over'); await turns() }
+    return { a, b, old, sentOnOld, prove, ...rest }
+  }
+
+  it('what the peer sends before it uses the new connection arrives, on a connection that only receives', async () => {
+    const { a, b, old, sentOnOld, prove } = await inBetween()
+    b.send({ sent: 'in between' })
+    a.send({ sent: 'on the new one' })
+    await turns()
+    assert.deepEqual([a.got, b.got], [[{ sent: 'in between' }], []])
+    b.send({ sent: 'at the last moment' })
+    await prove()
+    assert.deepEqual([a.got, b.got], [[{ sent: 'in between' }, { sent: 'at the last moment' }], [{ sent: 'on the new one' }]])
+    assert.deepEqual(old.map((pc) => pc.connectionState), ['closed', 'closed'])
+    assert.deepEqual(sentOnOld, [])
+    assert.deepEqual([a.states, a.closes, a.errors, b.closes, b.errors], [['connecting', 'connected'], 0, [], 0, []])
+    await carries(a, b)
+    a.close(); b.close()
+  })
+
+  it('it receives for 2 s at most', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    const { a, b, old } = await inBetween()
+    mock.timers.tick(1900)
+    b.send({ n: 1 })
+    await turns()
+    assert.deepEqual([a.got, old[0].connectionState], [[{ n: 1 }], 'connected'])
+    mock.timers.tick(100)
+    assert.equal(old[0].connectionState, 'closed')
+    await turns()
+    assert.deepEqual([a.isOpen, a.closes, a.errors], [true, 0, []])
+    a.close(); b.close()
+  })
+
+  it('it ends with close(), and with a third dial', async () => {
+    for (const how of ['close', 'dial']) {
+      const { a, b, old } = await inBetween()
+      const second = pcs.slice(-2).find((pc) => pc.localDescription.type === 'offer')
+      if (how === 'close') a.close()
+      else await a.createOffer()
+      assert.equal(old[0].connectionState, 'closed')
+      if (how === 'dial') a.close()
+      assert.equal(second.connectionState, 'closed')
+      b.close()
+    }
+  })
+
+  it('it ends when the page goes away', async () => {
+    const before = globalThis.addEventListener
+    const page = new EventTarget()
+    globalThis.addEventListener = page.addEventListener.bind(page)
+    try {
+      const { a, b, old } = await inBetween()
+      const second = pcs.slice(-2).find((pc) => pc.localDescription.type === 'offer')
+      page.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: false }))
+      assert.deepEqual([old[0].connectionState, second.connectionState], ['closed', 'closed'])
+      a.close(); b.close()
+    } finally {
+      if (before) globalThis.addEventListener = before
+      else delete globalThis.addEventListener
+    }
+  })
+
+  for (const mode of ['unproven', 'off']) {
+    it(`${mode}: nothing is received on the connection before once the new one is in use`, async () => {
+      const { a, b, link } = await connected(mode)
+      const [old] = pcs.slice(-2)
+      let then
+      a.onStateChange((s) => { if (s === 'connected') setImmediate(() => { then ??= old.connectionState }) })
+      await link(a)
+      await until(() => then, 'connected')
+      assert.equal(then, 'closed')
+      a.close(); b.close()
+    })
+  }
+
   it('of two fresh offers the later one counts, and the open connection stays', async () => {
     const { a, b, makeA, link } = await connected('older')
     const first = b.handleOffer((await stranger()).offer)
