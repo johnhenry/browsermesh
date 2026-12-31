@@ -313,6 +313,73 @@ describe('a peer that starts over on a connection this side still holds', () => 
     assert.deepEqual(b.incoming.at(-1).info, { restarted: true })
   })
 
+  // From browsermesh-transport 0.19.0 on, the open connection goes on until that of a fresh offer may take its place.
+  const beside = (conn) => {
+    const cbs = []
+    conn.replacing = null
+    conn.onReplaced = (cb) => cbs.push(cb)
+    conn.handleOffer = async (offer) => {
+      let settle
+      conn.replacing = new Promise((resolve) => { settle = resolve })
+      conn.end = (taken) => {
+        conn.replacing = null
+        if (taken) for (const cb of cbs) cb()
+        settle(taken)
+      }
+      return { type: 'answer', sdp: `answer:${offer.sdp}` }
+    }
+  }
+
+  it('an offer whose connection comes to nothing is no restart, and holds nothing back', async () => {
+    const w = world()
+    w.add('aaa')
+    const b = w.add('bbb')
+    const conn = await b.meshManager.connectToPeer('aaa')
+    beside(conn)
+    const later = conn.handleOffer
+    conn.handleOffer = async (offer) => ({ type: 'answer', sdp: `answer:${offer.sdp}` })
+    const first = b.handlers.offer[0]('aaa', { type: 'offer', sdp: 'offer:aaa:1' }, 'default')
+    await settle()
+    conn.setOpen()
+    await guard(first, 'the first offer')
+    const got = []
+    b.incoming[0].adapter.onMessage((m) => got.push(m))
+    conn.handleOffer = later
+    const answering = b.handlers.offer[0]('aaa', { type: 'offer', sdp: 'offer:somebody:1' }, 'default')
+    await settle()
+    conn.deliver('on the open one')
+    assert.deepEqual(got, ['on the open one'])
+    assert.equal(b.incoming.length, 1)
+    conn.end(false)
+    await guard(answering, 'the offer of somebody else')
+    conn.deliver('and after it')
+    assert.deepEqual([got, b.incoming.length, conn.isOpen], [['on the open one', 'and after it'], 1, true])
+  })
+
+  it('one that takes the place of the open one is a restart, and the node hears of that before it hears the new life', async () => {
+    const w = world()
+    w.add('aaa')
+    const b = w.add('bbb')
+    const conn = await b.meshManager.connectToPeer('aaa')
+    beside(conn)
+    const later = conn.handleOffer
+    conn.handleOffer = async (offer) => ({ type: 'answer', sdp: `answer:${offer.sdp}` })
+    const first = b.handlers.offer[0]('aaa', { type: 'offer', sdp: 'offer:aaa:1' }, 'default')
+    await settle()
+    conn.setOpen()
+    await guard(first, 'the first offer')
+    b.incoming[0].adapter.onMessage((m) => b.order.push(m))
+    b.order.length = 0
+    conn.handleOffer = later
+    const answering = b.handlers.offer[0]('aaa', { type: 'offer', sdp: 'offer:aaa:2' }, 'default')
+    await settle()
+    conn.deliver('old life')
+    conn.end(true)
+    conn.deliver('new life')
+    await guard(answering, 'the second offer')
+    assert.deepEqual(b.order, ['old life', 'handed-out (restarted)', 'new life'])
+  })
+
   it('a connection that was closed is not a restart: the peer\'s next offer is a new connection', async () => {
     const w = world()
     const a = w.add('aaa')

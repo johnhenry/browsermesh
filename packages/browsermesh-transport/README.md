@@ -213,10 +213,44 @@ key, which must hash to `remotePodId`, the pod id claimed in signalling.
   names others is refused: `handleOffer()` / `handleAnswer()` throw,
   `descriptionFailure` is `other-certificate`, and the connection goes on as
   it was. A peer with a new certificate (a page that was loaded again) sends a
-  fresh offer; `bound` is then `false` until it has proven its key again.
+  fresh offer, see below.
 - Nothing changes without `identity`. An older peer that receives the proof
   frame sees one extra JSON message of type `mesh:bind` on the control channel.
   `createMeshNode()` does not enable this yet.
+
+### A fresh offer on an open connection
+
+A page that was loaded again sends a fresh offer, for which a new connection is
+made. An offer comes through signalling, and a signature on it does not say
+when it was made. So the open connection goes on while the new one is made, and
+`isOpen`, `send()`, `state` and `bound` are about the open one, until
+
+- the new one has proven the key of the peer (with an `identity`), or
+- the new one is open and the one before is dead: its channel is closed, or its
+  state is `failed`, or `disconnected` for longer than `disconnectedGraceMs`.
+  This is for a peer that proves nothing (no `identity`, or
+  `requirePeerBinding: false` and an older peer).
+
+If the open one closes first, the instance goes on with the new one and
+reports no close. A peer that proves nothing and went away without a word (a
+crash, a lost network) is therefore back only once this side has noticed that,
+about 10 s in Chromium (5 s until `disconnected`, and `disconnectedGraceMs`);
+one that proves its key is back at once.
+
+What comes on the new connection before is held (1000 messages, 4 MiB) and
+delivered then, in order. A new connection that has not taken over after 30 s,
+or fails, or fails the proof, is given up, and the open one is not touched.
+`replacing` is a promise for how that ends (`true`: taken over), or `null`.
+`onReplaced(cb)` says that it has happened, before anything of the new one is
+delivered; `onStateChange()` reports `connecting` and `connected` then, as for
+every new connection.
+
+The side that dialled again may use the new connection a moment before the other
+one does. With an `identity` it therefore goes on receiving on the connection
+before, until the other side closes it or for 2 s, and what that side sends in
+between is delivered, for up to about 2 s. Such a message can arrive after the first ones on the new
+connection. Nothing is sent on the old connection then, and nothing reports it.
+Peers that prove nothing do not have this: what is sent in that moment is lost.
 
 ### Signed session descriptions, verified before they are applied
 
@@ -278,7 +312,9 @@ for (const candidate of answer.candidates) conn.addIceCandidate(candidate)
 `gatherCandidates({ timeoutMs = 5000 })` works on every connection, and is for
 signalling that takes one message each way. It waits until all ICE candidates
 are known and returns `{ candidates, complete }`. After `timeoutMs` you get
-those that are known by then, with `complete: false`.
+those that are known by then, with `complete: false`. They belong to the
+description that this side gave out last, also when that is the answer to a
+[fresh offer on an open connection](#a-fresh-offer-on-an-open-connection).
 
 ### The certificate in use
 

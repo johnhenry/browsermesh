@@ -178,6 +178,165 @@ describeIfReal('WebRTC against real peers', () => {
     }
   })
 
+  it('a peer that starts over while its connection is open is back, with one message each way', async () => {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const start = () => new webrtc.WebRTCPeerConnection({ localPodId: ida.podId, remotePodId: idb.podId, iceServers: [], identity: ida })
+    const bob = new webrtc.WebRTCPeerConnection({ localPodId: idb.podId, remotePodId: ida.podId, iceServers: [], identity: idb })
+    const link = async (from) => {
+      const offer = await from.createOffer()
+      const { candidates } = await from.gatherCandidates()
+      const answer = await bob.handleOffer(offer)
+      for (const candidate of candidates) bob.addIceCandidate(candidate)
+      const theirs = await bob.gatherCandidates()
+      await from.handleAnswer(answer)
+      for (const candidate of theirs.candidates) from.addIceCandidate(candidate)
+      return theirs
+    }
+    const ports = ({ candidates }) => candidates.map((c) => c.candidate.split(' ').slice(4, 6).join(':'))
+    const [alice, again] = [start(), start()]
+    const inbox = []
+    bob.onMessage((message) => inbox.push(message))
+    try {
+      const first = await link(alice)
+      await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'the first connection to open')
+      const second = await link(again)
+      assert.ok(ports(second).length > 0)
+      assert.deepEqual(ports(second).filter((port) => ports(first).includes(port)), [], 'the candidates are of the second connection')
+      await waitFor(() => again.isOpen && !alice.isOpen && bob.isOpen, 15_000, 'the second connection to take over')
+      again.send({ after: 'the start' })
+      await waitFor(() => inbox.length === 1, 10_000, 'the message to arrive')
+      assert.deepEqual([inbox, bob.bound], [[{ after: 'the start' }], true])
+    } finally {
+      alice.close(); again.close(); bob.close()
+    }
+  })
+
+  for (const binding of [true, false]) {
+    it(`many offers of a stranger who does not hang up do not leave connections behind, ${binding ? 'with' : 'without'} binding`, async () => {
+      const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+      const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+      const Real = globalThis.RTCPeerConnection
+      const made = [] // for bob
+      const isOver = (pc) => ['disconnected', 'failed', 'closed'].includes(pc?.connectionState)
+      const cutOff = new Set() // those that bob closed while the connection was not over by itself, seen from either side
+      let last = null // the stranger of the last offer
+      const Counted = class extends Real {
+        constructor(...args) { super(...args); made.push(this) }
+        close() {
+          if (!isOver(this) && !isOver(last)) cutOff.add(this)
+          super.close()
+        }
+      }
+      const make = (me, other) => new webrtc.WebRTCPeerConnection({ localPodId: me.podId, remotePodId: other.podId, iceServers: [], ...(binding ? { identity: me } : {}) })
+      const [alice, bob] = [make(ida, idb), make(idb, ida)]
+      const plain = ({ type, sdp }) => ({ type, sdp }) // as of a peer that does not sign
+      const there = () => made.filter((pc) => pc.connectionState !== 'closed').length
+      const strangers = []
+      /** Nothing here listens for the end of the connection. */
+      const stranger = async () => {
+        const pc = new Real({ iceServers: [] })
+        strangers.push(pc)
+        const channel = pc.createDataChannel('mesh')
+        const candidates = []
+        pc.onicecandidate = ({ candidate }) => { if (candidate) candidates.push(candidate) }
+        await pc.setLocalDescription(await pc.createOffer())
+        await waitFor(() => pc.iceGatheringState === 'complete', 10_000, 'the candidates')
+        return { pc, channel, candidates, offer: plain(pc.localDescription) }
+      }
+      const got = []
+      bob.onMessage((message) => got.push(message))
+      try {
+        const offer = plain(await alice.createOffer())
+        const { candidates } = await alice.gatherCandidates()
+        globalThis.RTCPeerConnection = Counted // from here on only bob makes connections with it
+        const answer = plain(await bob.handleOffer(offer))
+        for (const candidate of candidates) bob.addIceCandidate(candidate)
+        const theirs = await bob.gatherCandidates()
+        await alice.handleAnswer(answer)
+        for (const candidate of theirs.candidates) alice.addIceCandidate(candidate)
+        await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'the connection to open')
+
+        let most = 0
+        let again = 0
+        for (let i = 0; i < 20 + again; i += 1) {
+          const x = await stranger()
+          last = x.pc
+          const answered = plain(await bob.handleOffer(x.offer))
+          for (const candidate of x.candidates) bob.addIceCandidate(candidate)
+          const mine = await bob.gatherCandidates()
+          try {
+            await x.pc.setRemoteDescription(answered)
+            for (const candidate of mine.candidates) await x.pc.addIceCandidate(candidate)
+          } catch (err) {
+            await waitFor(() => isOver(x.pc), 1000, 'the end of the connection that failed').catch(() => { throw err })
+          }
+          await waitFor(() => x.channel.readyState === 'open' || isOver(x.pc), 15_000, 'the stranger to connect')
+          most = Math.max(most, there())
+          // With node-datachannel 0.33.7 a new connection rarely closes by itself right after the answer (#570). Then there is one
+          // more round. It is not that if bob has closed it.
+          assert.equal(cutOff.has(made.at(-1)), false, 'bob closed the connection of the last offer')
+          if (x.channel.readyState !== 'open' || isOver(x.pc)) again += 1
+          assert.ok(again <= 2, `${again} connections closed by themselves`)
+        }
+        assert.equal(made.length, 21 + again)
+        assert.ok(most <= 2, `${most} connections at once`)
+
+        // All at once.
+        const more = await Promise.all(Array.from({ length: 10 }, stranger))
+        await Promise.allSettled(more.map((x) => bob.handleOffer(x.offer)))
+        assert.ok(there() <= 2, `${there()} connections after ten offers at once`)
+
+        assert.deepEqual([alice.isOpen, bob.isOpen], [true, true])
+        alice.send({ still: 'here' })
+        await waitFor(() => got.length === 1, 10_000, 'a message of the peer')
+        assert.deepEqual(got, [{ still: 'here' }])
+      } finally {
+        globalThis.RTCPeerConnection = Real
+        alice.close(); bob.close()
+        for (const pc of strangers) pc.close()
+      }
+    })
+  }
+
+  it('what a peer sends without a pause while the other one dials again arrives, each message once', async () => {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const make = (me, other) => new webrtc.WebRTCPeerConnection({ localPodId: me.podId, remotePodId: other.podId, iceServers: [], identity: me })
+    const [alice, bob] = [make(ida, idb), make(idb, ida)]
+    alice.onIceCandidate((c) => { bob.addIceCandidate(c) })
+    bob.onIceCandidate((c) => { alice.addIceCandidate(c) })
+    const dial = async () => alice.handleAnswer(await bob.handleOffer(await alice.createOffer()))
+    const [got, sent] = [[], []]
+    const text = 'x'.repeat(20_000)
+    alice.onMessage(({ n }) => got.push(n))
+    let replaced = 0
+    bob.onReplaced(() => { replaced += 1 })
+    let timer
+    try {
+      await dial()
+      await waitFor(() => alice.isOpen && bob.isOpen, 15_000, 'the first connection to open')
+      let n = 0
+      timer = setInterval(() => {
+        try { bob.send({ n, text }) } catch { return } // refused: whoever sends knows
+        sent.push(n++)
+      }, 1)
+      for (let round = 1; round <= 3; round += 1) {
+        await dial()
+        await waitFor(() => alice.isOpen && replaced === round, 15_000, 'the new connection to take over')
+        const before = sent.length
+        await waitFor(() => sent.length > before + 20, 10_000, 'more to be sent')
+      }
+      clearInterval(timer)
+      await waitFor(() => got.length >= sent.length, 10_000, `${sent.length} messages`).catch(() => {})
+      const missing = sent.filter((m) => !got.includes(m))
+      assert.deepEqual([missing, got.length], [[], sent.length])
+    } finally {
+      clearInterval(timer)
+      alice.close(); bob.close()
+    }
+  })
+
   it('moves real bytes in both directions and counts them', async () => {
     const peers = pair()
     try {

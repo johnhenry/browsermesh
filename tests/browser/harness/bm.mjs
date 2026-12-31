@@ -213,10 +213,17 @@ const bm = {
     bm.rtcIdentity = await PodIdentity.generate()
     return bm.rtcIdentity.podId
   },
+  /** Keep that identity for the next page of this browser, which gets it with `rtcIdentityRestore`. */
+  async rtcIdentityKeep() { localStorage.setItem('identity', JSON.stringify(await bm.rtcIdentity.exportPrivateKey('jwk'))) },
+  async rtcIdentityRestore() {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    bm.rtcIdentity = await PodIdentity.fromJwk(JSON.parse(localStorage.getItem('identity')))
+    return bm.rtcIdentity.podId
+  },
   /**
    * `identity: true` proves this page's pod key on every connection (see `rtcIdentityCreate`). `unsigned: true` sends the
    * descriptions without their signature, as an older release does. `keep: true` gives every offer to the connection this page
-   * already has, as `WebRTCMeshManager` does; otherwise only a renegotiation goes there. `delayMs`: how long what this page
+   * already has, if that is not closed, as `WebRTCMeshManager` does; otherwise only a renegotiation goes there. `delayMs`: how long what this page
    * sends is under way (`bm.rtc.delayMs` changes it). `againMs`: every renegotiation offer is delivered a second time, this much later.
    * `without`: the signalling leaves these fields of a description out.
    */
@@ -260,7 +267,7 @@ const bm = {
       if (msg.type !== 'signal') return
       const { kind, description, candidate, renegotiation } = msg.envelope
       if (kind === 'offer') {
-        const conn = (renegotiation || keep) && st.conn ? st.conn : fresh()
+        const conn = st.conn && (renegotiation || (keep && st.conn.state !== 'closed')) ? st.conn : fresh()
         // A description the connection refuses (it does not verify) is recorded, not applied.
         try { signal({ kind: 'answer', description: await conn.handleOffer(description) }) } catch (e) { st.refusals.push(e.message) }
       } else if (kind === 'answer') {
@@ -304,6 +311,20 @@ const bm = {
   /** Give the connection a description that did not come over the signalling socket: the answer, or why it was refused. */
   async rtcTake(offer) {
     try { return { answer: await bm.rtc.conn.handleOffer(offer) } } catch (e) { return { refused: e.message } }
+  },
+  /** As `rtcTake`, with the candidates that go with the answer. */
+  async rtcTakeAll(offer) {
+    const taken = await bm.rtcTake(offer)
+    return taken.answer ? { ...taken, ...await bm.rtc.conn.gatherCandidates() } : taken
+  },
+  /** An offer that this page has made and signed, and goes no further with. */
+  async rtcOldOffer() {
+    const { conn } = bm.rtc
+    const old = bm.rtc.fresh()
+    try { return await old.createOffer() } finally {
+      old.close()
+      bm.rtc.conn = conn
+    }
   },
   /** Another endpoint: an RTCPeerConnection with its own certificate and a `mesh` channel. Returns its offer. */
   other: null,

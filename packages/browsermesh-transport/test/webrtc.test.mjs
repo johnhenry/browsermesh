@@ -1977,11 +1977,9 @@ describe('WebRTCPeerConnection handleOffer renegotiation', () => {
     assert.notEqual(_lastMockPC, pcBefore, 'an explicit false must build a new connection')
   })
 
-  it('releases the superseded peer connection without reporting a close', async () => {
-    // A peer that restarted sends a fresh offer on a connection we still hold.
-    // The old RTCPeerConnection used to be overwritten and leaked; releasing
-    // it must not fire onClose, or WebRTCMeshManager deletes the connection
-    // we are in the middle of re-establishing.
+  it('keeps the open peer connection at a fresh offer, and releases it without reporting a close once it is dead', async () => {
+    // Without an identity nothing shows that the offer is the peer's, so the open connection goes on until it is over.
+    // Releasing it must not fire onClose, or WebRTCMeshManager deletes the connection we are in the middle of re-establishing.
     const conn = await connectedConn()
     const pcBefore = _lastMockPC
     const dcBefore = _lastMockDC
@@ -1991,6 +1989,9 @@ describe('WebRTCPeerConnection handleOffer renegotiation', () => {
     await conn.handleOffer({ type: 'offer', sdp: 'fresh-offer-sdp' })
 
     assert.notEqual(_lastMockPC, pcBefore)
+    assert.deepEqual([pcBefore.closed, conn.state, conn.isOpen], [false, 'connected', true])
+
+    dcBefore.onclose()
     assert.equal(pcBefore.closed, true, 'the superseded peer connection must be released')
     assert.equal(dcBefore.readyState, 'closed')
     assert.equal(closes, 0, 'releasing it is not a connection close')
@@ -2263,14 +2264,15 @@ describe('an offer after an attempt that came to nothing', () => {
     })
   })
 
-  it('abandonOffer(): not once the offer has its answer, or the connection before is closed (#715)', async () => {
+  it('abandonOffer(): also once the offer has its answer, as long as that one is not open; not if the connection before is closed (#715)', async () => {
     await track(async (conn) => {
       await conn.createOffer()
       const dc = _lastMockDC
       dc.onopen()
       await conn.createOffer()
       await conn.handleAnswer({ type: 'answer', sdp: 'x' })
-      assert.equal(conn.abandonOffer(), false)
+      assert.equal(conn.abandonOffer(), true)
+      assert.equal(conn.isOpen, true)
       await conn.createOffer()
       dc.onclose()
       assert.equal(conn.abandonOffer(), false)

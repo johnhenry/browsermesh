@@ -1323,15 +1323,18 @@ describe('SharedWorkerRelayStrategy with its default worker', () => {
   });
 
   it('a page that was closed is forgotten after its ttl, an open one that announces the same record again is not', async () => {
-    const [closed, open] = [await pod('closed', { ttl: 60 }), await pod('open', { ttl: 60 })];
+    const [closed, open] = [await pod('closed', { ttl: 500 }), await pod('open', { ttl: 500 })];
     const late = await pod('late');
     await finds(late, ['closed', 'open']);
-    for (let i = 0; i < 12; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-      await open.s.announce(open.record);
-    }
     const next = await pod('next');
-    await finds(next, ['open', 'late']).catch(() => finds(next, ['late', 'open']));
+    // It goes on announcing while the other one runs out, and while `next` asks.
+    let got;
+    for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
+      await open.s.announce(open.record);
+      got = (await next.found()).sort();
+      if (Date.now() >= closed.record.discoveredAt + 600 && got.length === 2) break;
+    }
+    assert.deepEqual(got, ['late', 'open']);
     assert.equal(closed.s.active, true, 'it never unregistered');
   });
 });
