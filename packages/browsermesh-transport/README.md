@@ -251,9 +251,21 @@ every new connection.
 The side that dialled again may use the new connection a moment before the other
 one does. With an `identity` it therefore goes on receiving on the connection
 before, until the other side closes it or for 2 s, and what that side sends in
-between is delivered, for up to about 2 s. Such a message can arrive after the first ones on the new
+between is delivered. Such a message can arrive after the first ones on the new
 connection. Nothing is sent on the old connection then, and nothing reports it.
-Peers that prove nothing do not have this: what is sent in that moment is lost.
+The other side closes it 1 s after its last message there.
+
+A message sent in that moment is still lost:
+
+- if the peers prove nothing (no `identity`);
+- if the other side starts to use the new connection more than 2 s after the
+  one that dialled;
+- in Node, if the event loop of the receiving side is blocked for more than
+  about 1 s just then: node-datachannel drops a message that was not delivered
+  yet when the close of its channel arrives;
+- in Node, if the other side runs 0.21.0 or older: it closes the old connection
+  right after its last message, and that one message is lost in about 1 of 40
+  new dials under constant sending.
 
 ### Signed session descriptions, verified before they are applied
 
