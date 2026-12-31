@@ -1366,12 +1366,14 @@ pieces, up to 4 MiB, and the node of the peer puts it together again, so every s
   4 MiB, and with `LARGE_MESSAGE_LOST` if the connection ends before that, the peer started over, does not take it, or takes no piece for
   30 s. It is not sent again by itself. (After `LARGE_MESSAGE_LOST` the peer may have it all the same, if only its last answer was lost.)
 - **Peers with an earlier release** are sent no pieces. The node asks once per connection, when it first has something large. An earlier
-  release does not answer, and after 5 s the message goes to the link whole. The link refuses it, with the same error as before. Later
+  release does not answer (an application there that listens with `onIncomingData()` gets one message that it does not know,
+  `{ type: "mesh:large", kind: "ask", v: 1 }`), and after 5 s the message goes to the link whole. The link refuses it, with the same error as before. Later
   ones get the error at once.
 - **Order.** Smaller messages that are sent meanwhile do not wait, so they arrive before the large one. If the order matters, `await` the
   large one first. `BrowserMeshWebSocket` keeps the order by itself.
 - **Memory.** At most four pieces of 128 KiB of a message are on their way without an answer, and at most 8 MiB of unfinished messages
   from one peer are held, over all of its connections. More is refused. A message that stops halfway is dropped after 30 s.
+  The 8 MiB are for each peer and add up over all of them, so a node that accepts strangers should also limit how many peers it has.
 - A `Blob` is not cut: use its `arrayBuffer()`. For whole files take the file transfer or `CloudStorage`; both send them in chunks.
 - Each service keeps its own limits, for example 1 MiB for a body of `mesh-rpc`.
 

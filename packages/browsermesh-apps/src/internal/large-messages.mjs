@@ -30,7 +30,7 @@
  * sessions, the messages that are not complete have `MAX_OPEN_BYTES` together,
  * counted by the size they announce. What goes over that is refused with `no`;
  * a sender keeps to it by itself and lets the next message wait. A message of
- * which nothing comes for `STALL_MS` is dropped.
+ * which nothing new comes for `STALL_MS` is dropped: a piece again does not count.
  */
 import { MAX_LINK_MESSAGE_BYTES } from './link-limits.mjs'
 import { toBase64, fromBase64Strict } from './base64.mjs'
@@ -258,11 +258,10 @@ export class LargeMessages {
       this.#tell({ kind: 'no', id, reason: 'a piece of it cannot be read' })
       return
     }
-    if (!message.pieces[i]) {
-      message.pieces[i] = piece
-      message.have += 1
-    }
     this.#tell({ kind: 'got', id, i })
+    if (message.pieces[i]) return // again: it does not keep the message any longer
+    message.pieces[i] = piece
+    message.have += 1
     clearTimeout(message.timer)
     if (message.have < count) {
       message.timer = setTimeout(() => {

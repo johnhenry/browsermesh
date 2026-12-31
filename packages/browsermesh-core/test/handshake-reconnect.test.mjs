@@ -1556,6 +1556,55 @@ describe('HandshakeCoordinator: a connected peer was away and is back (#562)', (
     }
   }
 
+  // The peer closes the connection and dials while this side still looks, and its close arrives after the look, or never (#762).
+  for (const closeAfter of [3000, 5000, 20_000, Infinity]) {
+    for (const redialAt of [500, 1500, 2900]) {
+      it(`lo looks, hi closes and dials after ${redialAt} ms, and its close takes ${closeAfter} ms: it connects once the look is over`, async () => {
+        const { w, first } = await connected('lo', { reload: false, names: true })
+        back(w, 'lo')
+        const look = outcome(w.lo.coord.connectToPeer(HI))
+        await run(redialAt)
+        w.hi.connected[0].close()
+        const o = outcome(w.hi.coord.connectToPeer(LO))
+        await run(3500 - redialAt)
+        assert.equal(look.session, first, 'the dial that looks is not held up')
+        assert.equal(o.session?.transport.state, 'connected')
+        if (closeAfter !== Infinity) { await run(redialAt + closeAfter - 3500); await first.transport.gone() }
+        await run(40_000)
+        assert.equal(o.session.transport.state, 'connected')
+        assert.equal(w.hi.live().length, 1)
+        assert.deepEqual(w.lo.live().filter((t) => t !== first.transport).length, 1)
+        assert.equal((await w.lo.coord.connectToPeer(HI)).transport, w.lo.connected.at(-1))
+        assert.equal(w.lo.accepted.length, 1, 'announced once')
+      })
+    }
+  }
+
+  it('hi asks while lo looks, and a new connection comes of the look: nothing more is offered', async () => {
+    const { w } = await connected('lo', { names: true })
+    back(w, 'lo')
+    const o = outcome(w.lo.coord.connectToPeer(HI))
+    w.deliver(HI, LO, 'ask', {}) // it has crossed the offer
+    await run(20_000)
+    assert.equal(o.session?.transport.state, 'connected')
+    assert.equal(count(w, 'offer'), 2)
+    assert.equal(w.lo.accepted.length, 0)
+  })
+
+  it('hi asks while lo looks, and lo has lost its signalling by the end of the look: nothing is announced', async () => {
+    const { w, first } = await connected('lo', { reload: false, names: true })
+    back(w, 'lo')
+    const o = outcome(w.lo.coord.connectToPeer(HI))
+    await run(500)
+    w.hi.connected[0].close()
+    outcome(w.hi.coord.connectToPeer(LO))
+    await run(500)
+    w.lo.signalingClient.connected = false
+    await run(5000)
+    assert.equal(o.session, first)
+    assert.equal(w.lo.accepted.length, 0)
+  })
+
   it('the peer has lost the connection, and this side has not noticed: a request of the peer gets an offer', async () => {
     const { w, first } = await connected('lo', { reload: false, names: true })
     back(w, 'lo')
