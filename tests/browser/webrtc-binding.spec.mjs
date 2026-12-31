@@ -290,14 +290,15 @@ test('reconnect() while an offer of the peer is being answered gives null or an 
       const { port1, port2 } = new MessageChannel()
       for (let i = 0; i < later; i += 1) await new Promise((resolve) => { port1.onmessage = resolve; port2.postMessage(0) })
       const own = await conn.reconnect({ force: true }).then((made) => made?.type ?? null, (err) => `${err.name}: ${err.message}`)
-      return { own, answer: (await answered).type }
+      // With a slow check of its signature, the offer of the peer can come second: then both sides made one, and one of the two is used.
+      return { own, answer: await answered.then((made) => made.type, (err) => (err.ignored ? 'ignored' : err.message)) }
     }, { offer, later }))
     await alice.close()
     await bob.close()
   }
   for (const { own, answer } of results) {
     expect([null, 'offer']).toContain(own)
-    expect(answer).toBe('answer')
+    expect(['null answer', 'offer answer', 'offer ignored']).toContain(`${own} ${answer}`)
   }
   expect(results.map((r) => r.own)).toContain(null)
 })
