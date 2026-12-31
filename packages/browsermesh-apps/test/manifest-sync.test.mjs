@@ -684,6 +684,35 @@ describe('manifest-sync: a list larger than one message', () => {
       assert.deepEqual(rejected.sort(), [['far', 'timestamp-too-far-ahead'], ['none', 'timestamp-too-far-ahead']])
     })
 
+    it('its writer is told, once, and asks again when it needs to know', async (t) => {
+      const { a, bob, backendA, backendB } = await setup(t, (id) => ({ ...many(id, 20), far: entry(id, { timestamp: Date.now() + FAR }), soon: entry(id, { timestamp: Date.now() + MAX_AHEAD_MS + 1500 }) }))
+      const { far, soon, ...others } = (await backendA.getManifestSnapshot()).entries
+      a.api.watch(bob.podId)
+      await a.api.syncWith(bob.podId)
+      const early = () => a.events.filter(([name]) => name === 'manifest-sync:entries-early').map(([, info]) => info)
+      await waitFor(() => early().length > 0, 2000, 'the event')
+      assert.deepEqual(early(), [{ bucketId: BUCKET, pubKey: bob.podId, keys: ['far', 'soon'] }])
+      const [key, { timestamp }] = Object.entries(others)[0]
+      assert.deepEqual(await a.api.stored(bob.podId, key, timestamp), { ok: true })
+      const answer = await a.api.stored(bob.podId, 'far', far.timestamp)
+      assert.equal(answer.ok, false)
+      assert.match(answer.reason, /clock/)
+      await waitFor(async () => (await keysOf(backendB)).includes('soon'), 4000, 'the entry that was a little early')
+      assert.deepEqual(await a.api.stored(bob.podId, 'soon', soon.timestamp), { ok: true })
+    })
+
+    it('an answer that names what is not in the page, or no list, changes nothing', async (t) => {
+      for (const early of [['other', 7, null], 'k', { length: 1e9 }, null]) {
+        const { a, bob, nodeB, backendA } = await setup(t, (id) => many(id, 3))
+        const send = nodeB.sendTo
+        const [key, { timestamp }] = Object.entries((await backendA.getManifestSnapshot()).entries)[0]
+        nodeB.sendTo = (to, data) => send.call(nodeB, to, data.answer ? { ...data, answer: { ...data.answer, early } } : data)
+        a.api.watch(bob.podId)
+        assert.deepEqual(await a.api.stored(bob.podId, key, timestamp), { ok: true })
+        assert.deepEqual(a.events.filter(([name]) => name === 'manifest-sync:entries-early'), [])
+      }
+    })
+
     it('one that is just over the limit is taken over a little later, if its writer still has access', async (t) => {
       for (const revoked of [false, true]) {
         const { a, alice, bob, backendB, backendA } = await setup(t, {})

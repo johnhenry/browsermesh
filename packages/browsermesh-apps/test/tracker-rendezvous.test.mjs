@@ -4,6 +4,8 @@
 // misbehave. test/real-peer/tracker-rendezvous.test.mjs runs real nodes on a real tracker.
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 
 import { checkRendezvous, createTrackerRendezvous } from '../src/tracker-rendezvous.mjs'
 import { joinSwarm, newOfferId, seal, topicKeys, unseal } from '../src/internal/tracker-client.mjs'
@@ -218,10 +220,84 @@ describe('tracker rendezvous', () => {
     }
     offer(cases[8][0])
     await until(() => b.dropped().at(-1) === 'offer-dropped: repeated', 'repeated')
+    // The same box, written in another way.
+    offer(`${cases[8][0]}\n`)
+    await until(() => b.dropped().filter((d) => d === 'offer-dropped: repeated').length === 2, 'repeated again')
     for (const junk of ['', '[]', 'null', '{', '5', '{"offer":5}', JSON.stringify({ info_hash: socket.infoHash, offer: { sdp: 5 }, offer_id: 5 })]) socket.receive(junk)
     await settle()
     assert.equal(b.made.filter((c) => !c.openOffer).length, 0, 'none was answered')
     assert.equal(b.rendezvous.status().state, 'announcing')
+  })
+
+  for (const sealed of [true, false]) {
+    it(`many large offers that cannot be read leave nothing in memory (seal: ${sealed})`, async () => {
+      setFlagsFromString('--expose-gc')
+      const gc = runInNewContext('gc')
+      const used = () => { gc(); return process.memoryUsage().heapUsed / 1e6 }
+      const tracker = fakeTracker()
+      const b = await member(tracker, 'pod-b', { seal: sealed })
+      await started(tracker, b)
+      const [socket] = tracker.members
+      const before = used()
+      for (let i = 0; i < 400; i += 1) {
+        const sdp = `bm1.${String(i).padEnd(i % 2 ? 250_000 : 60_000, 'A')}`
+        socket.receive({ info_hash: socket.infoHash, peer_id: 'p'.repeat(20), offer_id: newOfferId(), offer: { type: 'offer', sdp } })
+        if (i % 4 === 3) await until(() => b.dropped().length === i + 1, `offer ${i}`)
+      }
+      assert.deepEqual([...new Set(b.dropped())], ['offer-dropped: not-readable'])
+      const grown = used() - before
+      assert.ok(grown < 10, `${grown.toFixed(1)} MB more than before`) // the texts have 62 MB
+    })
+  }
+
+  it('a tracker that takes every announce and closes at once: the pauses grow, and no offer stays open', async (t) => {
+    const tracker = fakeTracker()
+    const a = await member(tracker, 'pod-a')
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    a.rendezvous.start()
+    await settle()
+    for (let s = 0; s < 180; s += 1) {
+      assert.ok(a.made.filter((c) => c.state !== 'closed').length <= 3, 'only those of the connection that is there')
+      for (const socket of [...tracker.members]) socket.drop()
+      assert.equal(a.made.filter((c) => c.state !== 'closed').length, 0)
+      t.mock.timers.tick(1000)
+      await settle()
+    }
+    assert.ok(tracker.opened >= 5 && tracker.opened <= 9, `${tracker.opened} connections in 3 minutes`)
+  })
+
+  it('the connection to the tracker ends while the offers are being made: they are closed at once and not sent', async (t) => {
+    const tracker = fakeTracker()
+    const a = await member(tracker, 'pod-a')
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const gather = FakeConnection.prototype.gatherCandidates
+    let go
+    const gate = new Promise((resolve) => { go = resolve })
+    FakeConnection.prototype.gatherCandidates = async function () { await gate; return gather.call(this) }
+    try {
+      a.rendezvous.start()
+      await settle()
+      assert.equal(a.made.length, 3)
+      for (const socket of [...tracker.members]) socket.drop()
+      assert.deepEqual(a.made.map((c) => c.state), ['closed', 'closed', 'closed'])
+      go()
+      await settle()
+      assert.equal(tracker.announces.length, 0)
+    } finally { FakeConnection.prototype.gatherCandidates = gather }
+  })
+
+  it('the tracker connection ends right after an answer was taken: the link is made', async () => {
+    const tracker = fakeTracker()
+    const [a, b] = [await member(tracker, 'pod-a'), await member(tracker, 'pod-b')]
+    const answer = FakeConnection.prototype.handleAnswer
+    FakeConnection.prototype.handleAnswer = async function (...args) {
+      for (const socket of [...tracker.members]) socket.drop()
+      return answer.apply(this, args)
+    }
+    try {
+      await started(tracker, a, b)
+      await until(() => a.links.length && b.links.length, 'the link')
+    } finally { FakeConnection.prototype.handleAnswer = answer }
   })
 
   it('seal: false sends the description as it is, and works only with members that do the same', async () => {
@@ -345,8 +421,14 @@ describe('the tracker client', () => {
     tracker.reply = { interval: 60 }
     t.mock.timers.tick(32_000); await settle()
     ;[...tracker.members].at(-1).drop()
+    t.mock.timers.tick(63_999); await settle()
+    assert.equal(tracker.opened, opened + 1, 'the pause goes on growing when a connection works and ends soon')
+    t.mock.timers.tick(1); await settle()
+    assert.equal(tracker.opened, opened + 2)
+    t.mock.timers.tick(30_000); await settle()
+    ;[...tracker.members].at(-1).drop()
     t.mock.timers.tick(2000); await settle()
-    assert.equal(tracker.opened, opened + 2, 'the pause is short again after an announce that worked')
+    assert.equal(tracker.opened, opened + 3, 'the pause is short again after a connection that has worked for 30 s')
     swarm.stop()
     const last = tracker.opened
     t.mock.timers.tick(10_000_000); await settle()

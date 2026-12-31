@@ -25,16 +25,17 @@ const TAG_BYTES = 16
 
 /** Longer messages of a tracker, and longer boxes, are not read. A description with its candidates has about 2 to 4 KB. */
 const MAX_MESSAGE_CHARS = 256 * 1024
-const MAX_BOX_CHARS = 64 * 1024
+export const MAX_BOX_CHARS = 64 * 1024
 
 /** The pause between two announces, if the tracker does not say, and the limits for what it says. */
 const DEFAULT_INTERVAL_MS = 120_000
 const MIN_INTERVAL_MS = 15_000
 const MAX_INTERVAL_MS = 60 * 60 * 1000
 
-/** The pause before a new connection to the tracker, twice as long after each failure. */
+/** The pause before a new connection to the tracker, twice as long after each failure, until one has worked for `STEADY_MS`. */
 const RETRY_MS = 2000
 const MAX_RETRY_MS = 5 * 60 * 1000
+const STEADY_MS = 30_000
 
 /** The protocol has 20-byte values as strings, one character for each byte. */
 const toBinaryString = (bytes) => String.fromCharCode(...bytes)
@@ -102,8 +103,9 @@ export async function unseal({ infoHash, key }, leg, text) {
  * @param {object} opts
  * @param {string} opts.url - `ws:` or `wss:`
  * @param {Uint8Array} opts.infoHash
- * @param {() => Promise<Array<{ id: string, sdp: string }>>} opts.offers - Called for each announce: the offers that go out with it.
+ * @param {(connection: object) => Promise<Array<{ id: string, sdp: string }>>} opts.offers - Called for each announce: the offers that go out with it.
  *   `id` is a string of 20 characters below 0x100, see `newOfferId()`. The tracker gives each one to another member, or to nobody.
+ * @param {(connection: object) => void} [opts.onLost] - That connection to the tracker is gone: no answer can come to its offers.
  * @param {(sdp: string, answer: (sdp: string) => boolean) => void} opts.onOffer - An offer of another member. `answer()` sends the
  *   answer to it, and returns false if the connection to the tracker it came on is gone.
  * @param {(id: string, sdp: string) => void} opts.onAnswer - An answer to one of the offers.
@@ -112,11 +114,12 @@ export async function unseal({ infoHash, key }, leg, text) {
  * @param {() => number} [opts._random]
  * @returns {{ stop: () => void }} `stop()` leaves the swarm for good.
  */
-export function joinSwarm({ url, infoHash, offers, onOffer, onAnswer, onEvent = () => {}, _WebSocket = globalThis.WebSocket, _random = Math.random }) {
+export function joinSwarm({ url, infoHash, offers, onLost = () => {}, onOffer, onAnswer, onEvent = () => {}, _WebSocket = globalThis.WebSocket, _random = Math.random }) {
   const hash = toBinaryString(infoHash)
   let stopped = false
   let failures = 0
   let timer = null
+  let steady = null
   /** @type {{ ws: WebSocket, send: (fields: object) => boolean }|null} */
   let session = null
 
@@ -141,11 +144,12 @@ export function joinSwarm({ url, infoHash, offers, onOffer, onAnswer, onEvent = 
       },
     }
     let announced = false
+    let welcome = false
     const announce = async () => {
       if (session !== own) return
       later(DEFAULT_INTERVAL_MS, announce) // until the tracker says something else
       let made = []
-      try { made = await offers() } catch (err) { onEvent({ type: 'tracker-error', error: `no offer could be made: ${err?.message || err}` }) }
+      try { made = await offers(own) } catch (err) { onEvent({ type: 'tracker-error', error: `no offer could be made: ${err?.message || err}` }) }
       if (session !== own) return
       own.send({
         ...(announced ? {} : { event: 'started' }), numwant: made.length, uploaded: 0, downloaded: 0, left: 1,
@@ -162,7 +166,11 @@ export function joinSwarm({ url, infoHash, offers, onOffer, onAnswer, onEvent = 
       if (typeof message['failure reason'] === 'string') return failed(own, message['failure reason'].slice(0, 200))
       if (message.info_hash !== hash) return
       if (message.interval !== undefined) {
-        failures = 0
+        if (!welcome) {
+          welcome = true
+          steady = setTimeout(() => { failures = 0 }, timerMs(STEADY_MS)) // not at once: it may close every connection right after this
+          steady.unref?.()
+        }
         const seconds = Math.max(...[message.interval, message['min interval']].filter((s) => typeof s === 'number' && s > 0), 0)
         const intervalMs = seconds > 0 ? Math.min(MAX_INTERVAL_MS, Math.max(MIN_INTERVAL_MS, seconds * 1000)) : DEFAULT_INTERVAL_MS
         later(intervalMs, announce)
@@ -181,7 +189,8 @@ export function joinSwarm({ url, infoHash, offers, onOffer, onAnswer, onEvent = 
   function failed(own, error) {
     if (stopped || session !== own) return
     session = null
-    if (own) close(own.ws)
+    clearTimeout(steady)
+    if (own) { close(own.ws); onLost(own) }
     onEvent({ type: 'tracker-error', error })
     const pause = Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** Math.min(failures, 20))
     failures += 1
@@ -200,6 +209,7 @@ export function joinSwarm({ url, infoHash, offers, onOffer, onAnswer, onEvent = 
       if (stopped) return
       stopped = true
       clearTimeout(timer)
+      clearTimeout(steady)
       const own = session
       session = null
       if (!own) return

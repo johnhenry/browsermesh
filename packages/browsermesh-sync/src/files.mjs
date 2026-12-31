@@ -18,7 +18,7 @@ export const TRANSFER_STATES = Object.freeze([
 ]);
 
 export const TRANSFER_DEFAULTS = Object.freeze({
-  chunkSize: 256 * 1024,
+  chunkSize: 128 * 1024, // encoded as base64 in JSON it fits in one WebRTC message (262,144 bytes)
   maxConcurrentChunks: 16,
   offerExpiry: 5 * 60 * 1000,
   resumeTimeout: 30 * 60 * 1000,

@@ -14,7 +14,7 @@
  * descriptions, with the addresses in them.
  */
 
-import { joinSwarm, newOfferId, seal, topicKeys, unseal } from './internal/tracker-client.mjs'
+import { MAX_BOX_CHARS, joinSwarm, newOfferId, seal, topicKeys, unseal } from './internal/tracker-client.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
 
 /** The time an offer waits for an answer, and the time a connection has to open after that. */
@@ -77,13 +77,13 @@ export async function createTrackerRendezvous({ rendezvous, podId, makeConnectio
   let state = 'stopped'
   let lastAnnounce = null
   let lastError = null
-  /** Offers that are out. @type {Map<string, { conn: object, timer: any }>} */
+  /** Offers that are being made or are out. `through`: the connection to the tracker they are for. @type {Map<string, { conn: object, through: object, timer: any }>} */
   const offered = new Map()
   /** Peers a connection is being made with. `offering`: on an offer of this side. @type {Map<string, { conn: object, offering: boolean }>} */
   const linking = new Map()
   /** @type {Map<string, object>} */
   const links = new Map()
-  /** Boxes that were read. @type {Set<string>} */
+  /** Hashes of the offers that could be read. Not the offers: they can be large, and there are many. @type {Set<string>} */
   const seen = new Set()
   let answering = 0
   /** @type {Array<{ stop: () => void }>} */
@@ -110,16 +110,28 @@ export async function createTrackerRendezvous({ rendezvous, podId, makeConnectio
   /** @returns {Promise<{ payload: object }|{ reason: string, from?: string }>} */
   async function unpack(leg, text) {
     let payload = null
+    if (text.length > MAX_BOX_CHARS) return { reason: 'not-readable' }
     if (sealed) payload = await unseal(keys, leg, text)
-    else if (text.length <= 64 * 1024) try { payload = JSON.parse(text) } catch { /* not ours */ }
+    else try { payload = JSON.parse(text) } catch { /* not ours */ }
     if (payload?.v !== 1 || !isPodId(payload.from) || payload.description?.type !== leg || typeof payload.description.sdp !== 'string') return { reason: 'not-readable' }
     const { from, to, ts } = payload
+    if (leg === 'offer' && await isRepeat(payload)) return { reason: 'repeated', from }
     if (from === podId) return { reason: 'own' }
     if (to !== undefined && to !== podId) return { reason: 'for-another-pod', from }
     if (typeof ts !== 'number' || Math.abs(Date.now() - ts) > MAX_AGE_MS) return { reason: 'too-old', from }
     if (peers && !peers.has(from)) return { reason: 'not-in-peers', from }
     if (links.has(from) || isLinked(from)) return { reason: 'linked-already', from }
     return { payload }
+  }
+
+  /** By what is in the offer: the same box can be written in more than one way. */
+  async function isRepeat(payload) {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)))
+    const key = String.fromCharCode(...new Uint8Array(hash))
+    if (seen.has(key)) return true
+    seen.add(key)
+    if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value)
+    return false
   }
 
   const addCandidates = (conn, candidates) => {
@@ -130,19 +142,21 @@ export async function createTrackerRendezvous({ rendezvous, podId, makeConnectio
 
   // -- This side offers ------------------------------------------------------
 
-  async function makeOffers() {
+  async function makeOffers(through) {
     const made = await Promise.all(Array.from({ length: maxOffers }, async () => {
+      const id = newOfferId()
       const conn = makeConnection({ openOffer: true })
+      const offer = { conn, through, timer: null }
+      offered.set(id, offer)
       try {
         const sdp = await pack('offer', conn, await conn.createOffer())
-        if (state !== 'announcing') { close(conn); return null }
-        const id = newOfferId()
-        const timer = setTimeout(() => withdraw(id), OFFER_MS)
-        timer.unref?.()
-        offered.set(id, { conn, timer })
+        if (offered.get(id) !== offer) return null // withdrawn meanwhile
+        offer.timer = setTimeout(() => withdraw(id), OFFER_MS)
+        offer.timer.unref?.()
         return { id, sdp }
       } catch (err) {
-        close(conn)
+        if (!offered.has(id)) return null
+        withdraw(id)
         onLog('tracker-rendezvous:offer-failed', { error: err?.message || String(err) })
         return null
       }
@@ -181,9 +195,6 @@ export async function createTrackerRendezvous({ rendezvous, podId, makeConnectio
 
   async function onOffer(text, answer) {
     if (state !== 'announcing') return
-    if (seen.has(text)) return dropped('offer', 'repeated')
-    seen.add(text)
-    if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value)
     if (answering >= MAX_ANSWERING) return dropped('offer', 'busy')
     answering += 1
     try {
@@ -262,6 +273,7 @@ export async function createTrackerRendezvous({ rendezvous, podId, makeConnectio
     joinedAt = Date.now()
     swarms = trackers.map((url) => joinSwarm({
       url, infoHash: keys.infoHash, offers: makeOffers, _WebSocket,
+      onLost: (through) => { for (const [id, offer] of [...offered]) if (offer.through === through) withdraw(id) },
       onOffer: (sdp, answer) => { onOffer(sdp, answer).catch((err) => onLog('tracker-rendezvous:offer-failed', { error: err?.message || String(err) })) },
       onAnswer: (id, sdp) => { onAnswer(id, sdp).catch((err) => onLog('tracker-rendezvous:answer-failed', { error: err?.message || String(err) })) },
       onEvent: (event) => {

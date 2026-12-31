@@ -328,7 +328,9 @@ Off by default. A WebTorrent tracker passes one offer and one answer between two
   tracker is only a claim that the proof has to match.
 - **Confidential:** descriptions and candidates, from the tracker (AES-GCM, key from the topic by HKDF). Not from other members.
   The seal does not say who sent a message: every member can make one.
-- **Bounded:** offers per announce, offers answered at one time (8), the size and the age (2 minutes) of a message, repeats.
+- **Bounded:** offers per announce, offers answered at one time (8), the size (65,536 characters) and the age (2 minutes) of a
+  message, repeats (hashes of the last 1000 offers that could be read). When the connection to a tracker ends, its offers are closed
+  at once, and the pause before the next one grows until a connection has worked for 30 s.
 - **Not protected:** that these IP addresses have a topic in common. A member can use up the offers of others, so that they meet
   later or not at all.
 - **Verified:** unit; real peers with the reference tracker; real browser with a test double. Never with a public tracker.
@@ -1094,7 +1096,7 @@ Package: `browsermesh-sync`.
 - **Integrity.** File chunks are content-addressed (SHA-256 hex by default;
   `format: 'cidv1'` is opt-in) and a received chunk whose hash does not match is
   refused. There is no sender authentication or encryption.
-- **Bounded.** Chunk size 256 KiB, 16 concurrent chunks, offer expiry 5 minutes.
+- **Bounded.** Chunk size 128 KiB, 16 concurrent chunks, offer expiry 5 minutes.
   No cap on total transfer size (the offer's `totalSize` is the sender's), and
   `DeltaLog` has no size limit by default.
 - **Replicated stores in `browsermesh-apps`** add checks on top: `mesh-kv`

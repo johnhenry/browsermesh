@@ -630,9 +630,11 @@ export class SignalingClient {
   /**
    * Ask a remote peer to send us an offer (see `HandshakeCoordinator.connectToPeer`).
    * @param {string} remotePodId
+   * @param {{ keeps?: string }} [fields] - `keeps`: the open connection with that peer that this side still has (the ICE user name
+   *   fragment of its offer), so that a peer that has it too knows that nothing is needed. An earlier release ignores it.
    */
-  requestOffer(remotePodId) {
-    this.send(remotePodId, 'signal', { signal: REQUEST_OFFER })
+  requestOffer(remotePodId, { keeps } = {}) {
+    this.send(remotePodId, 'signal', { signal: REQUEST_OFFER, ...(keeps !== undefined && { keeps }) })
   }
 
   /**
@@ -688,6 +690,19 @@ export class SignalingClient {
       this.on('error', ({ target }) => this.#tellOf(target, cb)), // only named when a message for that pod was not delivered
     ]
     return () => { for (const off of offs) off() }
+  }
+
+  /**
+   * Register callback for the word of the signalling server that a connection of a pod you exchanged messages with has closed
+   * (`peer-gone`). Older servers do not send it. It is a hint: that page may have lost only its connection to the server, so do not
+   * end a connection to it because of this.
+   * @param {(podId: string, session: string) => void} cb - `session` is the `sourceSession` of the messages that came on it.
+   * @returns {() => void} Unsubscribe
+   */
+  onPeerGone(cb) {
+    return this.on('peer-gone', ({ podId, session }) => {
+      if (typeof session === 'string' && session) this.#tellOf(podId, (id) => cb(id, session))
+    })
   }
 
   #tellOf(podId, cb) {
@@ -1229,6 +1244,15 @@ const MAX_REGISTERED_INTERVAL_MS = 8000
 /** How often a dial that must not close its attempt without signalling looks whether that is back. */
 const SIGNALLING_CHECK_MS = 500
 
+/**
+ * How long a dial looks whether a connected peer that has left the signalling server and come back is a new page. A page that has
+ * the connection still says nothing, so for that peer it is a wait.
+ */
+const RETURN_CHECK_MS = 3000
+
+/** The same when somebody has answered but no connection has come of it: the dial then returns the one that is there, and the new one may still open. */
+const RETURN_REACTING_MS = 10_000
+
 /** How often a pause looks whether signalling is still there. A signalling client does not have to tell when it closes. */
 const PAUSE_CHECK_MS = 100
 
@@ -1254,6 +1278,14 @@ function countRepeat(state) {
 
 /** How long that is from now. */
 const untilRepeat = (state) => Math.max(0, (state.repeatFrom ?? 0) - Date.now())
+
+/** The ICE user name fragment of an offer. */
+const iceUfragOf = (offer) => /^a=ice-ufrag:(\S+)/m.exec(offer?.sdp)?.[1]
+
+/** What both sides call a connection: the ICE user name fragment of its offer. `undefined` if the transport does not tell. */
+const nameOf = (entry) => ('offer' in entry ? iceUfragOf(entry.offer) : entry.transport?.offeredIceUfrag) ?? undefined
+
+const isOpen = (entry) => entry.connected && entry.transport.state !== 'closed'
 
 /** Whether a dial that waits should fail with this negotiation: not when it is about an offer that could not lead to a connection. */
 function isWorthJoining(entry) {
@@ -1359,8 +1391,20 @@ export class HandshakeCoordinator {
    * @property {number} [askedAt] - Answering side: when a dial last asked for another offer, as the answer led to nothing.
    * @property {number} [askPause] - Answering side: the time from then to the next such request.
    * @property {(err: Error) => void} [abort] - Answering side: end the attempt that is under way.
+   * @property {boolean} [away] - Connected: the server has said that the peer is not there.
+   * @property {boolean} [back] - Connected: and then that it has registered again. It may be a new page that does not know this connection.
+   * @property {boolean} [checked] - A dial has looked since then whether it is.
+   * @property {boolean} [looks] - Offering side: the last offer was made beside an open connection. A peer that has that one, too, ignores the offer.
    */
   #peerConnections = new Map()
+
+  /**
+   * An open connection with a peer that has been away, while another one is being made beside it (#562): the peer may be a new page, or
+   * still have this one. It is never closed here. It comes back into `#peerConnections` if no other one opens.
+   * `waiting`: the dials that have not returned yet.
+   * @type {Map<string, { entry: PeerEntry, attempts: number, waiting: number, silentAt: number }>}
+   */
+  #stayed = new Map()
 
   /**
    * Deferred resolvers for connectToPeer() calls that lost the glare
@@ -1384,6 +1428,12 @@ export class HandshakeCoordinator {
 
   /** Offers whose sender the signalling server vouched for (`sourceVerified`). @type {WeakSet<object>} */
   #verifiedOffers = new WeakSet()
+
+  /** The signalling connection an offer came on (`sourceSession`), if the server says that. @type {WeakMap<object, string>} */
+  #sessionOf = new WeakMap()
+
+  /** Offers of a page whose signalling connection has closed since. A newer offer need not wait for them. @type {WeakSet<object>} */
+  #goneOffers = new WeakSet()
 
   /** @type {object[]|null} Default ICE servers for every WebRTC transport */
   #iceServers
@@ -1424,13 +1474,16 @@ export class HandshakeCoordinator {
     // Wire incoming offer events from signaling client
     if (this.#signalingClient) {
       this.#signalingClient.onOffer((data, fromPodId) => {
+        if (this.#stillHas(fromPodId, data.offer?.keeps)) return
         if (data.sourceVerified === true && data.offer && typeof data.offer === 'object') this.#verifiedOffers.add(data.offer)
+        if (typeof data.sourceSession === 'string' && data.offer && typeof data.offer === 'object') this.#sessionOf.set(data.offer, data.sourceSession)
         this.#fire('incoming', { remotePodId: fromPodId, offer: data.offer })
       })
-      this.#signalingClient.onRequestOffer?.((_data, fromPodId) => this.#handleOfferRequest(fromPodId))
+      this.#signalingClient.onRequestOffer?.((data, fromPodId) => { if (!this.#stillHas(fromPodId, data?.keeps)) this.#handleOfferRequest(fromPodId) })
       this.#signalingClient.onOfferFailed?.((data, fromPodId) => this.#handleOfferFailed(fromPodId, data?.iceUfrag))
       this.#signalingClient.onRegistrationRefused?.((error) => this.#handleRefusal(error))
       this.#signalingClient.onPeerAbsent?.((podId) => this.#handleAbsent(podId))
+      this.#signalingClient.onPeerGone?.((podId, session) => this.#handleGone(podId, session))
       this.#signalingClient.onPeerRegistered?.((podId) => this.#handleRegistered(podId))
       this.#signalingClient.onAnswer?.((data, fromPodId) => {
         const entry = this.#peerConnections.get(fromPodId)
@@ -1480,6 +1533,12 @@ export class HandshakeCoordinator {
    * When the signalling server says during the call that the peer has left and registered again (its page was reloaded), the new
    * page gets a fresh offer, or is asked for one. The same when the peer was not there and comes.
    *
+   * A connection that is open is given back, with one exception. If the server has said since then that the peer left and registered
+   * again, its page may be a new one that does not know the connection. Then the call first tries to make another connection beside
+   * it, and resolves with that if it opens. If the peer has not reacted after 3 s, or no connection has come of it after 10 s, the call
+   * resolves with the one that was there, and the next calls do so at once. The earlier connection is not closed: a new one proves nothing about the earlier one. What was
+   * found out about the peer over the earlier one, such as who it is, does not hold for the new one: check that again.
+   *
    * @param {string} remotePodId - Target peer identifier
    * @param {object} [opts]
    * @param {object} [opts.endpoints] - Map of transport type -> constructor opts
@@ -1488,7 +1547,8 @@ export class HandshakeCoordinator {
    * @param {number} [opts.timeout=30000] - The time for the whole dial in ms. Then the call rejects with `code: 'CONNECTION_TIMEOUT'`,
    *   and the attempt is closed, unless another call for the same peer has more time. When the signalling server refused the
    *   registration, so that the peer did not get the offer or the request for one, it rejects at once with `code: 'REGISTRATION_REFUSED'`.
-   * @returns {Promise<{ transport: object, sessionInfo: object }>}
+   * @returns {Promise<{ transport: object, sessionInfo: object, previous?: object }>} `previous`: the transport of an earlier
+   *   connection with this peer that was still open when this one was made beside it.
    */
   async connectToPeer(remotePodId, opts = {}) {
     if (!this.#transportFactory) {
@@ -1497,7 +1557,140 @@ export class HandshakeCoordinator {
     if (!this.#signalingClient) {
       throw new Error('SignalingClient is required for connectToPeer')
     }
+    const current = this.#current(remotePodId)
+    if (current?.back && !current.checked) {
+      this.#onLog(2, `${remotePodId} was away and is back: looking whether it still has the connection`)
+      current.checked = true
+      return this.#orStayed(remotePodId, this.#beside(remotePodId, () => this.#dial(remotePodId, opts), current))
+    }
+    const stayed = this.#stayed.get(remotePodId)
+    if (stayed && !isOpen(stayed.entry)) this.#endLook(remotePodId)
+    if (!this.#stayed.has(remotePodId)) return this.#dial(remotePodId, opts)
+    if (isOpen(stayed.entry) && this.#lookIsOver(remotePodId, stayed)) return stayed.entry.promise
+    return this.#orStayed(remotePodId, this.#beside(remotePodId, () => this.#dial(remotePodId, opts)))
+  }
 
+  /**
+   * Make a connection while an open one with the same peer stays.
+   * @param {string} remotePodId
+   * @param {() => Promise<object>} attempt
+   * @param {PeerEntry} [entry] - The open one, if it is not in `#stayed` yet.
+   * @returns {Promise<object>} What `attempt` returned.
+   */
+  #beside(remotePodId, attempt, entry) {
+    if (entry) {
+      const looked = { entry, attempts: 0, waiting: 0, silentAt: Date.now() + RETURN_CHECK_MS }
+      this.#stayed.set(remotePodId, looked)
+      this.#peerConnections.delete(remotePodId)
+      const closed = () => { if (!isOpen(entry)) this.#handleStayedClosed(remotePodId, looked) }
+      const { transport } = entry
+      if (typeof transport.onClose === 'function') transport.onClose(closed)
+      else if (typeof transport.on === 'function') transport.on('close', closed)
+    }
+    const stayed = this.#stayed.get(remotePodId)
+    stayed.attempts += 1
+    const made = attempt()
+    const settled = () => {
+      stayed.attempts -= 1
+      if (stayed.attempts > 0 || this.#stayed.get(remotePodId) !== stayed) return
+      this.#stayed.delete(remotePodId)
+      if (isOpen(stayed.entry) && !this.#peerConnections.has(remotePodId)) this.#peerConnections.set(remotePodId, stayed.entry)
+    }
+    made.then(settled, settled)
+    return made
+  }
+
+  /** What `made` resolves to, or the connection that stayed: when `made` fails, or the look is over. `made` goes on then. */
+  #orStayed(remotePodId, made) {
+    const stayed = this.#stayed.get(remotePodId)
+    const { entry } = stayed
+    return new Promise((resolve, reject) => {
+      stayed.waiting += 1
+      let timer
+      const look = () => {
+        if (!isOpen(entry)) return
+        if (this.#lookIsOver(remotePodId, stayed)) resolve(entry.promise)
+        else timer = setTimeout(look, Math.max(50, Math.min(500, stayed.silentAt - Date.now())))
+      }
+      look()
+      made.then(resolve, (err) => {
+        if (isOpen(entry)) resolve(entry.promise)
+        else reject(err)
+      }).finally(() => clearTimeout(timer))
+    }).finally(() => { stayed.waiting -= 1 })
+  }
+
+  /** Whether a dial has waited long enough for a new page beside an open connection. */
+  #lookIsOver(remotePodId, { silentAt }) {
+    return Date.now() >= silentAt + (this.#isReacting(remotePodId) ? RETURN_REACTING_MS - RETURN_CHECK_MS : 0)
+  }
+
+  /**
+   * The connection that stayed has closed while another one was tried. If the peer had it too, it has ignored the offer, or the
+   * request for one, and nothing comes of that. A dial that still waits goes on with a new one. If none waits, the attempt is left for
+   * a page that is slow to answer, until somebody dials (see `#endLook()`).
+   */
+  #handleStayedClosed(remotePodId, stayed) {
+    if (this.#stayed.get(remotePodId) !== stayed || stayed.waiting === 0 || this.#isReacting(remotePodId)) return
+    const entry = this.#peerConnections.get(remotePodId)
+    if (!entry) this.#requestOffer(remotePodId)
+    else if (entry.looks && entry.transport) this.#offerAgain(remotePodId, entry)
+  }
+
+  /**
+   * End an attempt beside a connection that stayed, if nobody has reacted to it and no dial waits for it, so that a new one can begin.
+   * @param {string} remotePodId
+   * @returns {boolean} Whether there was one, and it is over.
+   */
+  #endLook(remotePodId) {
+    const stayed = this.#stayed.get(remotePodId)
+    const entry = this.#peerConnections.get(remotePodId)
+    if (!stayed || stayed.waiting > 0 || this.#isReacting(remotePodId) || (entry && !entry.looks)) return false
+    if (isOpen(stayed.entry) && !this.#lookIsOver(remotePodId, stayed)) return false // it may still be on its way
+    this.#stayed.delete(remotePodId)
+    entry?.end()
+    if (isOpen(stayed.entry)) this.#peerConnections.set(remotePodId, stayed.entry)
+    return true
+  }
+
+  /** Give up the offer that is out, and let the same dial make a new one. */
+  #offerAgain(remotePodId, entry) {
+    entry.returned = entry.transport
+    closeQuietly(entry.transport)
+    // The close has taken this entry out. The dial goes on, so a request that comes right now is not for a new one.
+    if (!this.#peerConnections.has(remotePodId)) this.#peerConnections.set(remotePodId, entry)
+  }
+
+  /** Whether the peer has answered an offer since, or sent one that is being answered. */
+  #isReacting(remotePodId) {
+    const entry = this.#peerConnections.get(remotePodId)
+    return Boolean(entry && ('offer' in entry || entry.answered))
+  }
+
+  /** Whether the open connection that a peer says it still has is open here too. Then its offer, or request for one, is only to find that out. */
+  #stillHas(remotePodId, keeps) {
+    if (typeof keeps !== 'string') return false
+    const has = [this.#peerConnections.get(remotePodId), this.#stayed.get(remotePodId)?.entry].some((entry) => entry && isOpen(entry) && nameOf(entry) === keeps)
+    if (has) this.#onLog(2, `${remotePodId} still has the connection that is open here`)
+    return has
+  }
+
+  /** The signalling client for an offer: with a connection that stays, the offer names it. */
+  #offeringSignaler(remotePodId) {
+    const stayed = this.#stayed.get(remotePodId)
+    const keeps = stayed && isOpen(stayed.entry) ? nameOf(stayed.entry) : undefined
+    if (keeps === undefined) return this.#signalingClient
+    return new Proxy(this.#signalingClient, {
+      get(client, key) {
+        if (key === 'sendOffer') return (to, offer) => client.sendOffer(to, { type: offer.type, sdp: offer.sdp, keeps })
+        const value = Reflect.get(client, key, client)
+        return typeof value === 'function' ? value.bind(client) : value
+      },
+    })
+  }
+
+  /** `connectToPeer()` without a look at a connection that stays. */
+  async #dial(remotePodId, opts) {
     const timeout = Math.min(opts.timeout || DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
 
     // Glare handling (#202): reuse whatever negotiation with this
@@ -1556,7 +1749,7 @@ export class HandshakeCoordinator {
       const transport = await this.#transportFactory.negotiate(
         this.#localPodId,
         remotePodId,
-        this.#signalingClient,
+        this.#offeringSignaler(remotePodId),
         endpointOpts,
       )
       if (entry.over) {
@@ -1565,6 +1758,8 @@ export class HandshakeCoordinator {
       }
       entry.transport = transport
       entry.gone = false
+      const stayed = this.#stayed.get(remotePodId)
+      entry.looks = Boolean(stayed && isOpen(stayed.entry))
       this.#forgetWhenClosed(remotePodId, entry, transport)
 
       // TransportFactory.negotiate() returns a transport that has been
@@ -1639,12 +1834,17 @@ export class HandshakeCoordinator {
    * 5 s after the offer, the peer had closed it and dialled again, and the offer is announced as `incoming` once more. After a
    * close on this side it is not.
    *
+   * It is different when the signalling server has said since then that the peer left and registered again: its page may be a new one.
+   * Then an offer is answered on a connection of its own, beside the open one. That one is not closed, whoever sent the offer, and if
+   * the new one does not open it stays in use. Once the new one is open, `connectToPeer()` returns that. Who the peer is has to be
+   * checked again on it.
+   *
    * @param {string} remotePodId - Initiating peer identifier
    * @param {object} offer - SDP offer, or the request as `incoming` delivered it
    * @param {object} [opts]
    * @param {object[]} [opts.iceServers] - Overrides the constructor default
    * @param {'all'|'relay'} [opts.iceTransportPolicy] - Overrides the constructor default
-   * @returns {Promise<{ transport: object, sessionInfo: object }>}
+   * @returns {Promise<{ transport: object, sessionInfo: object, previous?: object }>} `previous`: as from `connectToPeer()`
    */
   async acceptConnection(remotePodId, offer, opts = {}) {
     if (!this.#transportFactory) {
@@ -1656,8 +1856,21 @@ export class HandshakeCoordinator {
 
     // The peer may not offer and asked us to. connectToPeer() reuses a
     // negotiation that has started since, so a repeated request is harmless.
-    if (offer?.type === REQUEST_OFFER) return this.connectToPeer(remotePodId, opts)
+    const open = this.#current(remotePodId)
+    if (offer?.type === REQUEST_OFFER) {
+      if (open?.back) open.checked = false
+      return this.connectToPeer(remotePodId, opts)
+    }
+    if (open?.back && 'offer' in open && open.offer?.sdp !== offer?.sdp && !open.replaced.has(offer?.sdp) && isUsableOffer(offer)) {
+      this.#onLog(2, `${remotePodId} was away and is back: answering its offer beside the open connection`)
+      return this.#beside(remotePodId, () => this.#accept(remotePodId, offer, opts), open)
+    }
+    if (this.#stayed.has(remotePodId)) return this.#beside(remotePodId, () => this.#accept(remotePodId, offer, opts))
+    return this.#accept(remotePodId, offer, opts)
+  }
 
+  /** `acceptConnection()` of an offer, without a look at a connection that stays. */
+  async #accept(remotePodId, offer, opts) {
     // Glare handling (#202): mirror connectToPeer()'s dedup.
     const existing = this.#current(remotePodId)
     if (existing) {
@@ -1732,8 +1945,17 @@ export class HandshakeCoordinator {
     entry.next = next
     if (entry.connected || entry.startedAt === null) return
     this.#onLog(2, `New offer from ${remotePodId}: it replaces the one that is being answered`)
+    this.#replaceInTime(entry)
+  }
+
+  /** Let `entry.next` take over when the attempt under way has had its time. */
+  #replaceInTime(entry) {
+    const verified = (offer) => this.#verifiedOffers.has(offer)
     clearTimeout(entry.replaceTimer)
-    const time = verified(entry.offer) && !verified(next.offer) ? VERIFIED_ANSWER_MS : ANSWER_TURN_MS
+    const unsure = verified(entry.offer) && !verified(entry.next.offer)
+    // The page that made it has left the server, and the newer one is not from that page: nobody is there to finish the first.
+    if (!unsure && this.#goneOffers.has(entry.offer) && !this.#goneOffers.has(entry.next.offer)) return entry.abort(REPLACED)
+    const time = unsure ? VERIFIED_ANSWER_MS : ANSWER_TURN_MS
     const replaceAfter = (ms) => {
       const wait = entry.startedAt + ms - Date.now()
       if (wait > 0) entry.replaceTimer = setTimeout(replaceAfter, timerMs(wait), ms)
@@ -1741,6 +1963,21 @@ export class HandshakeCoordinator {
       else entry.abort(REPLACED)
     }
     replaceAfter(time)
+  }
+
+  /**
+   * The server says that a signalling connection of a peer has closed. The page may live on, so nothing ends because of it. It only
+   * takes away the time that an answer to it would have before a newer offer replaces it.
+   * @param {string} remotePodId
+   * @param {string} session
+   */
+  #handleGone(remotePodId, session) {
+    const entry = this.#peerConnections.get(remotePodId)
+    if (!entry || !('offer' in entry) || entry.connected) return
+    for (const offer of [entry.offer, entry.next?.offer]) {
+      if (offer && this.#sessionOf.get(offer) === session) this.#goneOffers.add(offer)
+    }
+    if (entry.next && entry.startedAt !== null && this.#goneOffers.has(entry.offer)) this.#replaceInTime(entry)
   }
 
   /**
@@ -1787,7 +2024,9 @@ export class HandshakeCoordinator {
     const asking = this.#asking.get(remotePodId)
     if (asking) asking.gone = false
     try {
-      this.#signalingClient.requestOffer?.(remotePodId)
+      const stayed = this.#stayed.get(remotePodId)
+      const keeps = stayed && isOpen(stayed.entry) ? nameOf(stayed.entry) : undefined
+      this.#signalingClient.requestOffer?.(remotePodId, ...(keeps === undefined ? [] : [{ keeps }]))
     } catch (e) {
       this.#onLog(1, `Could not ask ${remotePodId} for an offer: ${e?.message ?? e}`)
     }
@@ -1795,7 +2034,7 @@ export class HandshakeCoordinator {
 
   /** The peer waits for an answer that will not come, or for a connection that is gone. A dial that waits here still asks for an offer, in case the peer has given up. */
   #sayOfferFailed(remotePodId, offer) {
-    const iceUfrag = /^a=ice-ufrag:(\S+)/m.exec(offer?.sdp)?.[1]
+    const iceUfrag = iceUfragOf(offer)
     if (!iceUfrag || this.#signalingClient.connected === false) return
     try {
       this.#signalingClient.sendOfferFailed?.(remotePodId, iceUfrag)
@@ -2026,8 +2265,9 @@ export class HandshakeCoordinator {
   #handleOfferRequest(remotePodId) {
     // Not ours to send: honouring it would bring glare back.
     if (!remotePodId || !this.#isDesignatedOfferer(remotePodId)) return
+    this.#endLook(remotePodId) // the peer has no connection any more, and has ignored that offer while it had one
     const existing = this.#current(remotePodId)
-    if (existing) {
+    if (existing && !existing.back) {
       this.#onLog(2, `Ignoring offer request from ${remotePodId}: already negotiating or connected`)
       if (existing.failed) existing.askedAgain = true
       // Before its answer, the peer asks for the offer that is on its way (glare). After it, it has closed and dials again.
@@ -2057,6 +2297,7 @@ export class HandshakeCoordinator {
     if (asking) asking.gone = true
     const entry = this.#peerConnections.get(remotePodId)
     if (entry && !('offer' in entry) && !entry.connected) entry.gone = true
+    for (const one of [entry, this.#stayed.get(remotePodId)?.entry]) if (one?.connected) one.away = true
   }
 
   /**
@@ -2070,6 +2311,12 @@ export class HandshakeCoordinator {
    */
   #handleRegistered(remotePodId) {
     const since = Date.now()
+    const stayed = this.#stayed.get(remotePodId)
+    if (stayed?.entry.away) stayed.silentAt = since + RETURN_CHECK_MS // a dial that looks already goes on, and this may be another page
+    for (const one of [this.#peerConnections.get(remotePodId), stayed?.entry]) {
+      // A connection over a direct endpoint does not need the server, and notices the end of the page itself.
+      if (one?.connected && one.away && one.transport.type === 'webrtc') Object.assign(one, { away: false, back: true, checked: false })
+    }
     const asking = this.#asking.get(remotePodId)
     if (asking?.gone) {
       clearTimeout(asking.timer)
@@ -2093,10 +2340,7 @@ export class HandshakeCoordinator {
       const left = Math.max(untilRepeat(entry), entry.answered ? entry.answeredAt + SLOW_ANSWER_MS - Date.now() : 0)
       if (left > 0) return wait(left)
       countRepeat(entry)
-      entry.returned = transport
-      closeQuietly(transport)
-      // The close has taken this entry out. The dial goes on, so a request that comes right now is not for a new one.
-      if (!this.#peerConnections.has(remotePodId)) this.#peerConnections.set(remotePodId, entry)
+      this.#offerAgain(remotePodId, entry)
     }
     const wait = (ms) => {
       clearTimeout(entry.againTimer)
@@ -2251,8 +2495,10 @@ export class HandshakeCoordinator {
     }
     entry.connected = true
     this.#onLog(2, message)
-    this.#fire('connected', { remotePodId, transport, sessionInfo })
-    return { transport, sessionInfo }
+    const stayed = this.#stayed.get(remotePodId)
+    const previous = stayed && isOpen(stayed.entry) ? { previous: stayed.entry.transport } : {}
+    this.#fire('connected', { remotePodId, transport, sessionInfo, ...previous })
+    return { transport, sessionInfo, ...previous }
   }
 
   /**
