@@ -70,6 +70,19 @@ describe('named data channels (#115)', () => {
     assert.throws(() => c.openChannel('ok'), /already open/)
   })
 
+  it('a name can be opened again as soon as the channel is closing, and the end of the old one does not touch the new one', async () => {
+    const c = await offerer()
+    const old = c.openChannel('t')
+    old.readyState = 'closing' // the other side has closed it; the event comes later
+    const next = c.openChannel('t')
+    assert.notEqual(next, old)
+    old.close()
+    c.send('x', { channel: 't' })
+    assert.deepEqual([old.sent.length, next.sent.length], [0, 1])
+    assert.deepEqual(c.channels, ['control', 'bulk', 't'])
+    assert.throws(() => c.openChannel('t'), /already open/)
+  })
+
   it('requires a peer connection', () => {
     const c = new WebRTCPeerConnection({ localPodId: 'a', remotePodId: 'b' })
     assert.throws(() => c.openChannel('t'), /No peer connection/)

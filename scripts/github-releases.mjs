@@ -29,9 +29,8 @@ export function changelogEntry(changelog, version) {
   return lines.slice(start + 1, length < 0 ? undefined : start + 1 + length).join('\n').trim()
 }
 
-/** Whether the same request can work later. */
-const isPassing = (status, headers) => status >= 500 || status === 429 || status === 408 ||
-  (status === 403 && (headers.has('retry-after') || headers.get('x-ratelimit-remaining') === '0'))
+/** Whether the same request can work later. GitHub also answers 403 when there were too many requests, not always with a header that says so. */
+const isPassing = (status, text) => status >= 500 || status === 429 || status === 408 || (status === 403 && !text.includes('Resource not accessible'))
 
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms) })
 
@@ -45,7 +44,7 @@ async function withTries(what, run, { wait = sleep, tries = 6, log = console.log
       return await run()
     } catch (err) {
       if (err instanceof Final) throw err
-      if (n === tries) throw new Error(`${what}: ${err.message} (${tries} tries)`)
+      if (n >= tries) throw Object.assign(new Error(`${what}: ${err.message} (${tries === 1 ? '1 try' : `${tries} tries`})`), { refused: err.refused })
       const ms = Math.min(Math.max((err.after ?? 0) * 1000, 2000 * 2 ** (n - 1)), 120_000)
       log(`${what}: ${err.message}; trying again in ${ms / 1000} s`)
       await wait(ms)
@@ -67,8 +66,8 @@ export function request(url, { fetch = globalThis.fetch, wait, tries, log, ...in
     } catch (err) {
       throw new Error(err.cause?.message ?? err.message)
     }
-    if (isPassing(response.status, response.headers)) {
-      throw Object.assign(new Error(`HTTP ${response.status} ${text.slice(0, 200)}`), { after: Number(response.headers.get('retry-after')) || 0 })
+    if (isPassing(response.status, text)) {
+      throw Object.assign(new Error(`HTTP ${response.status} ${text.slice(0, 200)}`), { after: Number(response.headers.get('retry-after')) || 0, refused: response.status === 403 })
     }
     let body = null
     try { body = JSON.parse(text) } catch { /* not JSON */ }
@@ -173,7 +172,8 @@ function byHand({ tag, name, version, commit, tagged }, repository, err) {
  * @param {{ api: string, token: string, repository: string, hasTag: (tag: string) => boolean, commitOf: (tag: string) => string, makeTag: (tag: string, commit: string) => void, pushTag: (tag: string) => void, versionAt: (commit: string, dir: string) => string|null, dryRun?: boolean, log?: (line: string) => void }} options
  * @returns {Promise<{ made: string[], there: string[], unpublished: string[], failed: { tag: string, problem: string, help: string[] }[] }>}
  */
-export async function makeReleases(packages, { api, token, repository, hasTag, commitOf, makeTag, pushTag, versionAt, dryRun = false, log = console.log, ...more }) {
+export async function makeReleases(packages, { api, token, repository, hasTag, commitOf, makeTag, pushTag, versionAt, dryRun = false, log = console.log, ...options }) {
+  const more = { ...options }
   const result = { made: [], there: [], unpublished: [], failed: [] }
   const headers = { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', ...(token ? { authorization: `Bearer ${token}` } : {}) }
   const ask = (path, init) => request(`${api}${path}`, { headers, log, ...more, ...init })
@@ -209,6 +209,7 @@ export async function makeReleases(packages, { api, token, repository, hasTag, c
       result.made.push(tag)
     } catch (err) {
       log(`${tag}: ${err.message}`)
+      if (err.refused) more.tries = 1 // waiting did not help, and there are many packages
       result.failed.push({ tag, problem: err.message, help: byHand(state, repository, err) }) // the others still get theirs
     }
   }
