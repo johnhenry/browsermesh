@@ -192,10 +192,13 @@ These events tell an admin that something did not work out:
 | Event | When | What to do |
 | --- | --- | --- |
 | `cloud-storage:admin-not-told` (`{ bucket, to, neverAnswered }`), `mesh-kv:admin-not-told` (`{ storeId, to, neverAnswered }`) | The logs of this admin and the connected admin `to` could not be made the same after several tries. It comes once for each connection. The next try is when `to` connects or sends a message, or when something is granted | With `neverAnswered: true` nothing has ever come back from `to`: check that it has opened the store, with `founder`, and that it runs `apps` 0.32.0 or later. Else check that it still has the store open |
-| `cloud-storage:revocation-overridden`, `mesh-kv:revocation-overridden` | A grant by another admin arrived that is newer than your revocation, for example because its clock is ahead. The peer has access again | Call `revoke()` again if the revocation should hold |
+| `cloud-storage:grant-held-back`, `mesh-kv:grant-held-back` (since 0.39.0) | A grant does not count: the admin that made it did not know that another one had revoked the same. Also for a `grant()` right after the start, before the logs of the others have come | Call `grant()` again if the access is meant. Once is enough |
+| `cloud-storage:revocation-overridden`, `mesh-kv:revocation-overridden` | Another admin, who knew of your revocation, has granted the same again. The peer has access again | Call `revoke()` again if the revocation should hold |
 | `cloud-storage:revocation-ignored`, `mesh-kv:revocation-ignored` | You had been removed as an admin and did not know it yet, so your revocation does not count | Ask an admin to revoke |
 
-The revocation events cover only what was revoked since the store was opened. After a reload nobody is told, so if the clocks may differ, call `revoke()` again when the admins are connected. With `createGrantLogService()` directly, their names start with `grant-log:`.
+The revocation events cover only what was revoked since the store was opened. After a reload nobody is told of those; `grant-held-back` comes again. With `createGrantLogService()` directly, their names start with `grant-log:`.
+
+Update all admins of a bucket or store to 0.39.0 together. Before, the clocks decided: a grant by an admin whose clock was ahead could give a revoked peer its access back. See [the README](../../packages/browsermesh-apps/README.md#cloudstorage-bucket-authorization-and-key-distribution) for what happens with an earlier release among them.
 
 No event does not mean that every admin has the grants. Before `apps` 0.36.0 a store reported an admin that was not told only to `onLog`, and said nothing of one that had never answered.
 

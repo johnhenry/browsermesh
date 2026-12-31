@@ -265,6 +265,8 @@
  *     `grant-log:revocation-overridden`, see there; `scopes` as in `revoke()`.
  *   - `cloud-storage:revocation-ignored` `{bucket, pubKey, scopes}` --
  *     `grant-log:revocation-ignored`, the same way.
+ *   - `cloud-storage:grant-held-back` `{bucket, pubKey, scopes, by}` --
+ *     `grant-log:grant-held-back`, the same way.
  *   - `cloud-storage:admin-not-told` `{bucket, to, neverAnswered}` --
  *     `grant-log:admin-not-told`, see there.
  *
@@ -620,6 +622,9 @@ export class CloudStorage {
       },
       onReady: (api) => { grantLogApi = api },
       onLog: this.#onLog,
+    }))
+    grantLogHandle.on('grant-log:grant-held-back', ({ pubKey, scopes, by }) => this.#events.emit('cloud-storage:grant-held-back', {
+      bucket, pubKey, scopes: scopes.map((scope) => scope.slice(this.#resource.length + 1)), by,
     }))
     grantLogHandle.on('grant-log:admin-not-told', ({ to, neverAnswered }) => this.#events.emit('cloud-storage:admin-not-told', { bucket, to, neverAnswered }))
     // `onReady` above runs synchronously inside `attach()` (see

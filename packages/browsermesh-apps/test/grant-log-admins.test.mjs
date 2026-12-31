@@ -13,6 +13,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { createGrantLogService } from '../src/grant-log.mjs'
+import { createGrantLogService as createOldGrantLogService } from 'browsermesh-apps-0.38.1'
 import { attachService } from '../src/mesh-service.mjs'
 import { MAX_LINK_MESSAGE_BYTES } from '../src/internal/link-limits.mjs'
 import { PeerRegistry } from '../src/peer-registry.mjs'
@@ -107,9 +108,9 @@ function createLinks({ drop } = {}) {
 
 /**
  * `count` admins; the first one made the log, with `records` grants more. All are connected, and have the log.
- * `atOnce`: they are made admins at the same moment, with this download rate.
+ * `atOnce`: they are made admins at the same moment, with this download rate. `old`: these run the release before `after` in the records.
  */
-async function createAdmins(t, count, { records = 0, atOnce, ...opts } = {}) {
+async function createAdmins(t, count, { records = 0, atOnce, old = [], ...opts } = {}) {
   const links = createLinks(opts)
   const admins = []
   for (let i = 0; i < count; i += 1) {
@@ -118,7 +119,7 @@ async function createAdmins(t, count, { records = 0, atOnce, ...opts } = {}) {
     const node = links.node({ podId, wallet })
     const admin = { podId, node, api: null, handle: null, notTold: [], silent: [] }
     admin.open = () => {
-      admin.handle = attachService(node, null, createGrantLogService({
+      admin.handle = attachService(node, null, (old.includes(i) ? createOldGrantLogService : createGrantLogService)({
         resource: RESOURCE,
         founder: admins[0]?.podId ?? podId,
         onReady: (api) => { admin.api = api },
@@ -734,5 +735,45 @@ describe('one peer does not hold up the others', { concurrency: true }, () => {
     // And it still hears of a grant, when those that wait are answered or refused.
     await alice.api.grant('dave', 'read')
     await waitFor(() => knows('dave', 'read')(bob), 'bob knows of it', 40_000)
+  })
+})
+
+describe('admins of an earlier release among them, which keep no record of what others knew (#657)', () => {
+  const inFull = ({ api }) => api.toJSON().elements.filter(({ element }) => JSON.parse(element).after).length
+  const transfers = (links) => links.sent.filter(({ data }) => data.page || data.want).length
+
+  it('they have the same rights, and nobody goes on sending the log, nor when they connect again', { timeout: 60_000 }, async (t) => {
+    const { links, admins } = await createAdmins(t, 4, { records: 300, old: [1, 3] })
+    await admins[2].api.revoke('someone', 'extra-7')
+    await waitFor(() => admins.every((admin) => !knows('someone', 'extra-7')(admin)), 'all know that it was revoked')
+    await admins[1].api.revoke('someone', 'extra-8')
+    await waitFor(() => admins.every((admin) => !knows('someone', 'extra-8')(admin)), 'all know that too')
+    await sleep(2000)
+    links.sent.length = 0
+    await sleep(3000)
+    assert.equal(transfers(links), 0)
+    for (const [i, a] of admins.entries()) for (const b of admins.slice(i + 1)) { links.disconnect(a.podId, b.podId); links.connect(a.podId, b.podId) }
+    await sleep(3000)
+    // Each tells the revocations and who is an admin again, as ever (6 of 306 records). Nobody asks for the log.
+    assert.ok(links.sent.some(({ data }) => data.have))
+    assert.deepEqual(links.sent.filter(({ data }) => data.want || data.orSet?.elements.length > 6), [])
+  })
+
+  it('one that has the log from them only gets the rest from the first one that has it', { timeout: 60_000 }, async (t) => {
+    const { links, admins } = await createAdmins(t, 3, { records: 50, old: [1] })
+    const [first, old, last] = admins
+    links.disconnect(first.podId, last.podId)
+    await first.api.revoke('someone', 'extra-7').catch(() => {})
+    await waitFor(() => !knows('someone', 'extra-7')(old), 'the old one knows')
+    old.api.syncWith(last.podId).catch(() => {})
+    await waitFor(() => !knows('someone', 'extra-7')(last), 'the last one knows')
+    assert.equal(inFull(last), inFull(first) - 1)
+    links.connect(first.podId, last.podId)
+    await waitFor(() => inFull(last) === inFull(first), 'it has the whole records')
+    assert.equal(last.api.toJSON().elements.length, first.api.toJSON().elements.length)
+    await sleep(2000)
+    links.sent.length = 0
+    await sleep(3000)
+    assert.equal(transfers(links), 0)
   })
 })

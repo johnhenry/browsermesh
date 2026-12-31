@@ -23,6 +23,9 @@
  *     signedByPubKeyBytes: string,// base64url raw Ed25519 public key of `signedBy`
  *     signature: string,          // base64url Ed25519 signature over the canonical
  *                                 // JSON of {pubKey, scope, action, at, signedBy}
+ *     v: 2,                       // since 0.39.0, with the next two: see
+ *     after: string[],            // "What a record knew"
+ *     signature2: string,         // the same over all of the above but signedByPubKeyBytes
  *   }
  *
  * `signedByPubKeyBytes` is the one addition beyond the plan's literal
@@ -98,20 +101,8 @@
  *     kept, but never becomes an effective grant, and therefore never
  *     reaches `PeerRegistry`; `mergeFrom()` does not keep it).
  *
- * For each (pubKey, scope) pair, the LAST record reached in this order
- * (that was actually authorized) determines the current effective action
- * (`grant` or `revoke`) -- a simple per-key last-write-wins, deliberately
- * mirroring `LWWMap`'s own already-accepted-as-a-known-limitation semantics
- * (see the plan's Design decisions section) rather than inventing a
- * different conflict model for this log.
- *
- * Known limitation (documented, not silently assumed correct, matching the
- * family's existing convention for `LWWMap`): `at` is caller-supplied, not
- * server-clock-arbitrated. A peer with a fast clock can make its own
- * grant/revoke "win" a race it was not actually causally after. This is the
- * same class of limitation already accepted for `LWWMap` in this plan's
- * Design decisions section, applied consistently here rather than solved
- * differently in one CRDT and not the other.
+ * What the authorized records about one (pubKey, scope) pair come to, `weigh()`
+ * decides: see "What a record knew".
  *
  * Known limitation (revocation is not retroactive): once a record has been
  * applied while its `signedBy` held admin authority, revoking that admin's
@@ -122,20 +113,34 @@
  * requires an explicit revoke record for those specific scopes. This
  * mirrors `PeerRegistry`'s own capability-token model, where a granted
  * token lives until it is itself explicitly revoked. It also means that
- * revoking `admin` relies on the revoked identity's own `at` values: this
- * record format holds nothing that shows which records a revoke had seen. To
- * cut off an admin that is no longer trusted, create a new resource.
+ * revoking `admin` relies on the revoked identity's own `at` values: whether
+ * a signer was an admin is decided by the time in the record. To cut off an
+ * admin that is no longer trusted, create a new resource.
  *
  * ---------------------------------------------------------------------------
- * Concurrent grant+revoke of the same scope: "sensible" is defined here as
- * plain last-write-wins by `at` (see above), with `revoke` winning a same-
- * `at` tie against `grant`. A later grant with a strictly greater `at` DOES
- * re-authorize after a revoke (revoke is not a permanent, one-way tombstone
- * the way `PeerRegistry`'s own capability tokens are for a single peer's
- * local grants) -- because a replicated, multi-admin resource legitimately
- * needs "un-revoke", e.g. an admin overturning another admin's revoke.
- * Whichever authorized record has the latest `at` for that exact
- * (pubKey, scope) pair simply wins, symmetrically in both directions.
+ * What a record knew (#657): the clocks of two admins differ, so `at` does not
+ * show whether a grant was made after a revocation or without knowing of it.
+ * So a record names the ones about the same scope of the same peer that its
+ * signer held and that no other of them names (`after`, by the hash of what
+ * `signature` covers). It knows these, and what they knew.
+ *
+ *   - A revocation counts until a grant knows it. When the two were made
+ *     without knowing of each other, the revocation counts, whatever the
+ *     clocks say. An admin that knows of it can grant again.
+ *   - What a grant names may not be here yet. Then it does not count over a
+ *     revocation, and it is judged again with every record that arrives.
+ *   - `after` has at most 64 names. If there are more, the signer first makes
+ *     records of the same kind that know a part of them. Nothing is left out.
+ *   - A grant that does not count for this reason is reported once
+ *     (`grant-log:grant-held-back`), unless a revocation knows it. After both
+ *     admins have the same records, one `grant()` is enough.
+ *   - Releases before 0.39.0 have records without `after`, and drop it from
+ *     those that they pass on; `signature` is for them. Among such records the
+ *     later `at` counts, and a revocation on a tie. Such a grant never counts
+ *     over a revocation that has `after`. Such a revocation is judged by its
+ *     `at`, so whoever takes `after` out of a revocation can make a grant count
+ *     that is later by its clock. He could also not pass it on at all. A log
+ *     that has the whole record never takes the copy for it.
  *
  * ---------------------------------------------------------------------------
  * Admin bootstrapping: the peer that locally creates a bucket (or, more
@@ -289,15 +294,21 @@
  *     grant and is worth a dashboard being able to distinguish.
  *
  *   - `grant-log:revocation-overridden` `{resource, pubKey, scopes, by}` -- a
- *     grant arrived that is newer than a `revoke()` made here, so `pubKey` has
- *     `scopes` again. `by`: the admins that signed it. They may have known of
- *     the revocation or not, the records do not say. If it should hold, call
+ *     grant arrived that counts over a `revoke()` made here, so `pubKey` has
+ *     `scopes` again. `by`: the admins that signed it. They knew of the
+ *     revocation. If it should hold, call
  *     `revoke()` again. Only for what was revoked since this log was opened,
  *     and once for each `revoke()`.
  *   - `grant-log:revocation-ignored` `{resource, pubKey, scopes}` -- a
  *     `revoke()` made here does not count, as it turned out that this one was
  *     no admin any more, so `pubKey` has `scopes` again. An admin has to
  *     revoke them. With the same limits.
+ *   - `grant-log:grant-held-back` `{resource, pubKey, scopes, by}` -- grants of
+ *     `scopes`, signed by the admins `by`, do not count, as they were made
+ *     without knowing of a revocation. That is so for a `grant()` right after
+ *     the start, before the logs of the other admins have come. If the access
+ *     is meant, call `grant()` again now: this log has the revocation. Told by
+ *     every admin that holds both, once for each grant, and again after a reload.
  *   - `grant-log:revocations-confirmed` `{resource, by}` -- the peer `by` has
  *     confirmed every revocation held here.
  *   - `grant-log:admin-not-told` `{resource, to, neverAnswered}` -- the logs of
@@ -331,6 +342,12 @@ const ADMIN_ACTION = 'admin'
 
 /** A larger record is neither made nor taken from a peer: it has to fit a page. */
 const MAX_RECORD_BYTES = 64 * 1024
+
+/** The form of a record that says what its signer knew, and how many records it can name. */
+const RECORD_VERSION = 2
+const MAX_AFTER = 64
+/** Of the records that do not say it, the newest are named, if there is room. They are judged by their time in any case. */
+const MAX_OLD_NAMED = 16
 
 /** An `at` above this cannot be counted up from. */
 const MAX_AT = Number.MAX_SAFE_INTEGER - 1
@@ -457,6 +474,101 @@ function speaksForPayload(resource, founder, sender, signedBy) {
   return new TextEncoder().encode(canonicalJSON({ purpose: 'grant-log:speaks-for', resource, founder, sender, signedBy }))
 }
 
+/**
+ * What `signature2` covers: also which records its signer knew (see "What a record knew" in the module doc comment), and `signature`.
+ * So nobody else can change that one, and checking `signature2` is enough.
+ *
+ * @param {{pubKey: string, scope: string, action: string, at: number, signedBy: string, after: string[], signature: string}} fields
+ * @returns {string}
+ */
+function knownPayloadOf({ pubKey, scope, action, at, signedBy, after, signature }) {
+  return canonicalJSON({ pubKey, scope, action, at, signedBy, v: RECORD_VERSION, after, signature })
+}
+
+/** The name of each record that was checked or made here: the hash of what `signature` covers, so the same with and without `after`. @type {WeakMap<object, string>} */
+const names = new WeakMap()
+
+/** @param {object} record @param {Uint8Array} payload - What `signature` covers. @returns {Promise<object>} The record. */
+async function named(record, payload) {
+  names.set(record, encodeBase64url(new Uint8Array(await crypto.subtle.digest('SHA-256', payload))))
+  return record
+}
+
+/** @param {*} after @returns {boolean} Names of records, in order, each once: one way to write them. */
+function isNameList(after) {
+  return Array.isArray(after) && after.length <= MAX_AFTER && after.every((name, i) => typeof name === 'string' && /^[\w-]{43}$/.test(name) && (i === 0 || after[i - 1] < name))
+}
+
+/** The record as releases before 0.39.0 keep it and pass it on. */
+function withoutAfter({ pubKey, scope, action, at, signedBy, signedByPubKeyBytes, signature }) {
+  return { pubKey, scope, action, at, signedBy, signedByPubKeyBytes, signature }
+}
+
+/** Every record that one of `records` knew, itself or through others in `byName`. @param {Iterable<object>} records @param {Map<string, object[]>} byName @returns {Set<string>} */
+function knownTo(records, byName) {
+  const known = new Set()
+  const open = [...records]
+  while (open.length > 0) {
+    for (const name of open.pop().after ?? []) {
+      if (known.has(name)) continue
+      known.add(name)
+      open.push(...byName.get(name) ?? [])
+    }
+  }
+  return known
+}
+
+/** @param {object[]} records @returns {Map<string, object[]>} More than one only if their signer made two at the same time that knew different ones. */
+function groupByName(records) {
+  const byName = new Map()
+  for (const record of records) {
+    const same = byName.get(names.get(record))
+    if (same) same.push(record)
+    else byName.set(names.get(record), [record])
+  }
+  return byName
+}
+
+/**
+ * What counts of the records about one scope of one peer, all signed by somebody who was an admin (see "What a record knew").
+ * @param {object[]} records - In order.
+ * @returns {{last: object, granted: boolean, since: number|undefined, heldBack: object[]}} `last`: the record that counts. `since`:
+ *   the `at` of the revocation that took it away. `heldBack`: grants that do not count, as they did not know of a revocation, and
+ *   no revocation knew of them.
+ */
+function weigh(records) {
+  const last = records.at(-1)
+  if (!records.some((record) => record.action === 'revoke' && record.after)) {
+    if (last.action === 'grant') return { last, granted: true, since: undefined, heldBack: [] }
+    const first = records.findLastIndex(({ action }) => action === 'grant') + 1
+    return { last, granted: false, since: records[first].at, heldBack: [] }
+  }
+  const byName = groupByName(records)
+  const isMissing = new Map(records.filter(({ action }) => action === 'revoke').map((record) => [record, true]))
+  /** Known to a grant that was looked at: it knew less. */
+  const older = new Set()
+  let missed = []
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    const grant = records[i]
+    if (grant.action !== 'grant' || !grant.after || older.has(names.get(grant))) continue
+    const known = knownTo(byName.get(names.get(grant)), byName)
+    const lacks = records.filter((record, at) => record.action === 'revoke' && !known.has(names.get(record)) && (record.after || at > i))
+    if (lacks.length === 0) return { last: grant, granted: true, since: undefined, heldBack: [] }
+    for (const name of known) older.add(name)
+    for (const record of isMissing.keys()) if (!lacks.includes(record)) isMissing.delete(record)
+    if (missed.length === 0) missed = lacks
+  }
+  const revocations = records.filter(({ action }) => action === 'revoke')
+  const known = knownTo(revocations, byName)
+  const lastKnowing = records.findLastIndex(({ action, after }) => action === 'revoke' && after)
+  return {
+    last: revocations.at(-1),
+    granted: false,
+    since: Math.min(...[...isMissing.size > 0 ? isMissing.keys() : missed].map(({ at }) => at)),
+    heldBack: records.filter((record, at) => record.action === 'grant' && !known.has(names.get(record)) && (record.after || at > lastKnowing)),
+  }
+}
+
 /** @returns {number} From 0 to 1. */
 function randomFraction() {
   return globalThis.crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32
@@ -516,6 +628,9 @@ export class GrantLog {
   /** @type {Function|null} Called after every replay. */
   #onReplay
 
+  /** @type {Function|null} */
+  #onHeldBack
+
   /**
    * Every record held, by its canonical JSON. `seq` counts up in the order in
    * which they came. `vouched`: made here, or from the complete log of an
@@ -524,6 +639,12 @@ export class GrantLog {
    */
   #records = new Map()
 
+  /** The records held that say what they knew: name -> their canonical JSON. A copy without that is not kept beside them. @type {Map<string, Set<string>>} */
+  #full = new Map()
+
+  /** Grants that do not count, as they did not know of a revocation, and that were told. @type {Map<string, Set<string>>} */
+  #heldBack = new Map()
+
   /** `seq` of the newest record. */
   #seq = 0
 
@@ -531,8 +652,11 @@ export class GrantLog {
   #newsSeq = 0
   /** `seq` of the last grant. */
   #grantsSeq = 0
-  /** @type {{version: number, hashes: Array<[number, number]>, digest: string, bytes: number}} The hashes of what `outgoing()` gives. */
-  #hashed = { version: -1, hashes: [], digest: '', bytes: 0 }
+  /**
+   * The hashes of what `outgoing()` gives. `old`: of the records as releases before 0.39.0 keep them.
+   * @type {{version: number, hashes: Array<[number, number]>, old: Array<[number, number]>, digest: string, oldDigest: string, bytes: number}}
+   */
+  #hashed = { version: -1, hashes: [], old: [], digest: '', oldDigest: '', bytes: 0 }
 
   /** @type {Set<string>} `keyOf()` of every revocation held. */
   #revoked = new Set()
@@ -567,8 +691,8 @@ export class GrantLog {
 
   /** What `hasHadAdmins()` said for which `version`. */
   #hadAdmins = { version: -1, is: false }
-  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>}} Last replayed snapshot. */
-  #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set(), revoked: new Map(), last: new Map() }
+  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>, heldBack: Map<string, object[]>}} Last replayed snapshot. */
+  #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set(), revoked: new Map(), last: new Map(), heldBack: new Map() }
 
   /** @type {string|null} The only identity whose bootstrap counts, once known -- see "Founder" in the module doc comment. */
   #founder = null
@@ -625,6 +749,8 @@ export class GrantLog {
    *   `overridden`: scopes that were revoked here and are held again, as a
    *   newer grant (signed by `by`) counts. `ignored`: scopes whose revocation
    *   here does not count, as this peer was no admin any more.
+   * @param {(grants: {pubKey: string, scopes: string[], by: string[]}) => void} [opts.onHeldBack] - Grants, signed by `by`, do not
+   *   count, as they were made without knowing of a revocation. Once for each.
    * @param {() => void} [opts.onReplay] - Called whenever records were added, when they count.
    * @param {string} [opts.founder] - podId of the peer that created the
    *   resource. Recommended on every peer, the creator included -- see the
@@ -636,7 +762,7 @@ export class GrantLog {
    *   return it; it is then the founder here too. Without a store, and without
    *   `founder`, a restarted peer learns it again from the first log it gets.
    */
-  constructor({ resource, localPodId, wallet, registry, onLog, onGrantChange, onReplay, founder, founderStore } = {}) {
+  constructor({ resource, localPodId, wallet, registry, onLog, onGrantChange, onHeldBack, onReplay, founder, founderStore } = {}) {
     if (!resource || typeof resource !== 'string') {
       throw new Error('GrantLog: resource is required and must be a non-empty string')
     }
@@ -665,6 +791,7 @@ export class GrantLog {
     this.#registry = registry
     this.#onLog = onLog || (() => {})
     this.#onGrantChange = typeof onGrantChange === 'function' ? onGrantChange : null
+    this.#onHeldBack = typeof onHeldBack === 'function' ? onHeldBack : null
     this.#onReplay = typeof onReplay === 'function' ? onReplay : null
     this.#founder = founder ?? null
     this.#founderGiven = this.#founder !== null
@@ -737,10 +864,41 @@ export class GrantLog {
   // -----------------------------------------------------------------------
 
   /**
+   * The records of a change: one, or more if it has to name more records than one can.
    * @param {{pubKey: string, scope: string, action: 'grant'|'revoke', signedByPodId: string}} fields
+   * @returns {Promise<object[]>}
+   */
+  async #buildRecords(fields) {
+    const { always, ifRoom } = this.#newestOf(fields)
+    const made = []
+    while (always.length > MAX_AFTER) {
+      const record = await this.#buildRecord(fields, always.splice(0, MAX_AFTER))
+      always.push(names.get(record))
+      made.push(record)
+    }
+    made.push(await this.#buildRecord(fields, [...always, ...ifRoom.slice(0, Math.min(MAX_OLD_NAMED, MAX_AFTER - always.length))]))
+    return made
+  }
+
+  /**
+   * What a new record about the same scope of the same peer knows. `always`: the records that say what they knew and that no other
+   * one knows. `ifRoom`: those that do not say it, the newest first.
+   * @returns {{always: string[], ifRoom: string[]}}
+   */
+  #newestOf({ pubKey, scope }) {
+    const records = this.#compute([...this.#recordsWith(new Map(), false)]).counted.get(pubKey)?.get(scope) ?? []
+    const known = knownTo(records, groupByName(records))
+    const open = records.filter((record) => !known.has(names.get(record)))
+    const namesOf = (some) => [...new Set(some.map((record) => names.get(record)))]
+    return { always: namesOf(open.filter(({ after }) => after)), ifRoom: namesOf(open.filter(({ after }) => !after).reverse()) }
+  }
+
+  /**
+   * @param {{pubKey: string, scope: string, action: 'grant'|'revoke', signedByPodId: string}} fields
+   * @param {string[]} after - The names of the records that it knows.
    * @returns {Promise<object>} A fully signed record.
    */
-  async #buildRecord({ pubKey, scope, action, signedByPodId }) {
+  async #buildRecord({ pubKey, scope, action, signedByPodId }, after) {
     const signedByPubKeyBytes = await this.#wallet.getPublicKeyBytes(signedByPodId)
     // After every record held here too: a peer whose clock is ahead may have
     // made the grant that this record revokes, or the one that made its signer an admin.
@@ -748,15 +906,18 @@ export class GrantLog {
     for (const { record } of this.#records.values()) if (record.at > last && record.at < MAX_AT) last = record.at
     const at = Math.max(Date.now(), last + 1)
     this.#lastIssuedAt = at
-    const unsigned = { pubKey, scope, action, at, signedBy: signedByPodId }
-    const payload = new TextEncoder().encode(signedPayloadOf(unsigned))
-    const signature = await this.#wallet.sign(signedByPodId, payload)
+    const unsigned = { pubKey, scope, action, at, signedBy: signedByPodId, after: [...after].sort() }
+    const payload = encoder.encode(signedPayloadOf(unsigned))
+    const signature = encodeBase64url(await this.#wallet.sign(signedByPodId, payload))
+    const signature2 = await this.#wallet.sign(signedByPodId, encoder.encode(knownPayloadOf({ ...unsigned, signature })))
     this.#own.set(signedByPodId, true)
-    return {
+    return named({
       ...unsigned,
+      v: RECORD_VERSION,
       signedByPubKeyBytes: encodeBase64url(signedByPubKeyBytes),
-      signature: encodeBase64url(signature),
-    }
+      signature,
+      signature2: encodeBase64url(signature2),
+    }, payload)
   }
 
   /** @param {object} record */
@@ -765,6 +926,23 @@ export class GrantLog {
   }
 
   #add(element, record, vouched) {
+    const name = names.get(record)
+    if (record.after) {
+      const old = canonicalJSON(withoutAfter(record))
+      const copy = this.#records.get(old)
+      if (copy) {
+        // It can count over more than its copy does. What nobody vouches for must not add that.
+        if (copy.vouched && !vouched && record.action === 'grant') return
+        vouched ||= copy.vouched
+        this.#records.delete(old)
+        if (!copy.vouched) this.#unvouchedBytes -= old.length
+      }
+      if (this.#full.has(name)) this.#full.get(name).add(element)
+      else this.#full.set(name, new Set([element]))
+    } else if (this.#full.has(name)) {
+      if (vouched) for (const full of this.#full.get(name)) this.#add(full, this.#records.get(full).record, true)
+      return
+    }
     const held = this.#records.get(element)
     if (held) {
       if (vouched && !held.vouched) {
@@ -869,9 +1047,10 @@ export class GrantLog {
     const records = []
     for (const capAction of list) {
       const scope = scopeFor(this.#resource, capAction)
-      const record = await this.#buildRecord({ pubKey, scope, action, signedByPodId: adminPodId })
-      if (jsonBytes(canonicalJSON(record)) > MAX_RECORD_BYTES) throw new Error(`GrantLog: a record can have at most ${MAX_RECORD_BYTES} bytes; the scope or pubKey is too long`)
-      records.push(record)
+      for (const record of await this.#buildRecords({ pubKey, scope, action, signedByPodId: adminPodId })) {
+        if (jsonBytes(canonicalJSON(record)) > MAX_RECORD_BYTES) throw new Error(`GrantLog: a record can have at most ${MAX_RECORD_BYTES} bytes; the scope or pubKey is too long`)
+        records.push(record)
+      }
     }
     for (const record of records) {
       this.#addLocal(record)
@@ -921,13 +1100,13 @@ export class GrantLog {
       this.#onLog('grant-log:bootstrap-ignored', { resource: this.#resource, pubKey, founder: this.#founder })
       return
     }
-    const record = await this.#buildRecord({
+    const records = await this.#buildRecords({
       pubKey,
       scope: this.adminScope,
       action: 'grant',
       signedByPodId: pubKey,
     })
-    this.#addLocal(record)
+    for (const record of records) this.#addLocal(record)
     await this.#replay()
   }
 
@@ -947,7 +1126,7 @@ export class GrantLog {
   async #verifyRecord(record) {
     try {
       if (!record || typeof record !== 'object') return null
-      const { pubKey, scope, action, at, signedBy, signedByPubKeyBytes, signature } = record
+      const { pubKey, scope, action, at, signedBy, signedByPubKeyBytes, signature, v, after, signature2 } = record
       if (typeof pubKey !== 'string' || !pubKey) return null
       if (typeof scope !== 'string' || !scope.startsWith(`${this.#resource}:`)) return null
       if (action !== 'grant' && action !== 'revoke') return null
@@ -964,9 +1143,14 @@ export class GrantLog {
       const derivedPodId = await podIdFromRawPublicKey(rawPubKeyBytes)
       if (derivedPodId !== signedBy) return null
 
-      const payload = new TextEncoder().encode(signedPayloadOf({ pubKey, scope, action, at, signedBy }))
-      if (!(await this.#verifyWallet(rawPubKeyBytes, sigBytes, payload))) return null
-      return { pubKey, scope, action, at, signedBy, signedByPubKeyBytes: encodeBase64url(rawPubKeyBytes), signature: encodeBase64url(sigBytes) }
+      const payload = encoder.encode(signedPayloadOf({ pubKey, scope, action, at, signedBy }))
+      const old = { pubKey, scope, action, at, signedBy, signedByPubKeyBytes: encodeBase64url(rawPubKeyBytes), signature: encodeBase64url(sigBytes) }
+      if (v === RECORD_VERSION && isNameList(after) && typeof signature2 === 'string' && signature2.length <= 128) {
+        const full = { ...old, v, after: [...after], signature2: encodeBase64url(decodeBase64url(signature2)) }
+        if (await this.#verifyWallet(rawPubKeyBytes, decodeBase64url(signature2), encoder.encode(knownPayloadOf(full)))) return await named(full, payload)
+      }
+      // Without a valid statement of what it knew, it is what an earlier release makes of it: whoever passed it on could have left that out.
+      return await this.#verifyWallet(rawPubKeyBytes, sigBytes, payload) ? await named(old, payload) : null
     } catch (err) {
       if (isVerifyOrderError(err)) throw err
       // Malformed base64url, wrong-length keys/signatures, etc. are all
@@ -1029,7 +1213,9 @@ export class GrantLog {
         this.#onLog('grant-log:reject-invalid-signature', { resource: this.#resource, record })
         continue
       }
-      records.set(canonicalJSON(valid), valid)
+      const full = valid.after ? undefined : this.#full.get(names.get(valid))
+      if (full) for (const element of full) records.set(element, this.#records.get(element).record) // held already, with what it knew
+      else records.set(canonicalJSON(valid), valid)
     }
     return records
   }
@@ -1300,7 +1486,7 @@ export class GrantLog {
   /**
    * What is in effect: what the vouched records grant, without what the
    * records held altogether take away (see "Pages" in the module doc comment).
-   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>}}
+   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>, heldBack: Map<string, object[]>}}
    */
   #computeEffective() {
     const none = new Map()
@@ -1313,7 +1499,7 @@ export class GrantLog {
       if (both.size > 0) grants.set(pubKey, both)
     }
     const admins = new Set([...granted.admins].filter((admin) => known.admins.has(admin)))
-    return { admins, grants, founder: granted.founder, everAdmins: known.everAdmins, revoked: known.revoked, last: granted.last }
+    return { admins, grants, founder: granted.founder, everAdmins: known.everAdmins, revoked: known.revoked, last: granted.last, heldBack: known.heldBack }
   }
 
   /**
@@ -1326,44 +1512,44 @@ export class GrantLog {
    * `last`: the record that counts, by pubKey and scope.
    *
    * @param {object[]} records
-   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>}}
+   * @returns {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>, heldBack: Map<string, object[]>}}
    */
   #compute(records) {
     records.sort(GrantLog.#compareRecords)
 
+    // A copy of a record that does not say what it knew says nothing beside the one that does.
+    const full = new Set()
+    for (const record of records) if (record.after) full.add(names.get(record))
     const adminScope = this.adminScope
     const adminSet = new Set()
     const everAdmins = new Set()
     let founder = null
-    /** @type {Map<string, Map<string, object>>} pubKey -> scope -> last record */
-    const perPubKeyScope = new Map()
+    /** @type {Map<string, Map<string, object[]>>} pubKey -> scope -> the records that count, in order */
+    const counted = new Map()
     /** @type {Map<string, Map<string, number>>} */
     const revoked = new Map()
-    const revokedOf = (pubKey) => revoked.get(pubKey) ?? revoked.set(pubKey, new Map()).get(pubKey)
+    const inner = (map, pubKey) => map.get(pubKey) ?? map.set(pubKey, new Map()).get(pubKey)
 
     for (const record of records) {
       const { pubKey, scope, action, signedBy } = record
+      if (full.size > 0 && !record.after && full.has(names.get(record))) continue
       const isAdminScope = scope === adminScope
       const isBootstrap = isAdminScope && adminSet.size === 0 && action === 'grant' && signedBy === pubKey &&
         (this.#founder === null || pubKey === this.#founder)
       const authorized = isBootstrap || adminSet.has(signedBy)
       if (!authorized) {
-        if (action === 'grant' && !perPubKeyScope.get(pubKey)?.has(scope)) revokedOf(pubKey).set(scope, -Infinity)
+        if (action === 'grant' && !counted.get(pubKey)?.has(scope)) inner(revoked, pubKey).set(scope, -Infinity)
         continue
       }
       if (isBootstrap && founder === null) founder = pubKey
 
-      let byScope = perPubKeyScope.get(pubKey)
-      if (!byScope) {
-        byScope = new Map()
-        perPubKeyScope.set(pubKey, byScope)
-      }
-      if (action === 'grant') revokedOf(pubKey).delete(scope)
-      else if (byScope.get(scope)?.action !== 'revoke') revokedOf(pubKey).set(scope, record.at)
-      byScope.set(scope, record)
+      const byScope = inner(counted, pubKey)
+      const about = byScope.get(scope)
+      if (about) about.push(record)
+      else byScope.set(scope, [record])
 
       if (isAdminScope) {
-        if (action === 'grant') {
+        if (weigh(byScope.get(scope)).granted) {
           adminSet.add(pubKey)
           everAdmins.add(pubKey)
         } else adminSet.delete(pubKey)
@@ -1371,15 +1557,23 @@ export class GrantLog {
     }
 
     const grants = new Map()
-    for (const [pubKey, byScope] of perPubKeyScope) {
+    const last = new Map()
+    const heldBack = new Map()
+    for (const [pubKey, byScope] of counted) {
       const active = new Set()
-      for (const [scope, { action }] of byScope) {
-        if (action === 'grant') active.add(scope)
+      for (const [scope, about] of byScope) {
+        const result = weigh(about)
+        inner(last, pubKey).set(scope, result.last)
+        if (result.granted) {
+          active.add(scope)
+          revoked.get(pubKey)?.delete(scope)
+        } else inner(revoked, pubKey).set(scope, result.since)
+        if (result.heldBack.length > 0) heldBack.set(keyOf({ pubKey, scope }), result.heldBack)
       }
       if (active.size > 0) grants.set(pubKey, active)
     }
 
-    return { admins: adminSet, grants, founder, everAdmins, revoked, last: perPubKeyScope }
+    return { admins: adminSet, grants, founder, everAdmins, revoked, last, heldBack, counted }
   }
 
   /**
@@ -1421,8 +1615,28 @@ export class GrantLog {
 
     this.#effective = next
     this.#version += 1
+    this.#tellHeldBack()
     this.#onReplay?.()
     await this.#findOwn()
+  }
+
+  /** Report each grant once that does not count as it did not know of a revocation. */
+  #tellHeldBack() {
+    const { heldBack } = this.#effective
+    for (const key of this.#heldBack.keys()) if (!heldBack.has(key)) this.#heldBack.delete(key)
+    /** @type {Map<string, {scopes: string[], by: Set<string>}>} */
+    const fresh = new Map()
+    for (const [key, records] of heldBack) {
+      const told = this.#heldBack.get(key)
+      const unknown = records.filter((record) => !told?.has(names.get(record)))
+      this.#heldBack.set(key, new Set(records.map((record) => names.get(record))))
+      if (unknown.length === 0) continue
+      const { pubKey, scope } = records[0]
+      const change = fresh.get(pubKey) ?? fresh.set(pubKey, { scopes: [], by: new Set() }).get(pubKey)
+      change.scopes.push(scope)
+      for (const { signedBy } of unknown) change.by.add(signedBy)
+    }
+    for (const [pubKey, { scopes, by }] of fresh) this.#onHeldBack?.({ pubKey, scopes, by: [...by] })
   }
 
   // -----------------------------------------------------------------------
@@ -1563,13 +1777,19 @@ export class GrantLog {
       for (const { record, seq } of this.#records.values()) if (record.action === 'grant' && seq > grantsSince) fresh.add(keyOf(record))
       return this.outgoing().filter((element) => {
         const { record, seq } = this.#records.get(element)
-        return record.scope === this.adminScope || (fresh.has(keyOf(record)) && (record.action === 'revoke' || seq > grantsSince))
+        // With the grants before it: a new one may know of a revocation through them.
+        return record.scope === this.adminScope || (fresh.has(keyOf(record)) && (record.action === 'revoke' || record.after || seq > grantsSince))
       })
     }
     const { everAdmins, grants: effective } = this.#effective
     const isNew = ({ seq }) => since === undefined || seq > since
     const newlyRevoked = new Set()
-    for (const held of this.#records.values()) if (held.record.action === 'revoke' && isNew(held)) newlyRevoked.add(keyOf(held.record))
+    const newlyGranted = new Set()
+    for (const held of this.#records.values()) {
+      if (!isNew(held)) continue
+      if (held.record.action === 'revoke') newlyRevoked.add(keyOf(held.record))
+      else if (held.record.after) newlyGranted.add(keyOf(held.record))
+    }
     const admin = []
     const revocations = []
     const grants = []
@@ -1582,7 +1802,7 @@ export class GrantLog {
         if (isNew(held)) revocations.push([element, record])
       } else if (effective.get(record.pubKey)?.has(record.scope)) {
         const key = keyOf(record)
-        if (since === undefined || newlyRevoked.has(key) || (this.#revoked.has(key) && isNew(held))) grants.push([element, record])
+        if (since === undefined || newlyRevoked.has(key) || (this.#revoked.has(key) && (isNew(held) || (record.after && newlyGranted.has(key))))) grants.push([element, record])
       }
     }
     return [admin, revocations, grants].flatMap((part) => part.sort(([, a], [, b]) => GrantLog.#compareRecords(a, b)).map(([element]) => element))
@@ -1590,13 +1810,18 @@ export class GrantLog {
 
   #hashes() {
     if (this.#hashed.version !== this.#version) {
+      const [hashes, old] = [[], []]
       let bytes = 0
-      const hashes = this.outgoing().map((element) => {
+      for (const element of this.outgoing()) {
         bytes += element.length
         const held = this.#records.get(element)
-        return held.hash ??= hashOf(element)
-      })
-      this.#hashed = { version: this.#version, hashes, digest: `${hashes.length}-${encodeTable(tableOf(hashes, 1))}`, bytes }
+        held.hash ??= hashOf(element)
+        held.oldHash ??= held.record.after ? hashOf(canonicalJSON(withoutAfter(held.record))) : held.hash
+        hashes.push(held.hash)
+        old.push(held.oldHash)
+      }
+      const digestOf = (some) => `${some.length}-${encodeTable(tableOf(some, 1))}`
+      this.#hashed = { version: this.#version, hashes, old, digest: digestOf(hashes), oldDigest: digestOf(old), bytes }
     }
     return this.#hashed
   }
@@ -1606,15 +1831,24 @@ export class GrantLog {
     return this.#hashes().digest
   }
 
+  /** @returns {string} The same, without what the records say that they knew: releases before 0.39.0 do not keep that. */
+  oldDigest() {
+    return this.#hashes().oldDigest
+  }
+
   /** @returns {number} The size of `outgoing()`. */
   get bytes() {
     return this.#hashes().bytes
   }
 
-  /** @returns {Uint32Array} The digests of the parts of `outgoing()`: see `internal/admin-sync.mjs`. */
-  table() {
-    const { hashes } = this.#hashes()
-    return tableOf(hashes, partsFor(hashes.length))
+  /**
+   * @param {object} [opts]
+   * @param {boolean} [opts.old] - As for `oldDigest()`.
+   * @returns {Uint32Array} The digests of the parts of `outgoing()`: see `internal/admin-sync.mjs`.
+   */
+  table({ old = false } = {}) {
+    const { hashes, old: oldHashes } = this.#hashes()
+    return tableOf(old ? oldHashes : hashes, partsFor(hashes.length))
   }
 
   /**
@@ -1625,16 +1859,17 @@ export class GrantLog {
    * @param {Uint32Array} theirs
    * @param {object} [opts]
    * @param {boolean} [opts.backwards] - The grants from the last part to the first.
+   * @param {boolean} [opts.old] - `theirs` is a table of the old kind.
    * @returns {string[][]} What is to be sent in one transfer together.
    */
-  lackedBy(theirs, { backwards = false } = {}) {
+  lackedBy(theirs, { backwards = false, old = false } = {}) {
     const parts = theirs.length / 2
-    const own = tableOf(this.#hashes().hashes, parts)
+    const own = tableOf(old ? this.#hashes().old : this.#hashes().hashes, parts)
     const first = []
     const grants = Array.from({ length: parts }, () => [])
     for (const element of this.outgoing()) {
-      const { record, hash } = this.#records.get(element)
-      const part = hash[0] & (parts - 1)
+      const { record, hash, oldHash } = this.#records.get(element)
+      const part = (old ? oldHash : hash)[0] & (parts - 1)
       if (own[part * 2] === theirs[part * 2] && own[part * 2 + 1] === theirs[part * 2 + 1]) continue
       if (record.action === 'revoke' || record.scope === this.adminScope) first.push(element)
       else grants[part].push(element)
@@ -1783,6 +2018,9 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
             }
           }
           if (typeof onGrantChange === 'function') onGrantChange(change)
+        },
+        onHeldBack(grants) {
+          if (grantLog.tellsOthers()) ctx.emit('grant-log:grant-held-back', { resource, ...grants })
         },
         onReplay() {
           // A store that is opened later does not ask them for the log.
