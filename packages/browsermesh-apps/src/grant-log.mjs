@@ -139,7 +139,8 @@
  *     holds back a grant of it, also a peer that is no admin, sends it the
  *     revocations that the grant lacks (`forgottenBy()`, at most 128 KB at a
  *     time). So the grant is held back and reported there too, and the next
- *     `grant()` knows of them.
+ *     `grant()` knows of them. It names each of them that is not vouched for
+ *     itself, as others may not be able to follow what such a record knew.
  *   - Releases before 0.39.0 have records without `after`, and drop it from
  *     those that they pass on; `signature` is for them. Among such records the
  *     later `at` counts, and a revocation on a tie. Such a grant never counts
@@ -834,8 +835,14 @@ export class GrantLog {
    */
   #newestOf({ pubKey, scope }) {
     const records = this.#compute([...this.#recordsWith(new Map(), false)]).counted.get(pubKey)?.get(scope)?.records ?? []
-    // The new record comes before one whose time cannot be counted up from, so it does not know what that one knew.
-    const known = knownTo(records.filter(({ at }) => at < MAX_AT), groupByName(records, nameOf))
+    // What the new record knew is found through the records that it names, and only as far as these are there. One that nobody has
+    // vouched for is not there in what grants access (`#computeEffective()`), nor for a peer, if its signer is not vouched for either
+    // (`outgoing()`). So what such a record knew is named as well, as far as it is held here. Only what is held is named: nothing else
+    // was seen here. And the new record comes before one whose time cannot be counted up from, so it does not know what that one knew.
+    const vouched = new Set()
+    for (const held of this.#records.values()) if (held.vouched && this.#effective.vouchedAdmins.has(held.record.signedBy)) vouched.add(held.record)
+    const passedOn = records.filter((record) => record.at < MAX_AT && vouched.has(record))
+    const known = knownTo(passedOn, groupByName(passedOn, nameOf))
     const open = records.filter((record) => !known.has(names.get(record)))
     const namesOf = (some) => [...new Set(some.map((record) => names.get(record)))]
     return { always: namesOf(open.filter(({ after }) => after)), ifRoom: namesOf(open.filter(({ after }) => !after).reverse()) }

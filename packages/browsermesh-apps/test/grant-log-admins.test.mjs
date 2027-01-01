@@ -431,7 +431,7 @@ describe('a message that never goes out', { concurrency: true }, () => {
 
 describe('an admin whose page was loaded again has forgotten what it revoked, and no other admin is there', { concurrency: true }, () => {
   /** alice made it. bob could write, and alice, or carol as an admin, revoked that. Then carol left, and alice has an empty log. dave is no admin. */
-  async function setUp(t, { by = 'alice', rounds = 1 } = {}) {
+  async function setUp(t, { by = 'alice', rounds = 1, missed = false } = {}) {
     const links = createLinks()
     const peers = {}
     const open = (name) => {
@@ -462,6 +462,12 @@ describe('an admin whose page was loaded again has forgotten what it revoked, an
       await waitFor(() => [alice, ...all].every((peer) => !knows(bob.podId, 'write')(peer)), 'bob cannot write')
     }
     await sleep(300)
+    if (missed) { // carol revokes it too, and dave does not hear of that
+      links.disconnect(carol.podId, dave.podId)
+      links.disconnect(alice.podId, dave.podId)
+      await carol.api.revoke(bob.podId, 'write')
+      await sleep(500)
+    }
     for (const { podId } of [alice, bob, dave]) links.disconnect(carol.podId, podId)
     for (const { podId } of [bob, dave]) links.disconnect(alice.podId, podId)
     await alice.handle.teardown()
@@ -501,6 +507,17 @@ describe('an admin whose page was loaded again has forgotten what it revoked, an
       })
     }
   }
+
+  it('one peer holds a later revocation by an admin that has left, and another one only the earlier: the next grant counts for both', { timeout: 60_000 }, async (t) => {
+    const { alice, grant, canWrite } = await setUp(t, { missed: true })
+    await grant()
+    await waitFor(() => alice.heldBack.length > 0, 'it is told')
+    await sleep(500)
+    await grant()
+    await waitFor(() => canWrite().every(Boolean), 'bob can write again')
+    await sleep(1000)
+    assert.deepEqual(canWrite(), [true, true, true, true])
+  })
 
   it('if it revokes instead, that counts for all, also for one that never knew', { timeout: 60_000 }, async (t) => {
     const { alice, bob, grant, canWrite } = await setUp(t, { by: 'carol' })
