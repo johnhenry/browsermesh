@@ -46,6 +46,8 @@ class World {
     this.published = published
     this.logs = {}
     this.now = 1.8e12
+    /** How far the clock of each is ahead, in ms. */
+    this.ahead = {}
     /** What the signer of a record really knew about the same: what it held then, and what those knew. Name -> names. */
     this.truth = new Map()
     this.all = new Set()
@@ -65,30 +67,31 @@ class World {
 
   isAdmin(name, by = name) { return this.logs[by].effective().admins.includes(ids[name].podId) }
 
-  async at(fn) {
+  async at(name, fn) {
     const { now } = Date
     this.now += 1000
-    Date.now = () => this.now
+    Date.now = () => this.now + (this.ahead[name] ?? 0)
     try { return await fn() } finally { Date.now = now }
   }
 
   async start() {
-    await this.at(() => this.logs.alice.bootstrapAdmin())
-    for (const name of ADMINS.slice(1)) await this.at(() => this.logs.alice.grant(ids[name].podId, 'admin'))
-    for (const name of NAMES.slice(3)) await this.at(() => this.logs.alice.grant(ids[name].podId, 'read'))
+    await this.at('alice', () => this.logs.alice.bootstrapAdmin())
+    for (const name of ADMINS.slice(1)) await this.at('alice', () => this.logs.alice.grant(ids[name].podId, 'admin'))
+    for (const name of NAMES.slice(3)) await this.at('alice', () => this.logs.alice.grant(ids[name].podId, 'read'))
     await this.settle(NAMES)
   }
 
   async change(name, action) {
     const held = this.about(name)
     const knew = new Set(held.flatMap((record) => [nameOf(record), ...this.truth.get(nameOf(record))]))
-    await this.at(() => this.logs[name][action](ids.bob.podId, 'write'))
+    await this.at(name, () => this.logs[name][action](ids.bob.podId, 'write'))
     const before = new Set(held.map(nameOf))
     const made = this.about(name).filter((record) => !before.has(nameOf(record))).sort((a, b) => a.at - b.at)
     for (const record of made) {
       assert.ok(record.after.length <= 64, `${record.after.length} names`)
       for (const other of record.after) assert.ok(knew.has(other), 'it names only what its signer knew')
-      this.truth.set(nameOf(record), new Set(knew))
+      // With a clock that is behind, an admin that opened its store again can sign one with the time, and so the name, of an earlier one.
+      this.truth.set(nameOf(record), new Set([...this.truth.get(nameOf(record)) ?? [], ...knew]))
       knew.add(nameOf(record))
     }
     this.remember()
@@ -134,6 +137,7 @@ class World {
   /**
    * Access only through a grant whose signer really knew every revocation that is held there. Not one of which the log does not show
    * that its signer was an admin then: who passes on a revocation can leave that out, as he can leave out the revocation.
+   * With wrong clocks, one grant can have known one revocation, and another grant the other one: that ends both.
    */
   checkSafe() {
     for (const name of NAMES) {
@@ -141,15 +145,20 @@ class World {
       const records = this.about(name)
       const since = this.adminsSince(name)
       const revocations = records.filter(({ action, signedBy, at }) => action === 'revoke' && since.get(signedBy) < at).map(nameOf)
-      assert.ok(records.some((record) => record.action === 'grant' && revocations.every((one) => this.truth.get(nameOf(record)).has(one))), `${name} gives access over a revocation that no grant knew`)
+      const grants = records.filter(({ action }) => action === 'grant').map((record) => this.truth.get(nameOf(record)))
+      const safe = Object.keys(this.ahead).length > 0
+        ? grants.length > 0 && revocations.every((one) => grants.some((knew) => knew.has(one)))
+        : grants.some((knew) => revocations.every((one) => knew.has(one)))
+      assert.ok(safe, `${name} gives access over a revocation that no grant knew`)
     }
   }
 }
 
 /** A case: changes, lost messages, reopened stores. Then only `online` are there. */
-async function play(seed, publishedOf, { replays = false } = {}) {
+async function play(seed, publishedOf, { replays = false, wrongClocks = false } = {}) {
   const random = randomFrom(seed)
   const world = new World(publishedOf(random))
+  if (wrongClocks) for (const name of ADMINS) world.ahead[name] = random.pick([0, -600_000, 600_000])
   await world.start()
   for (let step = 0; step < 14; step += 1) {
     const what = random.next()
@@ -161,7 +170,7 @@ async function play(seed, publishedOf, { replays = false } = {}) {
       if (replays) await world.replay(random.pick(NAMES.slice(3)), random.pick(NAMES), random)
     } else {
       world.open(admin)
-      if (admin === 'alice') await world.at(() => world.logs.alice.bootstrapAdmin())
+      if (admin === 'alice') await world.at('alice', () => world.logs.alice.bootstrapAdmin())
     }
     world.checkSafe()
   }
@@ -169,8 +178,8 @@ async function play(seed, publishedOf, { replays = false } = {}) {
   const away = random.pick(ADMINS.slice(1))
   const online = NAMES.filter((name) => name !== away && (name === 'alice' || random.next() < 0.8))
   world.open('alice')
-  await world.at(() => world.logs.alice.bootstrapAdmin())
-  for (const name of NAMES.slice(3)) await world.at(() => world.logs.alice.grant(ids[name].podId, 'read'))
+  await world.at('alice', () => world.logs.alice.bootstrapAdmin())
+  for (const name of NAMES.slice(3)) await world.at('alice', () => world.logs.alice.grant(ids[name].podId, 'read'))
   return { world, random, online }
 }
 
@@ -223,7 +232,7 @@ it('a peer that holds only an older revocation, and an admin that is away: the s
   await world.change('carol', 'revoke') // knows the first
   await world.send('carol', 'frank') // emma does not hear of it
   world.open('alice')
-  await world.at(() => world.logs.alice.bootstrapAdmin())
+  await world.at('alice', () => world.logs.alice.bootstrapAdmin())
   const online = ['alice', 'emma', 'frank']
   const random = randomFrom(1)
   assert.equal(await grantOnce({ world, random, online }), false)
@@ -248,7 +257,7 @@ it('many revocations by an admin that is not known any more: at most 64 names in
     await world.send('carol', 'emma')
   }
   world.open('alice')
-  await world.at(() => world.logs.alice.bootstrapAdmin())
+  await world.at('alice', () => world.logs.alice.bootstrapAdmin())
   const all = { world, random: randomFrom(1), online: ['alice', 'emma', 'gina'] }
   await grantOnce(all)
   const made = await world.change('alice', 'grant') // `change()` checks the number of names
@@ -281,9 +290,9 @@ describe('random orders', () => {
     })
   }
 
-  it('with old records that somebody passes on again, and 0.39.0 anywhere: a revoked peer has access only by a grant that knew, and all agree', { timeout: 240_000 }, async () => {
+  it('with old records that somebody passes on again, wrong clocks, and 0.39.0 anywhere: a revoked peer has access only by a grant that knew, and all agree', { timeout: 240_000 }, async () => {
     await cases(90, async (seed) => {
-      const state = await play(seed, ({ next }) => NAMES.filter(() => next() < 0.4), { replays: true })
+      const state = await play(seed, ({ next }) => NAMES.filter(() => next() < 0.4), { replays: true, wrongClocks: seed % 2 === 0 })
       for (let i = 0; i < 2; i += 1) await grantOnce(state)
       await checkSame(state)
     })

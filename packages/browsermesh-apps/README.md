@@ -980,9 +980,11 @@ each other, the peer has no access:
   revocations. Then the event can come a second time, and a third `grant()` is
   needed. (With 0.39.0 on the admin that grants, such a grant can stay held back
   on some peers, also after `revoke()` and `grant()`. Update that admin.)
-- One rare case is left. If a peer got a revocation only from somebody who is no
-  admin, a grant can stay without effect at that peer, and no event tells of it.
-  This only ever denies access. It ends when an admin that has the same
+- Two rare cases are left in which a grant has no effect at a peer, and no event
+  tells of it. This only ever denies access. One: the admin that grants opened its
+  store again, and its clock is behind, so the grant looks older than the
+  revocation that it forgot. Set the clock. The other: the peer got a revocation
+  only from somebody who is no admin. Both end when an admin that has the
   revocation is online and `grant()` is called once more, or when that peer opens
   its store again.
 - When another admin grants again what was revoked here,
