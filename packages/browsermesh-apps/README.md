@@ -803,7 +803,9 @@ and the host then closes in full at the end of the service's stream. One
 consequence of the new rule between two current peers: a service that never
 closes its side when it reads the client's end of stream keeps the connection,
 and one of the client's slots, for up to `halfCloseIdleMs` (five minutes), where
-it used to be freed at once.
+it used to be freed at once. With `halfCloseIdleMs: 0`, an application that
+writes and never reads can wait for ever after the other side has closed, if
+more than about 256 KB of that side's data still waits to be read.
 
 TCP-only for now (`listen()`/`bindDatagram()` on `MeshRelayBackend` are the
 inherited `Backend` "not implemented" throws). See

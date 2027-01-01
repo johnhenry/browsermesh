@@ -17,6 +17,7 @@ import {
   HealthMonitor,
   AutoMigrator,
 } from '../src/peer-health.mjs'
+import { steadyClock } from './helpers/steady-clock.mjs'
 
 // ---------------------------------------------------------------------------
 // Mock helpers
@@ -61,6 +62,8 @@ function createMockOrchestrator(opts = {}) {
 // ---------------------------------------------------------------------------
 // Tests — Constants
 // ---------------------------------------------------------------------------
+
+steadyClock()
 
 describe('HEALTH_DEFAULTS', () => {
   it('has expected default values', () => {

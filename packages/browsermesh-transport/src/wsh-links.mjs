@@ -454,6 +454,7 @@ export class WshPeerLinks {
     const e = this.#peers.get(podId);
     if (!e) return;
     for (const c of [...e.all]) this.#end(c, 'local-close');
+    if (e.up && !e.active) this.#left(e, { podId, reason: 'local-close' }); // its link had ended, and a dial is still out
   }
 
   async close() {
@@ -957,12 +958,14 @@ export class WshPeerLinks {
       await dial.catch(() => {});
       if (entry.active || !entry.up) return;
     }
-    entry.up = false;
-    if (this.#peers.get(conn.podId) === entry && !entry.all.size) this.#peers.delete(conn.podId);
-    const detail = { podId: conn.podId, reason };
-    if (error) detail.error = error;
-    this.#emit('peer-down', detail);
+    this.#left(entry, { podId: conn.podId, reason, ...(error ? { error } : {}) });
     if (reason !== 'local-close' && !this.#closed) this.#scheduleRedial(conn.podId);
+  }
+
+  #left(entry, detail) {
+    entry.up = false;
+    if (this.#peers.get(detail.podId) === entry && !entry.all.size) this.#peers.delete(detail.podId);
+    this.#emit('peer-down', detail);
   }
 
   // -- Redial -----------------------------------------------------------------------

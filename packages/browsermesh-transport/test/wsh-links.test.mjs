@@ -517,7 +517,7 @@ describe('wsh link: simultaneous dial', () => {
     assert.deepEqual([A.of('peer-up').length, A.of('peer-down').length], [1, 0]);
   });
 
-  it('disconnect() while a dial is out: peer-down at once, and peer-up again if the dial succeeds', async () => {
+  for (const gone of [false, true]) it(`disconnect() while a dial is out${gone ? ' and the peer has left' : ''}: peer-down at once, and peer-up again if the dial succeeds`, async () => {
     const env = await makeEnv();
     cleanups.push(() => env.close());
     const [a, b] = await makeIdentities(2);
@@ -530,6 +530,11 @@ describe('wsh link: simultaneous dial', () => {
     const connected = A.connect(b.podId);
     await B.connect(a.podId, { keep: false });
     await waitFor(() => A.isConnected(b.podId), { label: 'the first link' });
+    if (gone) {
+      B.disconnect(a.podId);
+      await waitFor(() => !A.isConnected(b.podId), { label: 'its link has ended' });
+      assert.equal(A.of('peer-down').length, 0);
+    }
     A.disconnect(b.podId);
     assert.deepEqual(A.of('peer-down').map((e) => e.reason), ['local-close']);
     dial.resolve();
