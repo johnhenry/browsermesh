@@ -39,6 +39,7 @@ import { StreamSocket, AsyncBuffer, DEFAULT_WINDOW_BYTES } from './stream-socket
 // metered on the wire and the user side has no window: the behaviour from before
 // credit existed (queued, closed at the chunk cap).
 const GATEWAY_CREDIT_FEATURE = 'gateway-credit';
+const GATEWAY_LOSSLESS_FEATURE = 'gateway-lossless-close';
 const GATEWAY_CREDIT = 0x7f;
 /** Credit each direction of a connection starts with (a wsh protocol constant), and the window netway grants. */
 const GATEWAY_CREDIT_WINDOW = 262_144;
@@ -176,9 +177,12 @@ export class GatewayBackend extends Backend {
   }
 
   /** Whether the host stated `gateway-credit`, so the connections opened from now on are metered. @private */
-  #creditOn() {
+  #creditOn() { return this.#hasFeature(GATEWAY_CREDIT_FEATURE); }
+
+  /** Whether the host stated this feature. @private */
+  #hasFeature(name) {
     const client = this.#wshClient;
-    return typeof client?.hasFeature === 'function' && client.hasFeature(GATEWAY_CREDIT_FEATURE) === true;
+    return typeof client?.hasFeature === 'function' && client.hasFeature(name) === true;
   }
 
   /**
@@ -214,11 +218,12 @@ export class GatewayBackend extends Backend {
     toUser.whenAborted().then(() => {
       flow.userDiscarded = true;
       // Already half-closed towards the host: there is no pump step left to say so. The host may still be sending, so
-      // it hears of it with a second GatewayClose, unless it has finished too.
+      // it hears of it with a second GatewayClose, unless it has finished too. Only "released": with "discarded" it
+      // would drop what it has not yet handed to the origin. A host that does not know that is not told.
       if (!flow.localEnded || flow.finished) return;
       this.#finishFlow(flow);
-      if (!flow.remoteEnded && !flow.discard) {
-        this.#wshClient.sendControl({ type: 0x75, gateway_id: flow.id, reason: GATEWAY_DISCARDED }).catch(() => {});
+      if (!flow.remoteEnded && !flow.discard && this.#hasFeature(GATEWAY_LOSSLESS_FEATURE)) {
+        this.#wshClient.sendControl({ type: 0x75, gateway_id: flow.id, reason: GATEWAY_RELEASED }).catch(() => {});
       }
     });
     return { userSocket, flow };
