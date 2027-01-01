@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.39.1
+
+### Patch Changes
+
+- 399383a: Grant log: a new grant no longer stays held back on some peers when several admins had changed the same right, one of them opened its store again and the others are away. The new record now names every revocation that is held here and that other peers could not find through another record. Only the admin that grants needs the update. The form of the records, and how they are judged, are the same as in 0.39.0.
+- 24e382b: **Security: update every admin of a bucket or store, load its page again, and then call `revoke()` again for every peer that must stay out.** With 0.39.0, a `revoke()` could have no effect, or a revoked peer could get its access back, when the clock of an admin was behind, its page was loaded again, and it revoked again what another admin had granted in the meantime. Two of its records could then have the same time, and others took one for the other. Now the time of each record has a random part, so that two records almost never share it. Peers that are no admins do not need the update for this.
+
 ## 0.39.0
 
 ### Minor Changes
