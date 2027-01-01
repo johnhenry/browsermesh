@@ -391,7 +391,7 @@ for (const Store of [CloudStorage, MeshKv]) {
     bus.disconnect(alice, carol)
     bus.disconnect(bob, carol)
     await alice.store.revoke(carol.podId, 'admin').catch(() => {})
-    await sleep(5) // later than that
+    await sleep(600) // later than that, also with the random part of the times
     await carol.store.revoke(bob.podId, 'write').catch(() => {})
     assert.equal(carol.has(bob).length, 2)
     bus.connect(alice, carol)

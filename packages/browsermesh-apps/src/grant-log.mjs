@@ -141,6 +141,13 @@
  *     time). So the grant is held back and reported there too, and the next
  *     `grant()` knows of them. It names each of them that is not vouched for
  *     itself, as others may not be able to follow what such a record knew.
+ *   - The name of a record: two that differ must not have the same one, or who
+ *     names one of them knows the other too. The name does not cover `after`,
+ *     so their times have to differ. An admin that has forgotten a record of
+ *     its own (its page was loaded again), and whose clock is behind, counts up
+ *     from the same record as before; and one identity can sign on two devices
+ *     at once. So the time has a random part. Only the one that signs adds it:
+ *     others take any time.
  *   - Releases before 0.39.0 have records without `after`, and drop it from
  *     those that they pass on; `signature` is for them. Among such records the
  *     later `at` counts, and a revocation on a tie. Such a grant never counts
@@ -360,6 +367,15 @@ const MAX_OLD_NAMED = 16
 /** An `at` above this cannot be counted up from. */
 const MAX_AT = Number.MAX_SAFE_INTEGER - 1
 
+/**
+ * A new record gets a time up to this many ms later than it has to be, at random (powers of two): see "The name of a record" in the
+ * module doc comment. The second is for a clock that is more than `BEHIND_MS` behind the log. They are small, as the time still
+ * decides whether a signer was an admin, and which record counts if one does not say what it knew.
+ */
+const SPREAD = 256
+const SPREAD_BEHIND = 4096
+const BEHIND_MS = 1000
+
 /** Most pages one transfer may have. */
 const MAX_PAGES = 4096
 /** What is kept of unfinished transfers: per sender, before and after its pages show that it is an admin. */
@@ -440,6 +456,22 @@ function canonicalJSON(obj) {
     }
     return value
   })
+}
+
+/**
+ * The time of a new record: after `last`, and with a random part, so that it is not the time of one that its signer has forgotten or
+ * makes on another device. A whole number, as `createEntryOrder()` needs it.
+ * @param {number} last - The latest time in the log.
+ * @param {boolean} own - Whether that one was made by this log since it was opened. Then it has a random part already. So many records in
+ *   a row do not move the time ahead.
+ * @returns {number}
+ */
+function timeAfter(last, own) {
+  const now = Date.now()
+  const least = Math.max(now, last + 1)
+  if ((own && now <= last) || least >= MAX_AT) return least
+  const spread = last - now > BEHIND_MS ? SPREAD_BEHIND : SPREAD
+  return Math.min(least + crypto.getRandomValues(new Uint16Array(1))[0] % spread, MAX_AT - 1)
 }
 
 /**
@@ -859,7 +891,7 @@ export class GrantLog {
     // made the grant that this record revokes, or the one that made its signer an admin.
     let last = this.#lastIssuedAt
     for (const { record } of this.#records.values()) if (record.at > last && record.at < MAX_AT) last = record.at
-    const at = Math.max(Date.now(), last + 1)
+    const at = timeAfter(last, last === this.#lastIssuedAt)
     this.#lastIssuedAt = at
     const unsigned = { pubKey, scope, action, at, signedBy: signedByPodId, after: [...after].sort() }
     const payload = encoder.encode(signedPayloadOf(unsigned))

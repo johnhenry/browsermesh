@@ -41,15 +41,19 @@ const elementsOf = (log) => log.toJSON().elements.map(({ element }) => element)
 const nameOf = ({ action, at, pubKey, scope, signedBy }) => createHash('sha256').update(JSON.stringify({ action, at, pubKey, scope, signedBy })).digest('base64url')
 
 class World {
-  /** @param {string[]} published - The names of those that run 0.39.0. */
-  constructor(published = []) {
+  /** @param {string[]} published - The names of those that run 0.39.0. @param {object} [random] - Also for the times of the records. */
+  constructor(published = [], random = null) {
     this.published = published
+    /** Who signs as 0.39.0 does, also when `published` is changed later. */
+    this.signsAsPublished = new Set(published.map((name) => ids[name].podId))
+    this.random = random
     this.logs = {}
     this.now = 1.8e12
     /** How far the clock of each is ahead, in ms. */
     this.ahead = {}
-    /** What the signer of a record really knew about the same: what it held then, and what those knew. Name -> names. */
+    /** What the signer of a record really knew about the same: what it held then, and what those knew. By `keyOf()`. */
     this.truth = new Map()
+    this.names = new Set()
     this.all = new Set()
     for (const name of NAMES) this.open(name)
   }
@@ -71,7 +75,12 @@ class World {
     const { now } = Date
     this.now += 1000
     Date.now = () => this.now + (this.ahead[name] ?? 0)
-    try { return await fn() } finally { Date.now = now }
+    const { random } = this
+    if (random) crypto.getRandomValues = (array) => array.map(() => Math.floor(random.next() * 2 ** (8 * array.BYTES_PER_ELEMENT)))
+    try { return await fn() } finally {
+      Date.now = now
+      if (random) delete crypto.getRandomValues // the one of its prototype
+    }
   }
 
   async start() {
@@ -81,18 +90,29 @@ class World {
     await this.settle(NAMES)
   }
 
+  /**
+   * Which record it is: not by its name, or two with the same one would pass for one here too. 0.39.0 can sign two with the same name,
+   * when its clock is behind and its store was opened again. That ends when it is updated, so those are one here.
+   */
+  keyOf(record) { return this.signsAsPublished.has(record.signedBy) ? nameOf(record) : JSON.stringify(record) }
+
   async change(name, action) {
     const held = this.about(name)
-    const knew = new Set(held.flatMap((record) => [nameOf(record), ...this.truth.get(nameOf(record))]))
+    const knew = new Set(held.flatMap((record) => [this.keyOf(record), ...this.truth.get(this.keyOf(record))]))
+    const names = new Set([...knew].map((key) => key.startsWith('{') ? nameOf(JSON.parse(key)) : key))
     await this.at(name, () => this.logs[name][action](ids.bob.podId, 'write'))
-    const before = new Set(held.map(nameOf))
-    const made = this.about(name).filter((record) => !before.has(nameOf(record))).sort((a, b) => a.at - b.at)
+    const before = new Set(held.map((record) => JSON.stringify(record)))
+    const made = this.about(name).filter((record) => !before.has(JSON.stringify(record))).sort((a, b) => a.at - b.at)
     for (const record of made) {
       assert.ok(record.after.length <= 64, `${record.after.length} names`)
-      for (const other of record.after) assert.ok(knew.has(other), 'it names only what its signer knew')
-      // With a clock that is behind, an admin that opened its store again can sign one with the time, and so the name, of an earlier one.
-      this.truth.set(nameOf(record), new Set([...this.truth.get(nameOf(record)) ?? [], ...knew]))
-      knew.add(nameOf(record))
+      for (const other of record.after) assert.ok(names.has(other), 'it names only what its signer knew')
+      const key = this.keyOf(record)
+      // Otherwise who knew the earlier one would know this one too.
+      if (key !== nameOf(record)) assert.ok(!this.truth.has(key) && !this.names.has(nameOf(record)), 'a change is a record that was never there before')
+      this.names.add(nameOf(record))
+      this.truth.set(key, new Set([...this.truth.get(key) ?? [], ...knew]))
+      knew.add(key)
+      names.add(nameOf(record))
     }
     this.remember()
     return made
@@ -144,8 +164,8 @@ class World {
       if (!this.can(name)) continue
       const records = this.about(name)
       const since = this.adminsSince(name)
-      const revocations = records.filter(({ action, signedBy, at }) => action === 'revoke' && since.get(signedBy) < at).map(nameOf)
-      const grants = records.filter(({ action }) => action === 'grant').map((record) => this.truth.get(nameOf(record)))
+      const revocations = records.filter(({ action, signedBy, at }) => action === 'revoke' && since.get(signedBy) < at).map((record) => this.keyOf(record))
+      const grants = records.filter(({ action }) => action === 'grant').map((record) => this.truth.get(this.keyOf(record)))
       const safe = Object.keys(this.ahead).length > 0
         ? grants.length > 0 && revocations.every((one) => grants.some((knew) => knew.has(one)))
         : grants.some((knew) => revocations.every((one) => knew.has(one)))
@@ -155,22 +175,23 @@ class World {
 }
 
 /** A case: changes, lost messages, reopened stores. Then only `online` are there. */
-async function play(seed, publishedOf, { replays = false, wrongClocks = false } = {}) {
+async function play(seed, publishedOf, { replays = false, wrongClocks = false, forgetful = false } = {}) {
   const random = randomFrom(seed)
-  const world = new World(publishedOf(random))
+  const world = new World(publishedOf(random), random)
   if (wrongClocks) for (const name of ADMINS) world.ahead[name] = random.pick([0, -600_000, 600_000])
   await world.start()
-  for (let step = 0; step < 14; step += 1) {
+  for (let step = 0; step < (forgetful ? 30 : 14); step += 1) {
     const what = random.next()
     const admin = random.pick(ADMINS)
     if (what < 0.45) {
       if (world.isAdmin(admin)) await world.change(admin, random.pick(['grant', 'revoke'])).catch((err) => { if (!/still has/.test(err.message)) throw err })
     } else if (what < 0.8) await world.send(admin, random.pick(NAMES))
-    else if (what < 0.9) {
+    else if (what < (forgetful ? 0.8 : 0.9)) {
       if (replays) await world.replay(random.pick(NAMES.slice(3)), random.pick(NAMES), random)
     } else {
       world.open(admin)
       if (admin === 'alice') await world.at('alice', () => world.logs.alice.bootstrapAdmin())
+      else if (forgetful) for (const from of random.shuffle(ADMINS).slice(0, 2)) await world.send(from, admin)
     }
     world.checkSafe()
   }
@@ -293,6 +314,15 @@ describe('random orders', () => {
   it('with old records that somebody passes on again, wrong clocks, and 0.39.0 anywhere: a revoked peer has access only by a grant that knew, and all agree', { timeout: 240_000 }, async () => {
     await cases(90, async (seed) => {
       const state = await play(seed, ({ next }) => NAMES.filter(() => next() < 0.4), { replays: true, wrongClocks: seed % 2 === 0 })
+      for (let i = 0; i < 2; i += 1) await grantOnce(state)
+      await checkSame(state)
+    })
+  })
+
+  // An admin that counts up from the same record as before it forgot: two of its records must not pass for one.
+  it('wrong clocks, and admins whose page is loaded again and again: a revoked peer has access only by a grant that knew, and all agree', { timeout: 240_000 }, async () => {
+    await cases(60, async (seed) => {
+      const state = await play(seed, () => [], { wrongClocks: true, forgetful: true })
       for (let i = 0; i < 2; i += 1) await grantOnce(state)
       await checkSame(state)
     })

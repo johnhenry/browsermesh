@@ -982,11 +982,16 @@ each other, the peer has no access:
   on some peers, also after `revoke()` and `grant()`. Update that admin.)
 - Two rare cases are left in which a grant has no effect at a peer, and no event
   tells of it. This only ever denies access. One: the admin that grants opened its
-  store again, and its clock is behind, so the grant looks older than the
-  revocation that it forgot. Set the clock. The other: the peer got a revocation
-  only from somebody who is no admin. Both end when an admin that has the
-  revocation is online and `grant()` is called once more, or when that peer opens
-  its store again.
+  store again, its clock is behind, and the peer still holds back an earlier grant
+  of it. By its time that one is the latest, so the peer sends back what that one
+  lacks, and not all that the new one lacks. Set the clock. The other: the peer got
+  a revocation only from somebody who is no admin. Both end when an admin that has
+  the revocation is online and `grant()` is called once more, or when that peer
+  opens its store again.
+- An admin with 0.39.0 whose clock is behind, and whose page was loaded again, can
+  make a revocation that does not count, as another admin granted over an earlier
+  one that looks the same. Update the admins, and call `revoke()` again for every
+  peer that must stay out.
 - When another admin grants again what was revoked here,
   `cloud-storage:revocation-overridden` (`{ bucket, pubKey, scopes, by }`) or
   `mesh-kv:revocation-overridden` (`{ storeId, pubKey, scopes, by }`) tells the

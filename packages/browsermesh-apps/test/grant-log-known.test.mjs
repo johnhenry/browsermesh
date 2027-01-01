@@ -160,11 +160,14 @@ it('more records that nothing knows than one can name: none is left out', async 
   const { all: { alice, carol }, peers, bob, give, giveAll, whoCan } = await admins(t, ['alice', 'carol'])
   const base = alice.log.toJSON()
   // carol is on many devices, none of which has heard of the others.
+  const { now } = Date
   for (let i = 0; i < 150; i += 1) {
+    t.mock.method(Date, 'now', () => now() + i * 1000)
     const one = new GrantLog({ resource: RESOURCE, wallet: peers.carol.wallet, localPodId: carol.podId, founder: alice.podId, registry: { grantCapabilities() {}, revokeCapabilities() {} } })
     await one.mergeRemote(base)
     await one.revoke(bob, 'write')
     await carol.log.mergeRemote(one.toJSON())
+    Date.now.mock.restore()
   }
   await give('carol', 'alice')
   const before = elementsOf(alice)
@@ -222,11 +225,12 @@ it('since when a scope is revoked: since the revocation that no grant knew', asy
 describe('a record from which somebody took what it knew', () => {
   /** carol revoked, and alice, whose clock is ahead, granted without knowing of it. */
   async function setup(t) {
-    const made = await admins(t, ['alice', 'carol'], { clocks: { alice: 600_000 } })
+    const clocks = { alice: 600_000 }
+    const made = await admins(t, ['alice', 'carol'], { clocks })
     const { all: { alice, carol }, bob } = made
     const base = elementsOf(alice)
     await carol.revoke(bob, 'write')
-    await sleep(5)
+    clocks.alice += 10_000
     await alice.grant(bob, 'write') // later by the clocks
     const [[revocation], [grant]] = [added(base, elementsOf(carol)), added(base, elementsOf(alice))]
     return { ...made, base, revocation, grant }
