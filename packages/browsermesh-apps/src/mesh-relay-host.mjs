@@ -332,7 +332,7 @@ export class MeshRelayHost {
     } else if (op === 'end') {
       await this.#handleEnd(key, conn)
     } else if (op === 'close') {
-      await this.#closeConnection(key, conn, { notifyPeer: false, reason: 'closed by peer' })
+      await this.#drain(key, conn, 'closed by peer')
     }
   }
 
@@ -412,7 +412,7 @@ export class MeshRelayHost {
       socket, fromPubKey, connId, service, closed: false,
       // Half-close is used only when the peer asked for it in its connect; we say so in `ok`, and an older peer is never sent an `end`.
       halfClose: peerHalfClose === true,
-      localEnded: false, remoteEnded: false, lastActive: Date.now(), idleTimer: null,
+      localEnded: false, remoteEnded: false, discarded: false, remoteClosed: false, ended: null, lastActive: Date.now(), idleTimer: null,
       tx: new CreditSender({
         window: creditAware ? Math.min(peerWindow, this.#flow.maxBufferedBytesPerConnection) : 0,
         lowWater: this.#flow.lowWaterBytes,
@@ -423,7 +423,7 @@ export class MeshRelayHost {
         maxBuffered: this.#flow.maxBufferedBytesPerConnection,
         creditAware,
         grant: (bytes) => {
-          if (!conn.closed) { conn.lastActive = Date.now(); this.#send(fromPubKey, { op: 'credit', connId, bytes }).catch(() => {}) }
+          if (!conn.closed && !conn.remoteClosed) { conn.lastActive = Date.now(); this.#send(fromPubKey, { op: 'credit', connId, bytes }).catch(() => {}) }
         },
       }),
     }
@@ -479,14 +479,16 @@ export class MeshRelayHost {
 
     try {
       await conn.socket.write(bytes)
+      conn.lastActive = Date.now()
     } catch (err) {
-      if (!conn.closed) {
+      if (!conn.closed && !conn.remoteClosed) {
         this.#onLog('mesh-relay-host:data:write-failed', {
           connId: conn.connId, error: err?.message || String(err),
         })
-        // The service closed its socket: it will read nothing more, so the connection is over (a service that only finished
-        // sending still reads, and its writes do not fail).
-        if (conn.socket.closed === true) this.#closeConnection(key, conn, { notifyPeer: true, reason: 'service closed' })
+        // The service closed its socket (one that only finished sending still reads, and this write would not have failed): it
+        // reads nothing more. What it sent before is still sent; then the pump says so to the peer.
+        conn.discarded = true
+        if (conn.localEnded) this.#closeConnection(key, conn, { notifyPeer: true, reason: 'service closed' })
       }
     } finally {
       const left = (this.#peerBuffered.get(conn.fromPubKey) ?? n) - n
@@ -526,16 +528,19 @@ export class MeshRelayHost {
           }
         }
       } catch (err) {
-        if (!conn.closed) this.#onLog('mesh-relay-host:pump:error', { connId: conn.connId, error: err?.message || String(err) })
+        if (!conn.closed && !conn.remoteClosed) this.#onLog('mesh-relay-host:pump:error', { connId: conn.connId, error: err?.message || String(err) })
       }
+      if (conn.remoteClosed) return // `#drain()` closes it
       // The service finished sending. With a peer that understands half-close this is only "no more from me": the peer may
       // still send, and the connection is over when it has finished too. Otherwise (an older peer) it is a full close, as before.
-      if (eof && conn.halfClose && !conn.closed) {
+      if (eof && conn.halfClose && !conn.closed && !conn.discarded) {
         conn.localEnded = true
         await this.#send(conn.fromPubKey, { op: 'end', connId: conn.connId }).catch(() => {})
         if (conn.closed) return
-        if (conn.remoteEnded) this.#finish(key, conn)
-        else this.#watchIdle(key, conn)
+        this.#watchIdle(key, conn)
+        if (!conn.remoteEnded) return
+        await this.#endSocket(conn) // what the peer sent may still wait for the service to read
+        if (!conn.remoteClosed) this.#finish(key, conn)
         return
       }
       await this.#closeConnection(key, conn, { notifyPeer: true, reason: 'service closed' })
@@ -552,10 +557,9 @@ export class MeshRelayHost {
       await this.#closeConnection(key, conn, { notifyPeer: true, reason: 'closed by peer' })
       return
     }
-    try { await conn.socket.end() } catch { /* the service closed meanwhile */ }
-    if (conn.closed) return
-    if (conn.localEnded) this.#finish(key, conn)
-    else this.#watchIdle(key, conn)
+    this.#watchIdle(key, conn)
+    await this.#endSocket(conn)
+    if (conn.localEnded && !conn.remoteClosed) this.#finish(key, conn)
   }
 
   /**
@@ -575,6 +579,24 @@ export class MeshRelayHost {
     }
     conn.idleTimer = setTimeout(check, timerMs(ms))
     conn.idleTimer.unref?.()
+  }
+
+  /** The service is given what the peer sent and then its end, once. Resolves when its socket has taken all of it. */
+  #endSocket(conn) {
+    return conn.ended ??= (async () => { try { await conn.socket.end?.() } catch { /* the service closed meanwhile */ } })()
+  }
+
+  /**
+   * The peer closed the connection: it sends and reads nothing more. What it sent before still waits for the service to read it;
+   * the socket is closed after that (or when nothing moves for `halfCloseIdleMs`). Nothing more is sent to the peer.
+   */
+  async #drain(key, conn, reason) {
+    if (conn.closed || conn.remoteClosed) return
+    conn.remoteEnded = conn.remoteClosed = true
+    conn.tx.close()
+    this.#watchIdle(key, conn)
+    await this.#endSocket(conn)
+    await this.#closeConnection(key, conn, { notifyPeer: false, reason })
   }
 
   /** Both sides have finished sending: the connection is over; nothing needs saying to the peer, which finishes the same way. */
