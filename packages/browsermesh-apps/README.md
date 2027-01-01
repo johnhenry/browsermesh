@@ -975,6 +975,11 @@ each other, the peer has no access:
   or `revoke()` if the revocation should hold. This needs a peer with 0.39.0 or
   later that holds it. At most 128 KB come back for one grant; if that is not
   all, the event comes again for the next one.
+- One case is left. If two or more admins changed the same right of the same
+  peer, one of them opened its store again and the other one is away, a new grant
+  can stay held back on some peers, also after `revoke()` and `grant()`. This only
+  ever denies access. In most cases it ends when the other admin is online again
+  and one of them calls `grant()` once more.
 - When another admin grants again what was revoked here,
   `cloud-storage:revocation-overridden` (`{ bucket, pubKey, scopes, by }`) or
   `mesh-kv:revocation-overridden` (`{ storeId, pubKey, scopes, by }`) tells the
