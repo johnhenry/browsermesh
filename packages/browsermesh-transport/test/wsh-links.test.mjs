@@ -404,6 +404,20 @@ describe('wsh link: the relay sees nothing and can forge nothing', () => {
 });
 
 describe('wsh link: simultaneous dial', () => {
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /** Sockets on which a dialler gets each message only after `gate()`. */
+  const gated = (env, gate) => (url, { role }) => {
+    const ws = new env.WebSocket(url);
+    if (role !== 'operator') return ws;
+    const add = ws.addEventListener.bind(ws);
+    let before = Promise.resolve();
+    ws.addEventListener = (type, cb, opts) => add(type, type !== 'message' ? cb : (ev) => {
+      before = before.then(gate).then(() => cb(ev));
+    }, opts);
+    return ws;
+  };
+
   it('yields exactly one link, the one the lower pod id initiated', async () => {
     const env = await makeEnv();
     cleanups.push(() => env.close());
@@ -435,6 +449,92 @@ describe('wsh link: simultaneous dial', () => {
     A.send(ids[1].podId, 'a->b');
     B.send(ids[0].podId, 'b->a');
     await waitFor(() => B.of('message').some((m) => m.data === 'a->b') && A.of('message').some((m) => m.data === 'b->a'));
+  });
+
+  it('the side that dialled the winner reads the end of the loser before its own dial is through: still one peer-up, and no peer-down', async () => {
+    const env = await makeEnv();
+    cleanups.push(() => env.close());
+    // A's link wins.
+    const [a, b] = (await makeIdentities(2)).sort((x, y) => (x.podId < y.podId ? -1 : 1));
+    const B = makeHub(env, b, { allow: [a.podId] });
+    cleanups.push(() => B.close());
+    const dial = Promise.withResolvers();
+    const end = Promise.withResolvers();
+    let held = false;
+    // What A's own dial receives waits from the moment B has that link too: B has dropped the other one then.
+    const socketFactory = gated(env, async () => {
+      await pause(5);
+      if (B.getStats().linksEstablished === 2) { held = true; await end.promise; }
+    });
+    const A = makeHub(env, a, { allow: [b.podId], beforeDial: () => dial.promise, socketFactory });
+    cleanups.push(() => A.close());
+    await A.listen();
+    await B.listen();
+    const connected = A.connect(b.podId);
+    await B.connect(a.podId);
+    await waitFor(() => A.isConnected(b.podId), { label: 'the first link' });
+    dial.resolve();
+    await waitFor(() => held && !A.isConnected(b.podId), { label: 'the loser has ended at A, and the winner is not there yet' });
+    end.resolve();
+    await connected;
+    await pause(50);
+
+    for (const [h, peer] of [[A, b], [B, a]]) {
+      assert.equal(h.linkInfo(peer.podId).initiatorPodId, a.podId);
+      assert.deepEqual([h.of('peer-up').length, h.of('peer-down').length, h.getStats().linksEstablished, h.getStats().superseded], [1, 0, 2, 1]);
+    }
+    B.disconnect(a.podId);
+    await waitFor(() => A.of('peer-down').length === 1, { label: 'A hears that B has left' });
+  });
+
+  it('a link replaced earlier ends while the dial is still out: no peer-down for a peer that is connected', async () => {
+    const env = await makeEnv();
+    cleanups.push(() => env.close());
+    const [a, b] = await makeIdentities(2);
+    const dial = Promise.withResolvers();
+    const A = makeHub(env, a, { allow: [b.podId], beforeDial: () => dial.promise, supersedeGraceMs: 3_600_000 });
+    let deaf = false;
+    const B1 = makeHub(env, b, { allow: [a.podId], socketFactory: gated(env, () => (deaf ? new Promise(() => {}) : undefined)) });
+    const [B2, B3] = [2, 3].map(() => makeHub(env, b, { allow: [a.podId] }));
+    for (const h of [A, B1, B2, B3]) cleanups.push(() => h.close());
+    await A.listen();
+    await B3.listen();
+    const connected = A.connect(b.podId);
+    await B1.connect(a.podId);
+    await waitFor(() => A.isConnected(b.podId), { label: 'the first link' });
+    deaf = true; // it does not notice that A lets go of it
+    await B2.connect(a.podId, { keep: false });
+    await waitFor(() => A.getStats().superseded === 1, { label: 'the second replaces it' });
+    await B2.close();
+    await waitFor(() => !A.isConnected(b.podId), { label: 'the second has ended' });
+    assert.equal(A.linkCount(b.podId), 1);
+    await B1.close();
+    await waitFor(() => A.linkCount(b.podId) === 0, { label: 'and the first' });
+    dial.resolve();
+    await connected;
+    await pause(50);
+    assert.equal(A.isConnected(b.podId), true);
+    assert.deepEqual([A.of('peer-up').length, A.of('peer-down').length], [1, 0]);
+  });
+
+  it('disconnect() while a dial is out: peer-down at once, and peer-up again if the dial succeeds', async () => {
+    const env = await makeEnv();
+    cleanups.push(() => env.close());
+    const [a, b] = await makeIdentities(2);
+    const dial = Promise.withResolvers();
+    const A = makeHub(env, a, { allow: [b.podId], beforeDial: () => dial.promise });
+    const B = makeHub(env, b, { allow: [a.podId] });
+    for (const h of [A, B]) cleanups.push(() => h.close());
+    await A.listen();
+    await B.listen();
+    const connected = A.connect(b.podId);
+    await B.connect(a.podId, { keep: false });
+    await waitFor(() => A.isConnected(b.podId), { label: 'the first link' });
+    A.disconnect(b.podId);
+    assert.deepEqual(A.of('peer-down').map((e) => e.reason), ['local-close']);
+    dial.resolve();
+    await connected;
+    assert.deepEqual([A.of('peer-up').length, A.of('peer-down').length], [2, 1]);
   });
 });
 
