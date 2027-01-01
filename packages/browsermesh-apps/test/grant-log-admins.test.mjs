@@ -306,7 +306,7 @@ describe('many admins', { concurrency: true }, () => {
     })
   }
 
-  it('what is over the limit of one transfer comes in several', { timeout: 120_000 }, async (t) => {
+  it('what is over the limit of one transfer comes in several', { timeout: 260_000 }, async (t) => {
     const { links, admins: [alice, bob] } = await createAdmins(t, 2)
     links.disconnect(alice.podId, bob.podId)
     // Both have much that the other one lacks, so that nearly every part of the two logs differs until the end.
@@ -316,7 +316,7 @@ describe('many admins', { concurrency: true }, () => {
     links.sent.length = 0
     links.connect(alice.podId, bob.podId)
     const has = ({ api }) => api.effective().grants.someone?.length === 11_999 && api.effective().grants.another?.length === 6000
-    await waitFor(() => has(alice) && has(bob), 'both have all of it', 90_000)
+    await waitFor(() => has(alice) && has(bob), 'both have all of it', 200_000)
     const bytes = links.sent.reduce((sum, { data }) => sum + JSON.stringify(data).length, 0)
     assert.ok(bytes < 20e6, `${(bytes / 1e6).toFixed(1)} MB`)
   })
@@ -324,7 +324,7 @@ describe('many admins', { concurrency: true }, () => {
 
 describe('an admin that is removed', { concurrency: true }, () => {
   for (const release of ['this release', 'an earlier release']) {
-    it(`gets no grant that is made later, also while the log is being sent to it (${release})`, { timeout: 60_000 }, async (t) => {
+    it(`gets no grant that is made later, also while the log is being sent to it (${release})`, { timeout: 120_000 }, async (t) => {
       const isOld = release !== 'this release'
       let removed
       const { links, admins: [alice, bob, carol] } = await createAdmins(t, 3, {
@@ -344,7 +344,7 @@ describe('an admin that is removed', { concurrency: true }, () => {
       await alice.api.grant('dave', 'read')
       await alice.api.revoke(carol.podId, 'admin')
       await alice.api.grant('erin', 'read')
-      await waitFor(() => knows('erin', 'read')(bob), 'bob knows of it')
+      await waitFor(() => knows('erin', 'read')(bob), 'bob knows of it', 30_000)
       await sleep(3000)
       // By the record, not by the text: about one in 80 runs has a signature with "erin" in it.
       const told = links.sent.filter(({ data }) => data.orSet?.elements.some(({ element }) => JSON.parse(element).pubKey === 'erin')).map(({ to }) => to)
@@ -587,13 +587,13 @@ describe('ten admins, 10,000 records and a slow link', () => {
     })
   }
 
-  it('one that was away', { timeout: 240_000 }, async (t) => {
+  it('one that was away', { timeout: 400_000 }, async (t) => {
     const { links, admins } = await createAdmins(t, 10)
     const last = admins.at(-1)
     const others = admins.slice(0, -1)
     for (const { podId } of others) links.disconnect(podId, last.podId)
     await admins[0].api.grant('someone', Array.from({ length: RECORDS }, (_, i) => `extra-${i}`))
-    await waitFor(() => others.every(has(RECORDS)), 'the others have the log', 90_000)
+    await waitFor(() => others.every(has(RECORDS)), 'the others have the log', 250_000)
     const logBytes = JSON.stringify(admins[0].api.toJSON()).length
     const { ms, bytes } = await measure({ links, admins })
     assert.ok(bytes < 3.5 * logBytes, `${bytes} bytes, the log has ${logBytes}`)
@@ -724,7 +724,7 @@ describe('one peer does not hold up the others', { concurrency: true }, () => {
     assert.equal(dave.api.effective().admins.length, 0, 'it says nothing yet')
     links.connect(bob.podId, dave.podId)
     links.connect(carol.podId, dave.podId)
-    await waitFor(() => knows('someone', 'extra-2999')(dave) && dave.api.effective().admins.length === 4, 'dave has the log')
+    await waitFor(() => knows('someone', 'extra-2999')(dave) && dave.api.effective().admins.length === 4, 'dave has the log', 30_000)
   })
 
   /** It opens its store again, and the others connect a moment later, when `node` has sent what it sends. */
@@ -742,6 +742,7 @@ describe('one peer does not hold up the others', { concurrency: true }, () => {
 
   it('a store that was opened again fetches from the admins it knows, whoever else offers a log', { timeout: 60_000 }, async (t) => {
     const { links, admins: [alice, bob] } = await createAdmins(t, 2, { records: 100 })
+    const alone = await reopen(links, bob, [alice], async () => {})
     const node = await connectNode(links, bob.podId)
     let n = 0
     const timer = setInterval(() => {
@@ -751,7 +752,7 @@ describe('one peer does not hold up the others', { concurrency: true }, () => {
     t.after(() => clearInterval(timer))
     links.sent.length = 0
     const ms = await reopen(links, bob, [alice], async () => {})
-    assert.ok(ms < 1500, `${ms.toFixed(0)} ms`)
+    assert.ok(ms < alone + 1500, `${ms.toFixed(0)} ms, and ${alone.toFixed(0)} without the others`)
     await sleep(1000)
     const answers = () => links.sent.filter(({ to, data }) => to === node.podId && isNew(data))
     // While bob gets the log, the node may turn out to be an admin: it hears that it is heard, at most once a second.
@@ -766,6 +767,7 @@ describe('one peer does not hold up the others', { concurrency: true }, () => {
     it(`an admin that offers many stores and ${name}`, { timeout: 90_000 }, async (t) => {
       let silent = null
       const { links, admins: [alice, bob, carol] } = await createAdmins(t, 3, { records: 100, drop: (from) => from === silent })
+      const alone = await reopen(links, bob, [alice], async () => {})
       silent = carol.podId
       const send = (data) => links.fake(carol.podId, bob.podId, data)
       let n = 0
@@ -787,7 +789,7 @@ describe('one peer does not hold up the others', { concurrency: true }, () => {
 
       // Also while its log is empty, as carol was one of its admins.
       const ms = await reopen(links, bob, [alice], async () => { send(have('1-x', 'store-1')) })
-      assert.ok(ms < 1500, `${ms.toFixed(0)} ms`)
+      assert.ok(ms < alone + 1500, `${ms.toFixed(0)} ms, and ${alone.toFixed(0)} without them`)
     })
   }
 

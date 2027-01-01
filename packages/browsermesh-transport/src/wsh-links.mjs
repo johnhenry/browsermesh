@@ -229,7 +229,7 @@ export class WshPeerLinks {
   #restricted = new Set();
 
   #listeners = new Map();
-  /** @type {Map<string, { active: object|null, all: Set<object> }>} */
+  /** `up`: `peer-up` was reported and `peer-down` was not. @type {Map<string, { active: object|null, all: Set<object>, up: boolean }>} */
   #peers = new Map();
   /** @type {Map<string, Promise<void>>} */
   #dials = new Map();
@@ -454,6 +454,7 @@ export class WshPeerLinks {
     const e = this.#peers.get(podId);
     if (!e) return;
     for (const c of [...e.all]) this.#end(c, 'local-close');
+    if (e.up && !e.active) this.#left(e, { podId, reason: 'local-close' }); // its link had ended, and a dial is still out
   }
 
   async close() {
@@ -790,7 +791,7 @@ export class WshPeerLinks {
   /** Make a freshly authenticated connection the peer's link, or the loser of the tie-break. */
   #register(conn) {
     let entry = this.#peers.get(conn.podId);
-    if (!entry) this.#peers.set(conn.podId, (entry = { active: null, all: new Set() }));
+    if (!entry) this.#peers.set(conn.podId, (entry = { active: null, all: new Set(), up: false }));
     conn.writer ??= conn.duplex.writable.getWriter();
     conn.reader ??= conn.duplex.readable.getReader();
     entry.all.add(conn);
@@ -800,6 +801,9 @@ export class WshPeerLinks {
       entry.active = conn;
       const w = this.#wanted.get(conn.podId);
       if (w) w.attempts = 0;
+      // The peer may have ended the loser before this one was there (see `#afterActiveEnded`): a hand over, the peer never left.
+      if (entry.up) { this.#stats.superseded++; return this.#startReading(conn); }
+      entry.up = true;
       this.#emit('peer-up', { podId: conn.podId, initiator: conn.role === 'operator' ? 'local' : 'remote' });
     } else {
       let winner;
@@ -809,8 +813,10 @@ export class WshPeerLinks {
       entry.active = winner;
       void this.#supersede(loser);
     }
-    if (!conn.reading) void this.#readLoop(conn);
+    this.#startReading(conn);
   }
+
+  #startReading(conn) { if (!conn.reading) void this.#readLoop(conn); }
 
   async #supersede(conn) {
     if (conn.superseded || conn.ended) return;
@@ -936,7 +942,7 @@ export class WshPeerLinks {
     if (!entry) return;
     entry.all.delete(conn);
     if (conn.superseded || entry.active !== conn) {
-      if (!entry.all.size && !entry.active) this.#peers.delete(conn.podId);
+      if (!entry.all.size && !entry.active && !entry.up) this.#peers.delete(conn.podId);
       return;
     }
     void this.#afterActiveEnded(conn, entry, reason, error);
@@ -947,16 +953,19 @@ export class WshPeerLinks {
     if (alt) { entry.active = alt; return; }
     entry.active = null;
     const dial = this.#dials.get(conn.podId);
-    if (dial) {
-      // A dial is in flight: if it lands, this was a hand over, not a departure.
+    if (dial && reason !== 'local-close') {
+      // A dial is in flight: if it lands, this was a hand over, not a departure. (After `disconnect()` it is a new link.)
       await dial.catch(() => {});
-      if (entry.active) return;
+      if (entry.active || !entry.up) return;
     }
-    if (this.#peers.get(conn.podId) === entry && !entry.all.size) this.#peers.delete(conn.podId);
-    const detail = { podId: conn.podId, reason };
-    if (error) detail.error = error;
-    this.#emit('peer-down', detail);
+    this.#left(entry, { podId: conn.podId, reason, ...(error ? { error } : {}) });
     if (reason !== 'local-close' && !this.#closed) this.#scheduleRedial(conn.podId);
+  }
+
+  #left(entry, detail) {
+    entry.up = false;
+    if (this.#peers.get(detail.podId) === entry && !entry.all.size) this.#peers.delete(detail.podId);
+    this.#emit('peer-down', detail);
   }
 
   // -- Redial -----------------------------------------------------------------------
