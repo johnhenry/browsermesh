@@ -131,10 +131,13 @@ host's close arrived. Now `GatewayBackend`:
 - on the host's `GatewayClose` ends the application's reads and leaves its writes working: what it writes afterwards still
   reaches the origin, which may be half-open;
 - on `close()` and `destroy()` sends `GatewayClose` with the reason `discarded` (the application reads nothing more), and on
-  the host's `discarded` ends both directions and sends nothing back;
+  the host's `discarded` or `released` ends both directions and sends nothing back. After `end()` the reason is `released`, and only
+  a host that states `gateway-lossless-close` is told;
 - ends a half-closed connection that nothing has moved on for `halfCloseIdleMs` (constructor option; default 300000, the same
   as wsh's; `0` = never): its socket reads end of stream, its writes fail with the reason `idle timeout`, and the host is told.
-  A connection that is not half-closed is never ended by it. Data and credit in either direction count as movement.
+  A connection that is not half-closed is never ended by it. Data and credit in either direction count as movement. With `0`, an
+  application that writes and never reads can wait for ever after the origin has gone, if more than about 256 KB of the origin's
+  data still waits to be read.
 
 An application that never closes its side when it reads the end of the other side's now keeps the connection, and the host's
 slot (`maxConnections`), for up to the bound where the one-second timer used to free it; close or `end()` the socket on end

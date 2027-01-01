@@ -284,3 +284,81 @@ describe('mesh relay: against a peer that predates half-close', () => {
     await socket.close()
   })
 })
+
+// What one side has sent before it closes arrives in full, whatever the other side does meanwhile (the frames take 20 ms each way).
+describe('mesh relay: data sent before a close', () => {
+  const DATA = Uint8Array.from({ length: 700_000 }, (_, i) => (i * 7 + (i >> 8)) & 255)
+  const late = (run) => { setTimeout(run, 20) }
+
+  async function connect() {
+    const network = new VirtualNetwork()
+    const listener = await network.listen('mem://localhost:9100')
+    const { a, b } = nodePair()
+    const ended = new Map([a, b].map((node) => [node, Promise.withResolvers()]))
+    for (const node of [a, b]) { const { sendTo } = node; node.sendTo = async (to, data) => { late(() => { sendTo(to, data); if (data.op === 'end') ended.get(node).resolve() }) } }
+    const host = new MeshRelayHost({ node: a, network, registry: registry(), recheckIntervalMs: 0 })
+    host.exposeService('svc', 'mem://localhost:9100')
+    const backend = createMeshRelayBackend({ node: b, relayPeerPubKey: ALICE })
+    cleanups.push(async () => { await backend.close(); await host.detach(); await network.close() })
+    const [client, service] = await Promise.all([backend.connect('svc'), listener.accept()])
+    return { client, service, host, backend, serviceEnded: ended.get(a).promise, clientEnded: ended.get(b).promise }
+  }
+
+  async function read(socket, slow) {
+    const parts = []
+    for (let chunk; (chunk = await socket.read()) !== null;) { parts.push(chunk); if (slow) await sleep(5) }
+    return Buffer.concat(parts)
+  }
+
+  for (const sender of ['client', 'service']) {
+    for (const [how, ends] of [['close()', false], ['end(), then close()', true]]) {
+      for (const slow of [false, true]) {
+        for (const talks of [false, true]) {
+          it(`the ${sender} sends and then calls ${how}; the other side reads ${slow ? 'slowly' : 'at once'}${talks ? ' and still sends' : ''}`, { timeout: 30_000 }, async () => {
+            const { client, service, host, backend } = await connect()
+            const [from, to] = sender === 'client' ? [client, service] : [service, client]
+            let failed = !talks
+            const talking = talks && (async () => { try { for (;;) { await to.write(new Uint8Array(1000)); await sleep(3) } } catch { failed = true } })()
+            if (talks) await sleep(60)
+            const got = read(to, slow)
+            for (let i = 0; i < DATA.length; i += 16_000) await from.write(DATA.subarray(i, i + 16_000))
+            if (ends) await from.end()
+            await from.close()
+            const bytes = await got
+            assert.equal(bytes.length, DATA.length)
+            assert.equal(Buffer.compare(bytes, DATA), 0)
+            await talking
+            assert.ok(failed, 'its writes fail then')
+            if (!talks) await to.close()
+            while (host.stats().connections || backend.stats().connections) await sleep(5)
+          })
+        }
+      }
+    }
+  }
+
+  it('both end(), one after the other, while the one that reads is slow', { timeout: 30_000 }, async () => {
+    for (const first of ['client', 'service']) {
+      const { client, service, serviceEnded, clientEnded } = await connect()
+      let over = false // the end of `from` has come
+      ;(first === 'client' ? clientEnded : serviceEnded).then(() => { over = true })
+      const [from, to] = first === 'client' ? [client, service] : [service, client]
+      for (let i = 0; i < DATA.length; i += 16_000) { void from.write(DATA.subarray(i, i + 16_000)) }
+      const ended = from.end()
+      const parts = []
+      let finished = false
+      for (let chunk, n = 0; (chunk = await to.read()) !== null; n += chunk.length) {
+        parts.push(chunk)
+        await sleep(25)
+        if (!over || finished) continue
+        finished = true
+        assert.ok(DATA.length - n - chunk.length > 300_000, 'more is left than its socket holds, so the last bytes still wait')
+        await to.end()
+        await sleep(100)
+      }
+      await ended
+      assert.equal(finished, true)
+      assert.equal(Buffer.compare(Buffer.concat(parts), DATA), 0)
+    }
+  })
+})
