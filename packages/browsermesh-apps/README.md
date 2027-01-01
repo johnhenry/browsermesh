@@ -1120,7 +1120,9 @@ founder for it.
   asked first what it has, so only the rest is sent, and `cloud-storage:replicated` tells for each object. A peer sends only objects that
   were `put()` on it, and only to replicas that it designated since the store was opened (`becomeAdmin()` does this for `replicaPeers`).
   With many objects that is a lot of data after a replica connects. It goes out at most 4 chunks (of up to 128 KiB) at a time for each replica, and 16 for
-  all, so a `put()` in between does not wait for the rest. `replicaCatchUp: false` turns it off: then only `put()` sends data, and an
+  all, so a `put()` in between does not wait for the rest. A replica that confirms nothing does not hold up the others: chunks that are
+  not confirmed within 2 s no longer count for the 16 (up to 32 more), and the replicas whose last transfer failed get their turn one
+  after the other, until one confirms something or connects again. `replicaCatchUp: false` turns it off: then only `put()` sends data, and an
   object that a replica missed has to be `put()` again. (Before 0.38.0 it was off by default.) A replica needs no new release for it, except that one with
   0.31.0 or earlier is sent nothing, as it does not confirm the list.
 - **`get()` while the object is still being sent** to this peer works too: it takes each chunk as it arrives. It fails when a chunk is

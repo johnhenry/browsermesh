@@ -231,7 +231,7 @@ function resolveMeshRelayBackendClass() {
         closed: false,
         // Half-close only if the host said so in its ok (it understood our connect's halfClose).
         halfClose: data.halfClose === true,
-        localEnded: false, remoteEnded: false, lastActive: Date.now(), idleTimer: null,
+        localEnded: false, remoteEnded: false, discarded: false, remoteClosed: false, ended: null, lastActive: Date.now(), idleTimer: null,
         tx: new CreditSender({
           window: creditAware ? Math.min(data.window, this.#flow.maxBufferedBytesPerConnection) : 0,
           lowWater: this.#flow.lowWaterBytes,
@@ -242,7 +242,7 @@ function resolveMeshRelayBackendClass() {
           maxBuffered: this.#flow.maxBufferedBytesPerConnection,
           creditAware,
           grant: (bytes) => {
-            if (!conn.closed) { conn.lastActive = Date.now(); this.#send({ op: 'credit', connId, bytes }).catch(() => {}) }
+            if (!conn.closed && !conn.remoteClosed) { conn.lastActive = Date.now(); this.#send({ op: 'credit', connId, bytes }).catch(() => {}) }
           },
         }),
       }
@@ -295,8 +295,15 @@ function resolveMeshRelayBackendClass() {
       }
       try {
         await conn.socket.write(bytes)
+        conn.lastActive = Date.now()
       } catch (err) {
-        if (!conn.closed) this.#onLog('mesh-relay-backend:data:write-failed', { connId, error: err?.message || String(err) })
+        if (!conn.closed && !conn.remoteClosed) {
+          this.#onLog('mesh-relay-backend:data:write-failed', { connId, error: err?.message || String(err) })
+          // The application closed its socket: it reads nothing more. What it sent before is still sent; then the pump says so
+          // to the host.
+          conn.discarded = true
+          if (conn.localEnded) this.#closeConnection(connId, conn, { notifyHost: true, reason: 'closed by client' })
+        }
       } finally {
         conn.rx.consumed(bytes.length)
       }
@@ -318,18 +325,14 @@ function resolveMeshRelayBackendClass() {
       if (!conn.halfClose || conn.remoteEnded) return
       conn.remoteEnded = true
       conn.lastActive = Date.now()
-      try { await conn.socket.end() } catch { /* the application closed meanwhile */ }
-      if (conn.closed) return
-      if (conn.localEnded) this.#finish(connId, conn)
-      else this.#watchIdle(connId, conn)
+      this.#watchIdle(connId, conn)
+      await this.#endSocket(conn)
+      if (conn.localEnded && !conn.remoteClosed) this.#finish(connId, conn)
       return
     }
 
     if (op === 'close') {
-      await this.#closeConnection(connId, conn, {
-        notifyHost: false,
-        reason: typeof data.reason === 'string' ? data.reason.slice(0, 200) : 'closed by host',
-      })
+      await this.#drain(connId, conn, typeof data.reason === 'string' ? data.reason.slice(0, 200) : 'closed by host')
     }
   }
 
@@ -368,6 +371,24 @@ function resolveMeshRelayBackendClass() {
     }
     conn.idleTimer = setTimeout(check, timerMs(ms))
     conn.idleTimer.unref?.()
+  }
+
+  /** The application is given what the host sent and then its end, once. Resolves when its socket has taken all of it. */
+  #endSocket(conn) {
+    return conn.ended ??= (async () => { try { await conn.socket.end?.() } catch { /* the application closed meanwhile */ } })()
+  }
+
+  /**
+   * The host closed the connection: it sends and reads nothing more. What it sent before still waits for the application to read it;
+   * the socket is closed after that (or when nothing moves for `halfCloseIdleMs`). Nothing more is sent to the host.
+   */
+  async #drain(connId, conn, reason) {
+    if (conn.closed || conn.remoteClosed) return
+    conn.remoteEnded = conn.remoteClosed = true
+    conn.tx.close()
+    this.#watchIdle(connId, conn)
+    await this.#endSocket(conn)
+    await this.#closeConnection(connId, conn, { notifyHost: false, reason })
   }
 
   /** Both sides have finished sending: the connection is over; nothing needs saying to the host, which finishes the same way. */
@@ -424,18 +445,21 @@ function resolveMeshRelayBackendClass() {
           }
         }
       } catch (err) {
-        if (!conn.closed) this.#onLog('mesh-relay-backend:pump:error', { connId, error: err?.message || String(err) })
+        if (!conn.closed && !conn.remoteClosed) this.#onLog('mesh-relay-backend:pump:error', { connId, error: err?.message || String(err) })
       }
+      if (conn.remoteClosed) return // `#drain()` closes it
       // The application finished sending (`end()`): with a host that understands half-close that is only "no more from me", the
       // host's answer is still delivered, and the connection is over when the host has finished too. An application that closed
       // or destroyed its socket has discarded the connection and reads nothing more: that, and any host that predates half-close,
       // is a full close, as before.
-      if (eof && conn.halfClose && !conn.closed && !conn.user.closed) {
+      if (eof && conn.halfClose && !conn.closed && !conn.discarded && !conn.user.closed) {
         conn.localEnded = true
         await this.#send({ op: 'end', connId }).catch(() => {})
         if (conn.closed) return
-        if (conn.remoteEnded) this.#finish(connId, conn)
-        else this.#watchIdle(connId, conn)
+        this.#watchIdle(connId, conn)
+        if (!conn.remoteEnded) return
+        await this.#endSocket(conn) // what the host sent may still wait for the application to read
+        if (!conn.remoteClosed) this.#finish(connId, conn)
         return
       }
       await this.#closeConnection(connId, conn, { notifyHost: true, reason: 'closed by client' })

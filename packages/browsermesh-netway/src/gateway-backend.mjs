@@ -39,6 +39,7 @@ import { StreamSocket, AsyncBuffer, DEFAULT_WINDOW_BYTES } from './stream-socket
 // metered on the wire and the user side has no window: the behaviour from before
 // credit existed (queued, closed at the chunk cap).
 const GATEWAY_CREDIT_FEATURE = 'gateway-credit';
+const GATEWAY_LOSSLESS_FEATURE = 'gateway-lossless-close';
 const GATEWAY_CREDIT = 0x7f;
 /** Credit each direction of a connection starts with (a wsh protocol constant), and the window netway grants. */
 const GATEWAY_CREDIT_WINDOW = 262_144;
@@ -52,6 +53,9 @@ const GATEWAY_MAX_FRAME = 65_536;
 // second after the client's close; nothing here depends on which kind of host it is.
 /** Reason on a GatewayClose from a side that discards the connection (wsh's own constant). */
 const GATEWAY_DISCARDED = 'discarded';
+/** The same, but what that side sent before is still to be delivered (wsh's own constant).
+ *  `WshClient` states that it understands this, so a host says it when its origin has gone. */
+const GATEWAY_RELEASED = 'released';
 /** Default idle bound for a half-closed connection, in milliseconds (wsh's own default; 0 = never). */
 export const DEFAULT_HALF_CLOSE_IDLE_MS = 300_000;
 
@@ -173,9 +177,12 @@ export class GatewayBackend extends Backend {
   }
 
   /** Whether the host stated `gateway-credit`, so the connections opened from now on are metered. @private */
-  #creditOn() {
+  #creditOn() { return this.#hasFeature(GATEWAY_CREDIT_FEATURE); }
+
+  /** Whether the host stated this feature. @private */
+  #hasFeature(name) {
     const client = this.#wshClient;
-    return typeof client?.hasFeature === 'function' && client.hasFeature(GATEWAY_CREDIT_FEATURE) === true;
+    return typeof client?.hasFeature === 'function' && client.hasFeature(name) === true;
   }
 
   /**
@@ -210,8 +217,14 @@ export class GatewayBackend extends Backend {
     // The application closed or destroyed its socket (not merely ended it): nothing it is sent will be read.
     toUser.whenAborted().then(() => {
       flow.userDiscarded = true;
-      // Already half-closed towards the host: there is no pump step left to say so, and nothing to wait for.
-      if (flow.localEnded && !flow.finished) this.#finishFlow(flow);
+      // Already half-closed towards the host: there is no pump step left to say so. The host may still be sending, so
+      // it hears of it with a second GatewayClose, unless it has finished too. Only "released": with "discarded" it
+      // would drop what it has not yet handed to the origin. A host that does not know that is not told.
+      if (!flow.localEnded || flow.finished) return;
+      this.#finishFlow(flow);
+      if (!flow.remoteEnded && !flow.discard && this.#hasFeature(GATEWAY_LOSSLESS_FEATURE)) {
+        this.#wshClient.sendControl({ type: 0x75, gateway_id: flow.id, reason: GATEWAY_RELEASED }).catch(() => {});
+      }
     });
     return { userSocket, flow };
   }
@@ -245,10 +258,10 @@ export class GatewayBackend extends Backend {
       if (flow.finished) return;
       const left = flow.lastActive + ms - Date.now();
       if (left > 0) { flow.timer = setTimeout(check, timerMs(left)); flow.timer.unref?.(); return; }
-      if (!flow.localEnded) {
-        flow.localEnded = true;
-        this.#wshClient.sendControl({ type: 0x75, gateway_id: flow.id, reason: 'idle timeout' }).catch(() => {});
-      }
+      // After our own GatewayClose, a second one is heard only as a discard.
+      const reason = flow.localEnded ? GATEWAY_DISCARDED : 'idle timeout';
+      flow.localEnded = true;
+      this.#wshClient.sendControl({ type: 0x75, gateway_id: flow.id, reason }).catch(() => {});
       this.#finishFlow(flow, { close: true, reason: 'idle timeout' });
     };
     flow.timer = setTimeout(check, timerMs(ms));
@@ -600,13 +613,16 @@ export class GatewayBackend extends Backend {
 
       case 0x75: { // GATEWAY_CLOSE
         const flow = this.#flows.get(msg.gateway_id);
-        if (!flow || flow.remoteEnded) break;
+        const gone = msg.reason === GATEWAY_DISCARDED || msg.reason === GATEWAY_RELEASED;
+        // A second one counts only if it says more: the host had half-closed, and its origin has gone since.
+        if (!flow || (flow.remoteEnded && !gone)) break;
         flow.remoteEnded = true;
-        if (msg.reason === GATEWAY_DISCARDED) {
-          // The host discarded the connection (its origin is gone): it reads nothing more, so our direction is over
+        if (gone) {
+          // The connection is over at the host (its origin is gone): it reads nothing more, so our direction is over
           // too and no GatewayClose goes back. What it sent before stays readable; a write waiting for credit ends.
           flow.noReply = true;
-          this.#finishFlow(flow, { close: true });
+          if (msg.reason === GATEWAY_RELEASED) flow.socket.end().catch(() => {}).then(() => this.#finishFlow(flow, { close: true }));
+          else this.#finishFlow(flow, { close: true });
           break;
         }
         // A half-close: the host will send no more, and goes on reading. The application sees end of stream (after

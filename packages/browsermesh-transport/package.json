@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/browsermesh-transport",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "WebSocket, WebRTC, WebTransport, relay, and sealed wsh peer-link adapters for BrowserMesh",
   "keywords": [
     "webrtc",
@@ -46,7 +46,7 @@
   },
   "devDependencies": {
     "@johnhenry/browsermesh-pod": "^0.7.0",
-    "@johnhenry/wsh": "^0.70.0",
+    "@johnhenry/wsh": "^0.75.1",
     "node-datachannel": "^0.33.7"
   },
   "scripts": {

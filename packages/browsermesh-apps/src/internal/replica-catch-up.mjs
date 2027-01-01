@@ -10,6 +10,10 @@
  * There can be much to send, just when a replica has connected. So the chunks go out in pieces of `PIECE`, each after the one before
  * it is confirmed, and at most `MAX_PIECES` are on the way to all replicas together. A `put()` takes its turn between two pieces.
  *
+ * A replica that confirms nothing must not hold up the others (#756). So a piece that is not confirmed within `SLOW_MS` gives its
+ * place to the next one, while it is still on the way. And all replicas whose last piece failed share one place of their own, until
+ * a piece is confirmed or the replica connects again.
+ *
  * A replica that has just come back may not take the list yet: its grants are still on the way, or it did not answer before. Such a
  * run is unfinished, and there is another one when the replica takes the list (`accepts()`).
  */
@@ -20,6 +24,11 @@ const GROUP = 64
 const PIECE = 4
 /** Pieces on the way at once, to all replicas together. */
 const MAX_PIECES = 4
+/** A piece that takes longer than this gives its place to the next. */
+const SLOW_MS = 2000
+/** So many of them may be on the way beside the `MAX_PIECES`, and so many when the last piece to their replica failed. */
+const MAX_SLOW = 8
+const MAX_SLOW_FAILED = 4
 /** Groups in a row that the replica does not have in its list: then it takes none, and the run ends. */
 const MAX_REFUSALS = 3
 /** The wait after a run that failed, while the replica is connected: doubled each time. */
@@ -39,31 +48,52 @@ const MAX_RETRY_MS = 5 * 60_000
  * @param {Function} deps.log
  */
 export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichHas, push, onComplete, log }) {
-  /** @type {Map<string, {done: Map<string, number>, owed: Set<string>, answers: boolean, running: boolean, again: boolean, skipped: boolean, refused: string|null, accepts: boolean, timer: any, retryMs: number}>} */
+  /** @type {Map<string, {done: Map<string, number>, owed: Set<string>, answers: boolean, failed: boolean, running: boolean, again: boolean, skipped: boolean, refused: string|null, accepts: boolean, timer: any, retryMs: number}>} */
   const replicas = new Map()
   /** The puts under way: they send their object themselves. @type {Set<string>} */
   const putting = new Set()
   let closed = false
-  let onTheWay = 0
-  /** Replicas whose next piece waits for its turn. @type {Array<() => void>} */
-  const waiting = []
+  /** Where a piece waits for its turn: `free` places, and who waits for one. */
+  const places = { free: MAX_PIECES, waiting: [] }
+  /** For all replicas whose last piece failed. */
+  const sharedPlace = { free: 1, waiting: [] }
+  let slow = 0
 
   /** Send one piece when it is its turn. */
-  async function inTurn(send) {
-    if (onTheWay >= MAX_PIECES) await new Promise((resolve) => waiting.push(resolve)) // it gets the place of one that is done
-    else onTheWay += 1
+  async function inTurn(state, send) {
+    const from = state.failed ? sharedPlace : places
+    if (from.free === 0) await new Promise((resolve) => from.waiting.push(resolve)) // it gets the place of one that is done
+    else from.free -= 1
+    const giveBack = () => {
+      if (from.waiting.length > 0) from.waiting.shift()()
+      else from.free += 1
+    }
+    let isSlow = false
+    const timer = setTimeout(() => {
+      if (slow >= (from === places ? MAX_SLOW : MAX_SLOW_FAILED)) return // it keeps the place
+      isSlow = true
+      slow += 1
+      giveBack()
+    }, SLOW_MS)
+    timer.unref?.()
     try {
-      return await send()
+      const sent = await send()
+      if (sent) state.failed = false
+      return sent
+    } catch (err) {
+      state.failed = true
+      throw err
     } finally {
-      if (waiting.length > 0) waiting.shift()()
-      else onTheWay -= 1
+      clearTimeout(timer)
+      if (isSlow) slow -= 1
+      else giveBack()
     }
   }
 
   function stateOf(pubKey) {
     let state = replicas.get(pubKey)
     if (!state) {
-      state = { done: new Map(), owed: new Set(), answers: false, running: false, again: false, skipped: false, refused: null, accepts: false, timer: null, retryMs: RETRY_MS }
+      state = { done: new Map(), owed: new Set(), answers: false, failed: false, running: false, again: false, skipped: false, refused: null, accepts: false, timer: null, retryMs: RETRY_MS }
       replicas.set(pubKey, state)
     }
     return state
@@ -109,7 +139,7 @@ export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichH
           }
           for (let i = 0; i < missing.length; i += PIECE) {
             const piece = missing.slice(i, i + PIECE)
-            const sent = await inTurn(async () => {
+            const sent = await inTurn(state, async () => {
               if (closed || !isReplica(pubKey)) return false
               await push(pubKey, piece)
               return true
@@ -164,6 +194,12 @@ export function createReplicaCatchUp({ isReplica, objects, holds, listed, whichH
   return {
     /** The replica is connected, or was designated: look what it lacks. */
     start,
+    /** The replica has just connected: whatever failed before says nothing about this connection. */
+    connected(pubKey) {
+      const state = replicas.get(pubKey)
+      if (state) state.failed = false
+      start(pubKey)
+    },
     /** The replica takes the list, after it did not or was not asked: another run if the last one is unfinished. */
     accepts(pubKey) {
       const state = replicas.get(pubKey)

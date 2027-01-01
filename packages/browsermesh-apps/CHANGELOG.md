@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.38.2
+
+### Patch Changes
+
+- 2f0e52f: README: when a peer can miss entries of a `MeshKv` store of more than 4 to 8 MB, how one sees it, and what helps.
+- 0cf60a8: `CloudStorage`: replicas that never confirm what they get no longer hold up the others while they catch up. Until now all of them shared four places, and each such replica kept one for 30 s at a time; with 8 of them a working replica waited for minutes. A transfer that is not confirmed within 2 s now gives its place to the next, and the replicas whose last transfer failed share one place of their own (#756).
+- 93ab6f3: With an `identity`, a signed offer that has come before no longer takes the place of a connection that is being made: `handleOffer()` throws with `ignored: true`. The offer of the connection that is being made gets the same answer again. The README says what a recorded offer can and cannot do, and that `createMeshNode()` uses identity binding by default.
+
 ## 0.38.1
 
 ### Patch Changes
