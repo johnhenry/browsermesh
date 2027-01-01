@@ -137,6 +137,9 @@ is superseded: its sender stops, it is closed after it drains, and nothing is
 reported as a peer going down. Two sessions with the same initiator (a
 redial racing an old link that has not been noticed as dead) keep the newer.
 Exactly one link survives, on both sides, without a message between them.
+The loser can end at a side before the winner is there (its own dial is still
+out). That is a hand over too: `peer-up` is not reported again, and `peer-down`
+only if the dial fails.
 Messages in flight on the superseded link are still delivered; order across
 the switch is not guaranteed.
 
