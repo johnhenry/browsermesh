@@ -966,6 +966,13 @@ each other, the peer has no access:
 - A `grant()` right after the start can be held back as well, if the revocation
   has not come from the other admins yet. Wait until their logs are here, or
   grant again on the event.
+- The log is in memory, so an admin whose page was loaded again has forgotten
+  what it revoked. If no other admin is open, its next `grant()` of the same is
+  held back by the peers that still hold the revocation. They send it back to the
+  admin, which gets the event then: call `grant()` again if the access is meant,
+  or `revoke()` if the revocation should hold. This needs a peer with 0.39.0 or
+  later that holds it. At most 128 KB come back for one grant; if that is not
+  all, the event comes again for the next one.
 - When another admin grants again what was revoked here,
   `cloud-storage:revocation-overridden` (`{ bucket, pubKey, scopes, by }`) or
   `mesh-kv:revocation-overridden` (`{ storeId, pubKey, scopes, by }`) tells the

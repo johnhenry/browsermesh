@@ -101,8 +101,8 @@
  *     kept, but never becomes an effective grant, and therefore never
  *     reaches `PeerRegistry`; `mergeFrom()` does not keep it).
  *
- * What the authorized records about one (pubKey, scope) pair come to, `weigh()`
- * decides: see "What a record knew".
+ * What the authorized records about one (pubKey, scope) pair come to,
+ * `internal/grant-weigh.mjs` decides: see "What a record knew".
  *
  * Known limitation (revocation is not retroactive): once a record has been
  * applied while its `signedBy` held admin authority, revoking that admin's
@@ -134,6 +134,12 @@
  *   - A grant that does not count for this reason is reported once
  *     (`grant-log:grant-held-back`), unless a revocation knows it. After both
  *     admins have the same records, one `grant()` is enough.
+ *   - The log of an admin is in memory. If its page was loaded again and no
+ *     other admin is there, it has forgotten what it revoked. Then whoever
+ *     holds back a grant of it, also a peer that is no admin, sends it the
+ *     revocations that the grant lacks (`forgottenBy()`, at most 128 KB at a
+ *     time). So the grant is held back and reported there too, and the next
+ *     `grant()` knows of them.
  *   - Releases before 0.39.0 have records without `after`, and drop it from
  *     those that they pass on; `signature` is for them. Among such records the
  *     later `at` counts, and a revocation on a tie. Such a grant never counts
@@ -329,6 +335,7 @@
 import { encodeBase64url, decodeBase64url } from '@johnhenry/browsermesh-primitives'
 import { createAdminSync, encodeTable, hashOf, partsFor, tableOf } from './internal/admin-sync.mjs'
 import { msUntilUsable } from './internal/entry-clock.mjs'
+import { Weighing, groupByName, knownTo } from './internal/grant-weigh.mjs'
 import { LIST_PAGE_BYTES } from './internal/link-limits.mjs'
 import { randomRequestId } from './internal/secure-id.mjs'
 import { guardVerifyMethod, isVerifyOrderError } from './internal/verify-order.mjs'
@@ -372,6 +379,8 @@ const MAX_UNVOUCHED_BYTES = 1024 * 1024
 /** What another admin gets in one transfer when it asks for what it lacks. The rest follows in more of them. */
 const MAX_SHARED_BYTES = 1024 * 1024
 const MAX_FIRST_BYTES = 128 * 1024
+/** What an admin gets back in one transfer of what it has forgotten. */
+const MAX_FORGOTTEN_BYTES = 128 * 1024
 /** What may wait to be checked, per sender. */
 const MAX_QUEUED_BYTES = 4 * 1024 * 1024
 
@@ -504,70 +513,8 @@ function withoutAfter({ pubKey, scope, action, at, signedBy, signedByPubKeyBytes
   return { pubKey, scope, action, at, signedBy, signedByPubKeyBytes, signature }
 }
 
-/** Every record that one of `records` knew, itself or through others in `byName`. @param {Iterable<object>} records @param {Map<string, object[]>} byName @returns {Set<string>} */
-function knownTo(records, byName) {
-  const known = new Set()
-  const open = [...records]
-  while (open.length > 0) {
-    for (const name of open.pop().after ?? []) {
-      if (known.has(name)) continue
-      known.add(name)
-      open.push(...byName.get(name) ?? [])
-    }
-  }
-  return known
-}
-
-/** @param {object[]} records @returns {Map<string, object[]>} More than one only if their signer made two at the same time that knew different ones. */
-function groupByName(records) {
-  const byName = new Map()
-  for (const record of records) {
-    const same = byName.get(names.get(record))
-    if (same) same.push(record)
-    else byName.set(names.get(record), [record])
-  }
-  return byName
-}
-
-/**
- * What counts of the records about one scope of one peer, all signed by somebody who was an admin (see "What a record knew").
- * @param {object[]} records - In order.
- * @returns {{last: object, granted: boolean, since: number|undefined, heldBack: object[]}} `last`: the record that counts. `since`:
- *   the `at` of the revocation that took it away. `heldBack`: grants that do not count, as they did not know of a revocation, and
- *   no revocation knew of them.
- */
-function weigh(records) {
-  const last = records.at(-1)
-  if (!records.some((record) => record.action === 'revoke' && record.after)) {
-    if (last.action === 'grant') return { last, granted: true, since: undefined, heldBack: [] }
-    const first = records.findLastIndex(({ action }) => action === 'grant') + 1
-    return { last, granted: false, since: records[first].at, heldBack: [] }
-  }
-  const byName = groupByName(records)
-  const isMissing = new Map(records.filter(({ action }) => action === 'revoke').map((record) => [record, true]))
-  /** Known to a grant that was looked at: it knew less. */
-  const older = new Set()
-  let missed = []
-  for (let i = records.length - 1; i >= 0; i -= 1) {
-    const grant = records[i]
-    if (grant.action !== 'grant' || !grant.after || older.has(names.get(grant))) continue
-    const known = knownTo(byName.get(names.get(grant)), byName)
-    const lacks = records.filter((record, at) => record.action === 'revoke' && !known.has(names.get(record)) && (record.after || at > i))
-    if (lacks.length === 0) return { last: grant, granted: true, since: undefined, heldBack: [] }
-    for (const name of known) older.add(name)
-    for (const record of isMissing.keys()) if (!lacks.includes(record)) isMissing.delete(record)
-    if (missed.length === 0) missed = lacks
-  }
-  const revocations = records.filter(({ action }) => action === 'revoke')
-  const known = knownTo(revocations, byName)
-  const lastKnowing = records.findLastIndex(({ action, after }) => action === 'revoke' && after)
-  return {
-    last: revocations.at(-1),
-    granted: false,
-    since: Math.min(...[...isMissing.size > 0 ? isMissing.keys() : missed].map(({ at }) => at)),
-    heldBack: records.filter((record, at) => record.action === 'grant' && !known.has(names.get(record)) && (record.after || at > lastKnowing)),
-  }
-}
+/** @param {object} record @returns {string} */
+const nameOf = (record) => names.get(record)
 
 /** @returns {number} From 0 to 1. */
 function randomFraction() {
@@ -691,8 +638,8 @@ export class GrantLog {
 
   /** What `hasHadAdmins()` said for which `version`. */
   #hadAdmins = { version: -1, is: false }
-  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>, heldBack: Map<string, object[]>}} Last replayed snapshot. */
-  #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set(), revoked: new Map(), last: new Map(), heldBack: new Map() }
+  /** @type {{admins: Set<string>, grants: Map<string, Set<string>>, founder: string|null, everAdmins: Set<string>, revoked: Map<string, Map<string, number>>, last: Map<string, Map<string, object>>, heldBack: Map<string, object[]>, counted: Map<string, Map<string, Weighing>>, madeAdmin: Map<string, object>, vouchedAdmins: Set<string>}} Last replayed snapshot. */
+  #effective = { admins: new Set(), grants: new Map(), founder: null, everAdmins: new Set(), revoked: new Map(), last: new Map(), heldBack: new Map(), counted: new Map(), madeAdmin: new Map(), vouchedAdmins: new Set() }
 
   /** @type {string|null} The only identity whose bootstrap counts, once known -- see "Founder" in the module doc comment. */
   #founder = null
@@ -886,8 +833,9 @@ export class GrantLog {
    * @returns {{always: string[], ifRoom: string[]}}
    */
   #newestOf({ pubKey, scope }) {
-    const records = this.#compute([...this.#recordsWith(new Map(), false)]).counted.get(pubKey)?.get(scope) ?? []
-    const known = knownTo(records, groupByName(records))
+    const records = this.#compute([...this.#recordsWith(new Map(), false)]).counted.get(pubKey)?.get(scope)?.records ?? []
+    // The new record comes before one whose time cannot be counted up from, so it does not know what that one knew.
+    const known = knownTo(records.filter(({ at }) => at < MAX_AT), groupByName(records, nameOf))
     const open = records.filter((record) => !known.has(names.get(record)))
     const namesOf = (some) => [...new Set(some.map((record) => names.get(record)))]
     return { always: namesOf(open.filter(({ after }) => after)), ifRoom: namesOf(open.filter(({ after }) => !after).reverse()) }
@@ -950,6 +898,7 @@ export class GrantLog {
         held.vouched = true
         held.seq = ++this.#seq // it is sent from now on
         if (record.action === 'grant') this.#grantsSeq = this.#seq
+        this.#sendFrom(record)
       }
       return
     }
@@ -959,6 +908,16 @@ export class GrantLog {
     if (!vouched) this.#unvouchedBytes += element.length
     if (record.action === 'revoke') this.#revoked.add(keyOf(record))
     if (this.#revoked.has(keyOf(record))) this.#newsSeq = this.#seq
+    if (vouched) this.#sendFrom(record)
+  }
+
+  /** `record` is vouched for now. `outgoing()` did not have the revocations by somebody of whom that was not known to be an admin: they are new to the others. */
+  #sendFrom({ pubKey, scope, action, signedBy }) {
+    const { everAdmins, vouchedAdmins } = this.#effective
+    const withheld = (podId) => everAdmins.has(podId) && !vouchedAdmins.has(podId)
+    if (action === 'revoke' && withheld(signedBy)) this.#newsSeq = this.#seq
+    if (action !== 'grant' || scope !== this.adminScope || !withheld(pubKey)) return
+    for (const held of this.#records.values()) if (held.record.action === 'revoke' && held.record.signedBy === pubKey) this.#newsSeq = held.seq = ++this.#seq
   }
 
   /** Remember a record that was checked. Beyond `MAX_CHECKED_BYTES` those that were used longest ago are checked again when they come. */
@@ -1345,6 +1304,11 @@ export class GrantLog {
       for (const [element, record] of records) {
         if (record.action !== 'revoke' && record.scope !== this.adminScope) continue
         if (!known.everAdmins.has(record.signedBy)) continue
+        // An earlier start of the founder, who is an admin here: it adds nobody, and shows that what it revoked since then counts.
+        if (record.pubKey === this.#founder && record.signedBy === record.pubKey && record.action === 'grant' && this.#effective.admins.has(record.pubKey)) {
+          this.#add(element, record, true)
+          continue
+        }
         const takesAway = record.action === 'revoke' && this.#effective.grants.get(record.pubKey)?.has(record.scope)
         if (takesAway || this.#unvouchedBytes + element.length <= MAX_UNVOUCHED_BYTES) this.#add(element, record, false)
       }
@@ -1491,7 +1455,7 @@ export class GrantLog {
   #computeEffective() {
     const none = new Map()
     const granted = this.#compute([...this.#recordsWith(none, true)])
-    if (![...this.#records.values()].some(({ vouched }) => !vouched)) return granted
+    if (![...this.#records.values()].some(({ vouched }) => !vouched)) return { ...granted, vouchedAdmins: granted.everAdmins }
     const known = this.#compute([...this.#recordsWith(none, false)])
     const grants = new Map()
     for (const [pubKey, scopes] of granted.grants) {
@@ -1499,7 +1463,7 @@ export class GrantLog {
       if (both.size > 0) grants.set(pubKey, both)
     }
     const admins = new Set([...granted.admins].filter((admin) => known.admins.has(admin)))
-    return { admins, grants, founder: granted.founder, everAdmins: known.everAdmins, revoked: known.revoked, last: granted.last, heldBack: known.heldBack }
+    return { admins, grants, founder: granted.founder, everAdmins: known.everAdmins, revoked: known.revoked, last: granted.last, heldBack: known.heldBack, counted: known.counted, madeAdmin: known.madeAdmin, vouchedAdmins: granted.everAdmins }
   }
 
   /**
@@ -1524,7 +1488,9 @@ export class GrantLog {
     const adminSet = new Set()
     const everAdmins = new Set()
     let founder = null
-    /** @type {Map<string, Map<string, object[]>>} pubKey -> scope -> the records that count, in order */
+    /** @type {Map<string, object>} admin -> the record that first made it one */
+    const madeAdmin = new Map()
+    /** @type {Map<string, Map<string, Weighing>>} pubKey -> scope -> the records by somebody who was an admin then */
     const counted = new Map()
     /** @type {Map<string, Map<string, number>>} */
     const revoked = new Map()
@@ -1544,14 +1510,13 @@ export class GrantLog {
       if (isBootstrap && founder === null) founder = pubKey
 
       const byScope = inner(counted, pubKey)
-      const about = byScope.get(scope)
-      if (about) about.push(record)
-      else byScope.set(scope, [record])
-
+      if (!byScope.has(scope)) byScope.set(scope, new Weighing(nameOf))
+      const granted = byScope.get(scope).add(record)
       if (isAdminScope) {
-        if (weigh(byScope.get(scope)).granted) {
+        if (granted) {
           adminSet.add(pubKey)
           everAdmins.add(pubKey)
+          if (!madeAdmin.has(pubKey)) madeAdmin.set(pubKey, record)
         } else adminSet.delete(pubKey)
       }
     }
@@ -1562,7 +1527,7 @@ export class GrantLog {
     for (const [pubKey, byScope] of counted) {
       const active = new Set()
       for (const [scope, about] of byScope) {
-        const result = weigh(about)
+        const result = about.result()
         inner(last, pubKey).set(scope, result.last)
         if (result.granted) {
           active.add(scope)
@@ -1573,7 +1538,7 @@ export class GrantLog {
       if (active.size > 0) grants.set(pubKey, active)
     }
 
-    return { admins: adminSet, grants, founder, everAdmins, revoked, last, heldBack, counted }
+    return { admins: adminSet, grants, founder, everAdmins, revoked, last, heldBack, counted, madeAdmin }
   }
 
   /**
@@ -1781,7 +1746,7 @@ export class GrantLog {
         return record.scope === this.adminScope || (fresh.has(keyOf(record)) && (record.action === 'revoke' || record.after || seq > grantsSince))
       })
     }
-    const { everAdmins, grants: effective } = this.#effective
+    const { everAdmins, vouchedAdmins, grants: effective } = this.#effective
     const isNew = ({ seq }) => since === undefined || seq > since
     const newlyRevoked = new Set()
     const newlyGranted = new Set()
@@ -1795,7 +1760,8 @@ export class GrantLog {
     const grants = []
     for (const [element, held] of this.#records) {
       const { record, vouched } = held
-      if (!everAdmins.has(record.signedBy)) continue
+      // Who gets this log could not see that the signer was an admin, and would not keep the record.
+      if (!everAdmins.has(record.signedBy) || !vouchedAdmins.has(record.signedBy)) continue
       if (record.action === 'grant' && (!vouched || this.#isOthersBootstrap(record))) continue
       if (record.scope === this.adminScope) admin.push([element, record])
       else if (record.action === 'revoke') {
@@ -1806,6 +1772,41 @@ export class GrantLog {
       }
     }
     return [admin, revocations, grants].flatMap((part) => part.sort(([, a], [, b]) => GrantLog.#compareRecords(a, b)).map(([element]) => element))
+  }
+
+  /**
+   * What an admin has forgotten that made grants which do not count here: the revocations that they lack, without those that
+   * another one of these knew, and for the signer of each the record that made it an admin. Anybody may pass them on, as they are signed.
+   * @param {string[]} speakers - Who signed the grants.
+   * @param {Set<string>} told - The grants that are left out. Those that are looked at here are added.
+   * @param {Set<string>} has - Elements that came from there just now.
+   * @returns {string[]} elements, at most `MAX_FORGOTTEN_BYTES`. The next grant knows these, and then the rest can follow.
+   */
+  forgottenBy(speakers, told, has) {
+    const { heldBack, counted, madeAdmin } = this.#effective
+    const elements = new Set()
+    let bytes = 0
+    for (const grants of heldBack.values()) {
+      const grant = grants.findLast(({ signedBy, after }) => after && speakers.includes(signedBy))
+      if (!grant || told.has(nameOf(grant))) continue
+      if (bytes > MAX_FORGOTTEN_BYTES / 2) break // in the next transfer
+      told.add(nameOf(grant))
+      const about = counted.get(grant.pubKey).get(grant.scope)
+      const lacks = about.lackedBy(grant)
+      const known = knownTo(lacks, groupByName(about.records, nameOf))
+      for (const revocation of lacks) {
+        if (known.has(nameOf(revocation)) || has.has(canonicalJSON(revocation))) continue
+        const some = [revocation]
+        for (let { signedBy } = revocation; madeAdmin.has(signedBy) && !some.includes(madeAdmin.get(signedBy)); { signedBy } = some.at(-1)) some.push(madeAdmin.get(signedBy))
+        const fresh = some.map(canonicalJSON).filter((element) => !elements.has(element))
+        const size = fresh.reduce((sum, element) => sum + element.length, 0)
+        if (bytes + size > MAX_FORGOTTEN_BYTES) break
+        bytes += size
+        for (const element of fresh) elements.add(element)
+      }
+    }
+    return [...elements].map((element) => [element, JSON.parse(element)])
+      .sort(([, a], [, b]) => (b.scope === this.adminScope) - (a.scope === this.adminScope) || GrantLog.#compareRecords(a, b)).map(([element]) => element)
   }
 
   #hashes() {
@@ -2119,6 +2120,36 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         if (grantLog.newsSeq > before) tellAll()
         if (!wasAdmin) for (const pubKey of adminNodes()) admins.tell(pubKey)
         admins.merged(from, page === null || page.i === page.n - 1)
+        if (grantLog.hasAdmin(speakers)) remind(from, speakers, new Set(orSet.elements.map((entry) => entry?.element)))
+      }
+
+      /**
+       * An admin whose page was loaded again has forgotten its revocations, and its new grants do not know of them. If no other admin
+       * has them, only who holds them can tell it. Once for each such grant on a connection, and only to an admin.
+       */
+      async function remind(pubKey, speakers, has) {
+        const peer = peerFor(pubKey)
+        if (peer.reminding) return
+        peer.reminding = true
+        try {
+          while (!closed) {
+            const { starts } = peer
+            if (peer.reminded.starts !== starts) peer.reminded = { starts, of: new Set() }
+            const before = new Set(peer.reminded.of)
+            const elements = grantLog.forgottenBy(speakers, peer.reminded.of, has)
+            if (elements.length === 0) return
+            try {
+              await sendPages(pubKey, undefined, { elements })
+            } catch (err) {
+              if (peer.reminded.starts === starts) peer.reminded.of = before // again with what comes next from it
+              if (peer.starts !== starts) continue
+              log('grant-log-service:remind-failed', { to: pubKey, resource, error: err?.message || String(err) })
+              return
+            }
+          }
+        } finally {
+          peer.reminding = false
+        }
       }
 
       /** @param {boolean|null} taken - See `GrantLog.mergeFrom()`. */
@@ -2137,10 +2168,12 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
        * `answers`: whether it answers pages; `null` until known.
        * `starts` counts its connections, and how often it opened a store: an answer from before the last one confirms nothing.
        * `turn`: the end of the complete transfers that were asked for; `syncing`: the one among them that has not begun.
+       * `reminded`: the grants of this admin that lack a revocation, and that it was told of: see `remind()`.
        * `sent`: the last transfers, by id; `basis`: the one that `confirmed` is from.
        * @type {Map<string, {confirmed: number, stores: Map<string, number>, starts: number, answers: boolean|null, answeredAt: number, waiting: Map<string, (answer: boolean|'refused'|'busy'|null) => void>,
        *   turn: Promise<void>, syncing: Promise<void>|null, sent: Map<string, {since: number, seq: number, last: number, at: number, starts: number, order: number}>, basis: object|null,
-       *   telling: Promise<void>|null, again: boolean, told: number, toldAt: number, newsTimer: any, timer: any, askTimer: any, askedAt: number, retryMs: number, silentTries: number, reason: string|null}>}
+       *   telling: Promise<void>|null, again: boolean, told: number, toldAt: number, newsTimer: any, timer: any, askTimer: any, askedAt: number, retryMs: number, silentTries: number, reason: string|null,
+       *   reminding: boolean, reminded: {starts: number, of: Set<string>}}>}
        */
       const peers = new Map()
 
@@ -2154,7 +2187,7 @@ export function createGrantLogService({ resource, envelopeType = DEFAULT_ENVELOP
         if (!peer) {
           peer = {
             confirmed: 0, stores: new Map(), starts: 0, answers: null, answeredAt: 0, waiting: new Map(), turn: Promise.resolve(), syncing: null, sent: new Map(), basis: null,
-            telling: null, again: false, told: 0, toldAt: 0, newsTimer: null, timer: null, askTimer: null, askedAt: -Infinity, retryMs: RETRY_MS, silentTries: 0, reason: null,
+            telling: null, again: false, told: 0, toldAt: 0, newsTimer: null, timer: null, askTimer: null, askedAt: -Infinity, retryMs: RETRY_MS, silentTries: 0, reason: null, reminding: false, reminded: { starts: -1, of: new Set() },
           }
           peers.set(pubKey, peer)
         }

@@ -5,6 +5,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { GrantLog } from '../src/grant-log.mjs'
+import { Weighing, work } from '../src/internal/grant-weigh.mjs'
 import { GrantLog as OldGrantLog } from 'browsermesh-apps-0.38.1'
 import { IdentityWallet, MeshIdentityManager } from '@johnhenry/browsermesh-core'
 
@@ -313,5 +314,60 @@ describe('together with an earlier release', () => {
     assert.equal(log.oldDigest(), otto.log.digest())
     assert.equal(log.digest(), otto.log.digest())
     assert.ok(open)
+  })
+})
+
+describe('weighing grows linearly with the number of records', () => {
+  const stepsOf = async (fn) => { const before = work.steps; await fn(); return work.steps - before }
+
+  /** `n` records of different shapes. `names`: how many of those before it each one names. */
+  const shapes = {
+    'none knows another': () => [],
+    'each knows the one before': (i) => [i - 1],
+    'grants that each know one half of the revocations': (i, n) => (i < n / 2 ? [] : [i - n / 2]),
+    'each names many': (i) => Array.from({ length: 40 }, (_, k) => i - 1 - 3 * k),
+  }
+  for (const [name, names] of Object.entries(shapes)) {
+    it(name, async () => {
+      const steps = []
+      for (const n of [1000, 4000]) {
+        const records = Array.from({ length: n }, (_, i) => ({
+          name: `r${i}`, at: i, action: name.startsWith('grants') ? (i < n / 2 ? 'revoke' : 'grant') : i % 3 === 0 ? 'revoke' : 'grant',
+          after: names(i, n).filter((k) => k >= 0).map((k) => `r${k}`),
+        }))
+        steps.push(await stepsOf(() => {
+          const weighing = new Weighing((record) => record.name)
+          for (const record of records) weighing.add(record)
+          weighing.result()
+        }))
+      }
+      // The bits of 64 revocations are one step. Only where many know many, and not all, that part grows faster.
+      assert.ok(steps[1] < (name.startsWith('grants') ? 12 : 5) * steps[0], `${steps}`)
+      assert.ok(steps[1] < 4000 * 40 * 12, `${steps}`)
+    })
+  }
+
+  it('a log with many records about one admin, by one that was removed since', async (t) => {
+    const { all: { alice, carol, dave }, peers } = await admins(t, ['alice', 'carol', 'dave'])
+    const base = alice.log.toJSON()
+    const many = []
+    for (let i = 0; i < 400; i += 1) {
+      const one = new GrantLog({ resource: RESOURCE, wallet: peers.carol.wallet, localPodId: carol.podId, founder: alice.podId, registry: { grantCapabilities() {}, revokeCapabilities() {} } })
+      await one.mergeRemote(base)
+      await one[i === 0 ? 'revoke' : 'grant'](dave.podId, 'admin')
+      many.push(...added(base.elements.map(({ element }) => element), elementsOf({ log: one })))
+    }
+    await sleep(5)
+    await alice.revoke(carol.podId, 'admin')
+    const steps = []
+    for (const some of [many.slice(0, 100), many]) {
+      steps.push(await stepsOf(() => alice.log.mergeFrom(carol.podId, orSet(some))))
+      steps.push(await stepsOf(() => alice.grant(peers.bob.podId, 'read')))
+    }
+    assert.ok(steps[2] < 6 * steps[0] && steps[3] < 6 * steps[1], `${steps}`)
+    assert.ok(steps[3] < 400 * 40, `${steps}`)
+    assert.equal(alice.log.effective().admins.includes(dave.podId), false)
+    await alice.grant(dave.podId, 'admin')
+    assert.equal(alice.log.effective().admins.includes(dave.podId), true)
   })
 })
