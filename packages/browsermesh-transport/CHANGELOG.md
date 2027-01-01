@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.22.1
+
+### Patch Changes
+
+- cda34d7: A connection no longer ends for good when a peer dials a third time while its second connection has opened and the proof of the other side's identity on it is still being checked. Until now the second one was closed for the third, although the other side could already be on it and have closed the first. Both are now kept until one of them has proven itself; there are never more than three connections at once (#772).
+- 8db142c: `WshPeerLinks.disconnect()` reports `peer-down` at once also if the peer has just left and a dial to it is still out.
+- 1a33cbf: `WshPeerLinks`: when two pods dial each other at the same time, `peer-up` is reported once. It could come twice, without a `peer-down` between them. In a rarer case `peer-down` came although the peer was connected. And after `disconnect()`, `peer-down` no longer waits for a dial that is still out.
+
 ## 0.22.0
 
 ### Minor Changes
