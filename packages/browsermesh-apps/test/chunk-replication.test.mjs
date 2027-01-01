@@ -33,6 +33,7 @@ import { PeerRegistry } from '../src/peer-registry.mjs'
 import { attachService } from '../src/mesh-service.mjs'
 import { createChunkReplicationService } from '../src/chunk-replication.mjs'
 import { createCloudStorageBackend } from '../src/cloud-storage-backend.mjs'
+import { steadyClock } from './helpers/steady-clock.mjs'
 import {
   IdentityWallet,
   MeshIdentityManager,
@@ -155,6 +156,8 @@ async function firstCidFor(backend, key) {
 // ---------------------------------------------------------------------------
 // Eager push: put() replicates to a connected, authorized replica peer
 // ---------------------------------------------------------------------------
+
+steadyClock()
 
 describe('chunk-replication: eager push on put()', () => {
   /** @type {any} */ let alice

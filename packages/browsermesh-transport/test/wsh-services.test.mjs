@@ -453,8 +453,9 @@ describe('wsh services: nothing but objects and MCP', () => {
     const { s } = await granted();
     const features = s.client.serverFeatures;
     assert.ok(features.length > 0, 'the host states its features');
-    // The whole list, by pattern: sealing, the host key and its binding, rpc, and the two protocols. Nothing else.
-    const offered = /^(e2e-session|e2e-session-required|rpc-virtual|rpc-protocol:(mcp|wsh-objects)|rpc-max-message:\d+|host-key:[0-9a-f]+|host-key-sig:[0-9a-f]+|channel-binding:host|channel-binding-required)$/;
+    // The whole list, by pattern: sealing, the host key and its binding, rpc, the two protocols, and that the
+    // host can say how much input it has room for (wsh 0.76, for sessions; it opens nothing). Nothing else.
+    const offered = /^(input-credit|e2e-session|e2e-session-required|rpc-virtual|rpc-protocol:(mcp|wsh-objects)|rpc-max-message:\d+|host-key:[0-9a-f]+|host-key-sig:[0-9a-f]+|channel-binding:host|channel-binding-required)$/;
     for (const f of features) assert.match(f, offered, `feature ${f} must not be offered`);
     assert.ok(features.includes('rpc-protocol:mcp') && features.includes('rpc-protocol:wsh-objects'));
   });

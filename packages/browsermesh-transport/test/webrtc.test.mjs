@@ -2185,7 +2185,8 @@ describe('WebRTCMeshManager and transient disconnects', () => {
     pc.connectionState = 'disconnected'
     pc.onconnectionstatechange()
 
-    await new Promise((r) => setTimeout(r, 90))
+    for (let i = 0; i < 200 && offers.length === 0; i += 1) await new Promise((r) => setTimeout(r, 10))
+    await new Promise((r) => setTimeout(r, 60)) // and no second one
     assert.equal(offers.length, 1)
     assert.equal(offers[0].renegotiation, true, 'the peer must be told to renegotiate, not reconnect')
   })
