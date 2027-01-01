@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.22.0
+
+### Minor Changes
+
+- 3be3de0: `WebRTCPeerConnection` limits the named channels that the peer opens: 256 at the same time, and only with names that `openChannel()` allows. A channel beyond that is closed at once; the connection and the other channels go on. The new option `maxPeerChannels`, also of `WebRTCMeshManager`, sets another number.
+
+### Patch Changes
+
+- 11be83b: `WebRTCPeerConnection.openChannel()` no longer throws "already open" for a name whose channel the other side has just closed.
+- 193dd29: When the peer dials again on an open connection, the last message sent on the connection before is no longer lost in Node. That connection was closed right after it, and node-datachannel drops a message that was not delivered yet when the close of its channel arrives. It is now closed 1 s later. The side that sends needs this version. The README lists when a message can still be lost.
+- 6f0e9ae: README: in Node, a message sent right before `close()` can be lost also when the receiver is not busy. Wait for an answer to it before you close. Also: a new connection can rarely stay unopened in WebKit on Linux, so a dial needs a time limit.
+- cdaeee4: `WebRTCPeerConnection.openChannel()` now also works on the side that answered. Before, the side that made the offer never saw such a channel, nor what was sent on it. The fix is on the side that made the offer, so that side has to update: a peer on 0.21.0 or earlier that made the offer still does not see a channel that this version opens, and the sender gets no error.
+- e692d5c: `WebRTCPeerConnection.reconnect()` returns `null` while an offer of the peer is being answered, as documented. Before, it could reject with the browser's `InvalidStateError` in that moment.
+- 6e595b4: `WebRTCPeerConnection.reconnect()` waits until 200 ms after this side has answered an ICE restart of the peer. In Firefox, a connection that restarted again at once was often ended.
+- 11be83b: When a peer that has dialled again restarts ICE at the moment when its new connection takes the place of the one before, `handleOffer()` answers that restart. Before, it could reject with "Superseded" or "Cannot answer a renegotiation offer", and the restart was lost until the peer tried again.
+- 93ab6f3: With an `identity`, a signed offer that has come before no longer takes the place of a connection that is being made: `handleOffer()` throws with `ignored: true`. The offer of the connection that is being made gets the same answer again. The README says what a recorded offer can and cannot do, and that `createMeshNode()` uses identity binding by default.
+
 ## 0.21.0
 
 ### Minor Changes
