@@ -216,6 +216,56 @@ describeIfReal('WebRTC against real peers', () => {
     }
   })
 
+  it('an old signed offer that is sent without end does not keep a peer from connecting, and coming back', async () => {
+    const { PodIdentity } = await import('@johnhenry/browsermesh-primitives')
+    const [ida, idb] = [await PodIdentity.generate(), await PodIdentity.generate()]
+    const make = (me, other) => new webrtc.WebRTCPeerConnection({ localPodId: me.podId, remotePodId: other.podId, iceServers: [], identity: me })
+    const all = []
+    const start = () => { const conn = make(ida, idb); all.push(conn); return conn }
+    const link = async (from, bob) => {
+      from.onIceCandidate((c) => { try { bob.addIceCandidate(c) } catch { /* no offer yet */ } })
+      bob.onIceCandidate((c) => { try { from.addIceCandidate(c) } catch { /* it is for another one */ } })
+      const offer = await from.createOffer()
+      await from.handleAnswer(await bob.handleOffer(offer))
+      return offer
+    }
+    const before = make(idb, ida)
+    all.push(before)
+    const first = start()
+    const old = await link(first, before)
+    await waitFor(() => first.isOpen && before.isOpen, 15_000, 'the first connection')
+    first.close(); before.close()
+
+    const bob = make(idb, ida)
+    all.push(bob)
+    let [on, sent, taken] = [true, 0, 0]
+    const attack = (async () => {
+      while (on) {
+        if (bob.isUsedOffer?.(old) ?? true) await bob.handleOffer(old).then(() => { taken += 1 }, () => {})
+        sent += 1
+        await new Promise((r) => { setTimeout(r, 5) })
+      }
+    })()
+    try {
+      const alice = start()
+      await link(alice, bob)
+      await waitFor(() => alice.isOpen && bob.isOpen, 10_000, 'a connection')
+      const again = start()
+      await link(again, bob)
+      await waitFor(() => again.isOpen && !alice.isOpen && bob.isOpen, 10_000, 'the next one to take over')
+      const inbox = []
+      bob.onMessage((message) => inbox.push(message))
+      again.send({ after: 'all' })
+      await waitFor(() => inbox.length === 1, 10_000, 'the message')
+      assert.ok(sent > 10, `sent ${sent}`)
+      assert.equal(taken, 0)
+    } finally {
+      on = false
+      await attack
+      for (const conn of all) conn.close()
+    }
+  })
+
   it('either side can open a named channel, also both the same name at once (#769)', async () => {
     const both = pair()
     const { alice, bob } = both
