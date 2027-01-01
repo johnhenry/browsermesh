@@ -166,6 +166,40 @@ describe('glare: two peers dial each other at once', () => {
     })
   }
 
+  it('a dial does not give way to an offer that the transport would refuse as used', async () => {
+    const w = world()
+    const a = w.add('aaa')
+    const b = w.add('bbb')
+    const dial = b.factory('aaa')
+    await settle()
+    const conn = b.conns.get('aaa')
+    conn.isUsedOffer = (offer) => offer.sdp === 'offer:aaa:0'
+    for (const cb of b.handlers.offer) cb('aaa', { type: 'offer', sdp: 'offer:aaa:0', glare: 1 }, 'default')
+    assert.equal((await guard(dial, 'the dial')).state, 'connected')
+    assert.equal(conn.pc.role, 'offerer')
+    assert.deepEqual(w.answered, ['aaa answered offer:bbb:1'])
+    a.conns.get('bbb').close()
+  })
+
+  it('a dial whose offer was lost sends it again after such an offer', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    const w = world()
+    const b = w.add('bbb')
+    const dial = b.factory('aaa') // the peer is not there yet
+    await settle()
+    w.add('aaa')
+    const conn = b.conns.get('aaa')
+    conn.isUsedOffer = (offer) => offer.sdp === 'offer:aaa:0'
+    for (const cb of b.handlers.offer) cb('aaa', { type: 'offer', sdp: 'offer:aaa:0', glare: 1 }, 'default')
+    await settle()
+    assert.deepEqual(w.answered, [])
+    mock.timers.tick(GLARE_RESEND_MS)
+    await settle()
+    assert.deepEqual(w.answered, ['aaa answered offer:bbb:1'])
+    mock.timers.reset()
+    assert.equal((await guard(dial, 'the dial')).state, 'connected')
+  })
+
   it('an answer that cannot be applied still fails the dial', async () => {
     const w = world()
     const a = w.add('aaa')

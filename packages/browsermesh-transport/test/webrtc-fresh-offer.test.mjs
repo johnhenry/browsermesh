@@ -76,7 +76,8 @@ class PC {
 }
 globalThis.RTCPeerConnection = PC
 
-const { WebRTCPeerConnection } = await import('../src/webrtc.mjs')
+const { WebRTCMeshManager, WebRTCPeerConnection } = await import('../src/webrtc.mjs')
+const { MAX_OFFERS, isUsed, markUsed, usedOffers } = await import('../src/internal/used-offers.mjs')
 
 afterEach(() => mock.timers.reset())
 
@@ -184,9 +185,13 @@ describe('a fresh offer that the peer did not make, for an open connection', () 
     first.a.close()
     await until(() => first.b.state === 'closed', 'closed')
     const { a, b } = await connected('signed', { ids: [first.ida, first.idb] })
-    await b.handleOffer(old)
+    await assert.rejects(b.handleOffer(old), { ignored: true }) // it has come before
     await carries(a, b)
-    a.close(); b.close()
+    // One that this pod has never seen is answered, beside the open connection.
+    const unseen = watch(new WebRTCPeerConnection({ localPodId: first.ida.podId, remotePodId: first.idb.podId, iceServers: [], identity: first.ida }))
+    assert.equal((await b.handleOffer(await unseen.createOffer())).type, 'answer')
+    await carries(a, b)
+    a.close(); unseen.close(); b.close()
   })
 
   for (const mode of ['older', 'off']) {
@@ -737,5 +742,170 @@ describe('a peer that starts over, on a connection that is open here', () => {
       if (before) globalThis.addEventListener = before
       else delete globalThis.addEventListener
     }
+  })
+})
+
+describe('a signed offer that has come before', () => {
+  /** Two pods that were connected, and `old`: what somebody has recorded of that. */
+  async function after() {
+    const { a, b, ida, idb, offer: old } = await connected('signed')
+    a.close(); b.close()
+    await turns()
+    const make = (me, other, opts = {}) => {
+      const conn = watch(new WebRTCPeerConnection({ localPodId: me.podId, remotePodId: other.podId, iceServers: [{ urls: 'stun:none' }], identity: me, ...opts }))
+      return conn
+    }
+    return { ida, idb, old, make }
+  }
+  const ignored = (err) => err.ignored === true && /used before/.test(err.message)
+
+  it('sent again and again, does not keep the peer from connecting', async () => {
+    const { ida, idb, old, make } = await after()
+    const [a, b] = [make(ida, idb), make(idb, ida)]
+    let sent = 0
+    const again = async (n = 1) => { for (let i = 0; i < n; i += 1) { sent += 1; await assert.rejects(b.handleOffer({ ...old, ...(i % 2 ? { renegotiation: false } : {}) }), ignored) } }
+    const offer = await a.createOffer()
+    const taking = b.handleOffer(offer)
+    await until(() => pcs.at(-1).remoteDescription, 'it is being answered')
+    const mine = pcs.length
+    await again(3)
+    const answer = await taking
+    await again(3)
+    const applied = a.handleAnswer(answer)
+    while (!(a.isOpen && b.isOpen)) await again()
+    await applied
+    await carries(a, b)
+    assert.ok(sent > 6)
+    assert.equal(pcs.length, mine) // none was made for them
+    assert.deepEqual([a.closes, b.closes, b.errors], [0, 0, []])
+    a.close(); b.close()
+  })
+
+  it('does not end an own dial', async () => {
+    const { ida, idb, old, make } = await after()
+    const [a, b] = [make(ida, idb), make(idb, ida)]
+    const offer = await b.createOffer()
+    assert.equal(b.isUsedOffer(old), true)
+    await assert.rejects(b.handleOffer(old), ignored)
+    await b.handleAnswer(await a.handleOffer(offer))
+    await until(() => a.isOpen && b.isOpen, 'connected')
+    a.close(); b.close()
+  })
+
+  it('nor the second connection beside an open one, for a peer that was loaded again', async () => {
+    const { ida, idb, old, make } = await after()
+    const [a, b] = [make(ida, idb), make(idb, ida)]
+    const first = await a.createOffer()
+    await a.handleAnswer(await b.handleOffer(first))
+    await until(() => a.isOpen && b.isOpen, 'connected')
+    const again = make(ida, idb)
+    const answer = await b.handleOffer(await again.createOffer())
+    for (const offer of [old, { ...first, renegotiation: false }, old]) {
+      assert.equal(b.isUsedOffer(offer), true)
+      await assert.rejects(b.handleOffer(offer), ignored)
+    }
+    await again.handleAnswer(answer)
+    assert.equal(await b.replacing, true)
+    await until(() => again.isOpen && b.isOpen, 'connected again')
+    await carries(again, b)
+    a.close(); again.close(); b.close()
+  })
+
+  it('a peer that sends its own offer twice gets the same answer, whenever the second one comes', async () => {
+    for (const beside of [false, true]) {
+      for (const flag of [{}, { renegotiation: false }]) {
+        const { ida, idb, make } = await after()
+        const b = make(idb, ida)
+        if (beside) {
+          const before = make(ida, idb)
+          await before.handleAnswer(await b.handleOffer(await before.createOffer()))
+          await until(() => before.isOpen && b.isOpen, 'connected')
+        }
+        const a = make(ida, idb)
+        const offer = await a.createOffer()
+        const copy = { ...offer, ...flag }
+        const [one, two] = await Promise.all([b.handleOffer(offer), b.handleOffer(copy)])
+        assert.equal(b.isUsedOffer(copy), false)
+        const three = await b.handleOffer(copy)
+        assert.deepEqual([two.sdp, three.sdp], [one.sdp, one.sdp])
+        await a.handleAnswer(two)
+        await until(() => a.isOpen && b.isOpen, 'connected')
+        if (beside) assert.notEqual(await b.replacing, false)
+        assert.equal((await b.handleOffer(copy)).sdp, one.sdp)
+        await carries(a, b)
+        assert.equal(b.closes, 0)
+        a.close(); b.close()
+      }
+    }
+  })
+
+  it('is answered if there is nothing to replace', async () => {
+    const { ida, idb, old, make } = await after()
+    const b = make(idb, ida)
+    assert.equal(b.isUsedOffer(old), false)
+    assert.equal((await b.handleOffer(old)).type, 'answer')
+    // And the peer takes its place.
+    const a = make(ida, idb)
+    await a.handleAnswer(await b.handleOffer(await a.createOffer()))
+    await until(() => a.isOpen && b.isOpen, 'connected')
+    a.close(); b.close()
+  })
+
+  it('once given up beside an open connection, it is not answered from memory', async () => {
+    const { ida, idb, make } = await after()
+    const [a, b] = [make(ida, idb), make(idb, ida)]
+    await a.handleAnswer(await b.handleOffer(await a.createOffer()))
+    await until(() => a.isOpen && b.isOpen, 'connected')
+    const gone = await make(ida, idb).createOffer()
+    await b.handleOffer(gone)
+    pcs.at(-1).become('failed')
+    assert.equal(await (b.replacing ?? false), false)
+    await assert.rejects(b.handleOffer(gone), ignored)
+    await carries(a, b)
+    a.close(); b.close()
+  })
+
+  it('without a signature nothing is remembered', async () => {
+    const { a, b, makeA, link } = await connected('older')
+    const again = makeA()
+    const offer = await link(again)
+    assert.equal(b.isUsedOffer(offer), false)
+    a.close(); again.close(); b.close()
+  })
+
+  it('one that somebody sent under another connection id first still counts for the right one', async () => {
+    const { ida, idb, make } = await after()
+    const manager = new WebRTCMeshManager({ localPodId: idb.podId, iceServers: [{ urls: 'stun:none' }], identity: idb })
+    const a = make(ida, idb)
+    const offer = await a.createOffer()
+    const other = await manager.connectToPeer(ida.podId, { connectionId: 'other' })
+    await other.handleOffer(offer)
+    const b = watch(await manager.connectToPeer(ida.podId))
+    await b.createOffer() // a dial that gives way to the offer of the peer
+    assert.equal(b.isUsedOffer(offer), false)
+    await a.handleAnswer(await b.handleOffer(offer))
+    await until(() => a.isOpen && b.isOpen, 'connected')
+    await carries(a, b)
+    // And it is remembered there.
+    const old = await make(ida, idb).createOffer()
+    await other.handleOffer(old)
+    await other.handleOffer(await make(ida, idb).createOffer())
+    await assert.rejects(other.handleOffer(old), ignored)
+    a.close(); b.close(); other.close()
+  })
+
+  it('other peers do not push it out: there is one limit for all, and what came longest ago goes first', () => {
+    const identity = {}
+    const sdp = (i) => `v=0\r\no=- ${i} 1 IN IP4 0.0.0.0\r\na=ice-ufrag:u${i}\r\n`
+    assert.equal(markUsed(identity, 'p', 'default', sdp(0)), false)
+    for (let i = 1; i < MAX_OFFERS; i += 1) markUsed(identity, `peer ${i}`, 'default', sdp(i))
+    assert.equal(usedOffers(identity), MAX_OFFERS)
+    assert.equal(markUsed(identity, 'p', 'default', sdp(0)), true) // that puts it at the end
+    markUsed(identity, 'q', 'default', sdp(0))
+    assert.equal(usedOffers(identity), MAX_OFFERS)
+    assert.deepEqual([isUsed(identity, 'peer 1', 'default', sdp(1)), isUsed(identity, 'peer 2', 'default', sdp(2)), isUsed(identity, 'p', 'default', sdp(0))], [false, true, true])
+    assert.deepEqual([isUsed(identity, 'p', 'other', sdp(0)), isUsed(identity, 'p', 'default', sdp(1)), isUsed({}, 'p', 'default', sdp(0))], [false, false, false])
+    // Without what tells it from others, or with an id that is too long to keep, it is not remembered.
+    for (const [id, text] of [['default', 'v=0\r\n'], ['x'.repeat(257), sdp(0)]]) assert.deepEqual([markUsed(identity, 'p', id, text), markUsed(identity, 'p', id, text)], [false, false])
   })
 })
