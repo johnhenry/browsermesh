@@ -782,7 +782,7 @@ export function createChunkReplicationService({
         onComplete: (to, { key, cids }) => ctx.emit('chunk-replication:object-replicated', { bucketId, key, cids, to }),
         log: (event, data) => log(event, { bucketId, ...data }),
       })
-      const handleConnect = (info) => { if (info?.fingerprint) lateData.start(info.fingerprint) }
+      const handleConnect = (info) => { if (info?.fingerprint) lateData.connected(info.fingerprint) }
       if (lateData) {
         if (typeof peerNode.on === 'function') peerNode.on('peer:connect', handleConnect)
         else ctx.registry.onPeerConnect?.(handleConnect)

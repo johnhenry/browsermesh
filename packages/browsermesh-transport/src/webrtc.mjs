@@ -25,6 +25,7 @@ import {
 } from './identity-binding.mjs'
 import { timerMs } from './internal/timer-ms.mjs'
 import { isTooLargeToHold } from './internal/candidate-size.mjs'
+import { isUsed, markUsed } from './internal/used-offers.mjs'
 
 /** Default time to wait for the peer's identity proof once the control channel is open. */
 const DEFAULT_BINDING_TIMEOUT_MS = 10_000
@@ -462,6 +463,8 @@ export class WebRTCPeerConnection {
   /** How many offers came, and which of them the connection was made on last (counted from 1). */
   #offersSeen = 0
   #offerTaken = 0
+  /** The fresh offer that was taken last. @type {{ sdp: string, pc: RTCPeerConnection|null, answer: Promise<object> }|null} */
+  #fresh = null
   #verifyingOffer = false       // a first offer is being verified (no RTCPeerConnection exists yet)
   #closing = false // reentrancy guard for close(); see close()
   #iceCandidateCbs = []
@@ -496,6 +499,7 @@ export class WebRTCPeerConnection {
   #certificateCheck = null      // null | 'matched' | 'unavailable' | 'mismatch'
   #certificateDone = null       // promise: the check has finished (and failed the binding if it must)
   #closeOnPageHide = true
+  #connectionId
   #maxPeerChannels
   #sendBuffer = null            // null (off) | { highWaterMark, lowWaterMark, maxQueuedBytes }
   #sendQueues = new WeakMap()   // data channel -> DataChannelSendQueue, only with #sendBuffer
@@ -560,6 +564,8 @@ export class WebRTCPeerConnection {
    * @param {boolean} [opts.closeOnPageHide=true] - In a browser: close the connection when the page goes away for good (closed,
    *   reloaded, another address), so that the peer hears of it at once. A page that the browser may keep and show again
    *   (`event.persisted`) is left alone.
+   * @param {string} [opts.connectionId=''] - Internal, `WebRTCMeshManager` gives it: which of the connections to this peer it is.
+   *   Signed offers that have come are remembered for each of them.
    * @param {number} [opts.maxPeerChannels=256] - How many named channels (see `openChannel()`) the peer may have open at the same
    *   time. One more is closed at once; the connection and the other channels go on. `Infinity` for no limit.
    */
@@ -568,11 +574,12 @@ export class WebRTCPeerConnection {
     identity, requirePeerBinding = true, bindingTimeoutMs = DEFAULT_BINDING_TIMEOUT_MS,
     openOffer = false, requireSignedDescription = false,
     checkCertificate = true, requireCertificateCheck = false,
-    sendBuffer, closeOnPageHide = true, maxPeerChannels,
+    sendBuffer, closeOnPageHide = true, maxPeerChannels, connectionId = '',
   } = {}) {
     if (!localPodId) throw new Error('localPodId is required')
     this.#sendBuffer = resolveSendBuffer(sendBuffer)
     this.#closeOnPageHide = closeOnPageHide !== false
+    this.#connectionId = String(connectionId)
     this.#maxPeerChannels = resolveMaxPeerChannels(maxPeerChannels)
     this.#requireSignedDescription = requireSignedDescription === true
     if (openOffer === true ? remotePodId !== undefined && remotePodId !== null : !remotePodId) {
@@ -877,7 +884,8 @@ export class WebRTCPeerConnection {
    *   or if another offer replaced the connection meanwhile (`superseded` is
    *   then `true` on the error), or if this side sent a renegotiation offer at
    *   the same moment and that one is used, or if the offer is an old one that
-   *   came late (`ignored` is then `true`): there is nothing to send back then.
+   *   came late, or a signed one that was used before and would take the place
+   *   of a connection, open or not (`ignored` is then `true`): there is nothing to send back then.
    *   The offer that was answered last gets the same answer again.
    */
   async handleOffer(offer) {
@@ -891,8 +899,9 @@ export class WebRTCPeerConnection {
     const holding = !this.#pc
     if (holding) this.#verifyingOffer = true
     const turn = this.#offersSeen += 1
+    let repeated = false
     try {
-      await this.#checkIncoming('offer', offer)
+      if (await this.#checkIncoming('offer', offer)) repeated = markUsed(this.#identity, this.#remotePodId, this.#connectionId, offer.sdp)
     } catch (err) {
       if (holding) this.#pendingRemoteCandidates = []
       throw err
@@ -962,10 +971,35 @@ export class WebRTCPeerConnection {
       }
     }
 
+    if (repeated && this.#isFresh(offer)) return { ...(await this.#fresh.answer), renegotiation: true, repeated: true }
     // Two that came together are checked side by side: the one that came first must not take the place of the later one.
     if (turn < this.#offerTaken) throw Object.assign(new Error('Superseded: another offer replaced this connection'), { superseded: true })
+    if (repeated && this.#hasConnection()) throw Object.assign(new Error('Ignored: an offer that was used before'), { ignored: true })
     this.#offerTaken = turn
-    return this.isOpen || this.#canRestoreLeft() ? this.#tryOffer(offer) : this.#answerFresh(offer)
+    const answer = this.isOpen || this.#canRestoreLeft() ? this.#tryOffer(offer) : this.#answerFresh(offer)
+    this.#fresh = { sdp: offer.sdp, pc: this.#trial ? null : this.#pc, answer }
+    return answer
+  }
+
+  /**
+   * Whether `handleOffer()` would refuse this offer, since it was used before and there is a connection, open or not, whose place it
+   * would take. For `browsermesh-apps`, which has to know that before anything else gives way to the offer.
+   *
+   * @internal
+   * @param {{sdp: string, renegotiation?: boolean}} offer
+   * @returns {boolean}
+   */
+  isUsedOffer(offer) {
+    return Boolean(this.#identity && offer?.sdp) && this.#hasConnection() && !this.#isRenegotiation(offer) && !this.#isFresh(offer) &&
+      !(this.#trial && sdpSessionId(offer.sdp) === sdpSessionId(this.#trial.sdp)) && isUsed(this.#identity, this.#remotePodId, this.#connectionId, offer.sdp)
+  }
+
+  #hasConnection() { return Boolean(this.#pc || this.#trial || this.#left) }
+
+  /** Whether the connection of this fresh offer is the one that is being made, or is in use. */
+  #isFresh({ sdp }) {
+    if (this.#fresh?.sdp !== sdp) return false
+    return this.#trial?.sdp === sdp || (this.#pc !== null && (this.#pc === this.#fresh.pc || this.#offerSdp === sdp))
   }
 
   /** Answer a fresh offer with the connection of this instance. */
@@ -1090,6 +1124,7 @@ export class WebRTCPeerConnection {
     const conn = new WebRTCPeerConnection({
       localPodId: this.#localPodId, remotePodId: this.#remotePodId, iceServers: this.#iceServers, iceTransportPolicy: this.#iceTransportPolicy,
       onLog: this.#onLog, disconnectedGraceMs: this.#disconnectedGraceMs, closeOnPageHide: this.#closeOnPageHide,
+      connectionId: this.#connectionId,
       maxPeerChannels: this.#maxPeerChannels,
       ...(this.#identity ? {
         identity: this.#identity, requirePeerBinding: this.#bindingRequired, bindingTimeoutMs: this.#bindingTimeoutMs,
@@ -2677,9 +2712,9 @@ export class WebRTCPeerConnection {
     return { auth }
   }
 
-  /** Verify a description received BEFORE it is applied; throws when it must be refused. */
+  /** Verify a description received BEFORE it is applied; throws when it must be refused. @returns {Promise<boolean>} whether it is signed */
   async #checkIncoming(kind, desc, offerSdp) {
-    if (!this.#identity) return
+    if (!this.#identity) return false
     const verdict = await verifyDescription(desc.auth, {
       kind, expectedPodId: this.#remotePodId, localPodId: this.#localPodId, sdp: desc.sdp, offerSdp,
     })
@@ -2687,11 +2722,11 @@ export class WebRTCPeerConnection {
       this.#descriptionVerified = true
       this.#descriptionFailure = null
       this.#peerSigns = true
-      return
+      return true
     }
     this.#descriptionVerified = false
     // An older peer. One whose signed description has verified here signs all of them.
-    if (verdict.reason === 'unsigned' && !this.#requireSignedDescription && !this.#peerSigns) return
+    if (verdict.reason === 'unsigned' && !this.#requireSignedDescription && !this.#peerSigns) return false
     this.#descriptionFailure = verdict.reason
     this.#log(`Refused ${kind} from ${this.#remotePodId}: ${verdict.reason}`)
     throw new Error(`${kind} from ${this.#remotePodId} refused: ${verdict.reason}`)
@@ -3066,6 +3101,7 @@ export class WebRTCMeshManager {
     const conn = new WebRTCPeerConnection({
       localPodId: this.#localPodId,
       remotePodId,
+      connectionId,
       iceServers: this.#iceServers,
       iceTransportPolicy: this.#iceTransportPolicy,
       onLog: this.#onLog,
