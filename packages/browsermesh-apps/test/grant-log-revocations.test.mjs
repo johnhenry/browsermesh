@@ -334,13 +334,15 @@ for (const Store of [CloudStorage, MeshKv]) {
 }
 
 for (const Store of [CloudStorage, MeshKv]) {
-  it(`${Store.name}: an admin is told when a newer grant arrives that overrides its revocation`, async (t) => {
+  it(`${Store.name}: an admin is told when another one grants again what it has revoked, and a grant that did not know of that does not count`, async (t) => {
     const { bus, alice, bob, carol } = await stores(t, ['alice', 'bob', 'carol'], { Store })
     await alice.store.grant(carol.podId, 'admin')
     await waitFor(() => carol.has(carol).length === 4, 'carol is an admin')
     const told = []
     const prefix = Store === MeshKv ? 'mesh-kv' : 'cloud-storage'
     for (const peer of [alice, carol]) peer.store.on(`${prefix}:revocation-overridden`, (data) => told.push([peer.label, data]))
+    const heldBack = []
+    for (const peer of [alice, carol]) peer.store.on(`${prefix}:grant-held-back`, (data) => heldBack.push([peer.label, data]))
 
     // alice's clock is ahead, and carol does not hear of her grant. (It was revoked before, so that it changes something.)
     await alice.store.revoke(bob.podId, 'write')
@@ -354,9 +356,15 @@ for (const Store of [CloudStorage, MeshKv]) {
     await carol.store.revoke(bob.podId, ['write', 'list']).catch(() => {})
     assert.deepEqual(told, [])
     bus.connect(alice, carol)
-    await alice.store.grant(bob.podId, 'write').catch(() => {}) // sends the log
-    await waitFor(() => told.length > 0, 'carol is told')
     const name = Store === MeshKv ? { storeId: 'photos' } : { bucket: 'photos' }
+    // alice granted without knowing of it. Her clock does not matter.
+    await waitFor(() => heldBack.some(([label]) => label === 'alice'), 'alice is told')
+    await waitFor(() => alice.has(bob).length === 1, 'alice knows the revocation')
+    assert.deepEqual(heldBack.find(([label]) => label === 'alice'), ['alice', { ...name, pubKey: bob.podId, scopes: ['write'], by: [alice.podId] }])
+    assert.equal(carol.has(bob).length, 1)
+    assert.deepEqual(told, [])
+    await alice.store.grant(bob.podId, 'write').catch(() => {}) // now she does
+    await waitFor(() => told.length > 0, 'carol is told')
     assert.deepEqual(told, [['carol', { ...name, pubKey: bob.podId, scopes: ['write'], by: [alice.podId] }]])
     assert.equal(carol.has(bob).includes(`${carol.has(bob)[0].split(':').slice(0, 2).join(':')}:write`), true)
 
@@ -405,6 +413,7 @@ it('GrantLog: who overrode a revocation is the one whose grant counts', async (t
   await logs.alice.grant(bob.podId, 'write')
   for (const name of ['carol', 'mallory']) await logs[name].mergeRemote(logs.alice.toJSON())
   await logs.carol.revoke(bob.podId, 'write')
+  for (const name of ['alice', 'mallory']) await logs[name].mergeRemote(logs.carol.toJSON())
 
   const { now } = Date
   const at = (ms) => { t.mock.restoreAll(); t.mock.method(Date, 'now', () => now() + ms) }
@@ -1041,9 +1050,9 @@ describe('GrantLog.mergeFrom(): part of a log', () => {
 
     const forged = all[1].replace('"action":"grant"', '"action":"revoke"')
     assert.notEqual(forged, all[1])
-    assert.deepEqual(await send('first', 0, [...all.slice(0, 3), forged]), [4, true])
+    assert.deepEqual(await send('first', 0, [...all.slice(0, 3), forged]), [5, true]) // the changed one twice: as it is, and as an earlier release would have it
     // Again, and a little more: only what is new is checked, and what was not valid.
-    assert.deepEqual(await send('second', 0, [...all.slice(0, 4), forged]), [2, true])
+    assert.deepEqual(await send('second', 0, [...all.slice(0, 4), forged]), [3, true])
     assert.deepEqual(await send('third', 0, all.slice(0, 4)), [0, false])
     assert.deepEqual(c.effective(), logOf(carol, { founder: alice.podId }).effective())
 

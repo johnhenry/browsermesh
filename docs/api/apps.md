@@ -176,7 +176,7 @@ Every runtime export of `@johnhenry/browsermesh-apps`, 14 entry points, 500 name
 | `GpuTrainStartTool` | class | `new GpuTrainStartTool() extends BrowserTool` | _No doc comment._ | `src/tools.mjs` |
 | `GpuTrainStatusTool` | class | `new GpuTrainStatusTool() extends BrowserTool` | _No doc comment._ | `src/tools.mjs` |
 | `GradientAggregator` | class | `new GradientAggregator({ strategy, parameterCount })` | Combines gradients from multiple shards using the configured strategy. | `src/gpu.mjs` |
-| `GrantLog` | class | `new GrantLog({ resource, localPodId, wallet, registry, onLog, onGrantChange, onReplay, founder, founderStore…` | A signed, append-only, replicated grant/revoke log for one `resource` string (e.g. | `src/grant-log.mjs` |
+| `GrantLog` | class | `new GrantLog({ resource, localPodId, wallet, registry, onLog, onGrantChange, onHeldBack, onReplay, founder, f…` | A signed, append-only, replicated grant/revoke log for one `resource` string (e.g. | `src/grant-log.mjs` |
 | `HEALTH_DEFAULTS` | constant | `{…}` | Default health monitoring thresholds. | `src/peer-health.mjs` |
 | `HEALTH_STATUSES` | constant | `[…]` | Possible peer health statuses. | `src/peer-health.mjs` |
 | `HEARTBEAT_PING_TYPE` | constant | `'heartbeat:ping'` | Envelope type `HealthMonitor` itself hardcodes for its outbound ping (see `peer-health.mjs`'s `#tick()`). | `src/mesh-health.mjs` |

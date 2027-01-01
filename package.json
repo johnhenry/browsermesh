@@ -57,6 +57,7 @@
     "@changesets/cli": "^2.27.0",
     "@johnhenry/wsh": "^0.76.0",
     "@playwright/test": "1.65.1",
+    "browsermesh-apps-0.38.1": "npm:@johnhenry/browsermesh-apps@0.38.1",
     "browsermesh-transport-0.16.1": "npm:@johnhenry/browsermesh-transport@0.16.1",
     "esbuild": "^0.28.2",
     "turbo": "^2.0.0"

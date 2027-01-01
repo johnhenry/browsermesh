@@ -27,6 +27,9 @@
  *
  * `store`: which one is meant, as a node can have several open with this resource.
  *
+ * Releases before 0.39.0 do not keep what a record says that it knew (`grant-log.mjs`), so their digest never is that of a log that does. `digest` and
+ * the table are of the records without it, as they expect; a newer release also says `knows`: the digest with it, and in `want` that the table is with it.
+ *
  * Releases without this file ignore these messages. An admin that does not answer
  * is sent the grants in pages, unasked: after a random wait, as the others do
  * the same, and only those that are new since it has confirmed the last ones.
@@ -281,7 +284,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       const digest = grantLog.digest()
       const woken = pause(one, SEND_WAIT_MS) // by an answer, or a new connection: the last one may never take the message
       try {
-        await Promise.race([send(id, { have: { digest, store } }), woken])
+        await Promise.race([send(id, { have: { digest: grantLog.oldDigest(), knows: digest, store } }), woken])
       } finally {
         one.wake?.()
       }
@@ -331,8 +334,8 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
 
   /**
    * The nodes to fetch from. `turn`: when it had its last one. `hasChecked`: since the last fetch from it, records from it were checked that had not come before. `notBefore`: it has to wait until then. `fetch`: the one that is under way. `answered`: when its last `have` was.
-   * In `stores`, `theirs` is the digest that the store told last, `fetched` the last one of which everything was fetched.
-   * @typedef {{id: string, theirs: string|null, fetched: string|null, tries: number, notBefore: number}} Store
+   * In `stores`, `theirs` is the digest that the store told last, `old`: of an earlier release, `fetched` the last one of which everything was fetched.
+   * @typedef {{id: string, theirs: string|null, old: boolean, fetched: string|null, tries: number, notBefore: number}} Store
    * `start`: of the fetch, `last`: when something new came, `bytes`: how much since `since`. `checking`: since when a page from there is
    * being checked, `null` if none is, `pages`: how many; `isFirst`: nothing new has come yet; `last` and `since` stand still meanwhile. `empty`: pages in a row that had nothing new, `hasNew`: whether the last one has.
    * @typedef {{id: string, store: Store, backwards: boolean, start: number, last: number, since: number, bytes: number, isSlow: boolean, checking: number|null, pages: number, isFirst: boolean, empty: number, hasNew: boolean,
@@ -371,7 +374,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
     send(from, { have: { ack: true, busy: true } }).catch(() => {})
   }
 
-  function handleHave(from, { digest, store: theirStore, ack, busy }) {
+  function handleHave(from, { digest: oldDigest, knows, store: theirStore, ack, busy }) {
     if (closed) return
     const known = isKnown(from)
     if (!known && !isEmpty()) return ack === true ? undefined : answerBusy(from)
@@ -379,6 +382,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       other(from).busy = busy === true
       return heard(other(from))
     }
+    const digest = typeof knows === 'string' ? knows : oldDigest
     if (typeof digest !== 'string' || digest.length > 64 || typeof theirStore !== 'string' || theirStore.length > 64) return
     let node = nodes.get(from)
     if (!node) {
@@ -394,10 +398,10 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       send(from, { have: { ack: true } }).catch(() => {})
     }
     quietSince ??= now
-    const held = node.stores.get(theirStore) ?? { id: theirStore, theirs: null, fetched: null, tries: 0, notBefore: 0 }
+    const held = node.stores.get(theirStore) ?? { id: theirStore, theirs: null, old: false, fetched: null, tries: 0, notBefore: 0 }
     const hasFewer = Number.parseInt(digest, 10) < Number.parseInt(grantLog.digest(), 10)
     node.stores.delete(theirStore)
-    node.stores.set(theirStore, Object.assign(held, { theirs: digest, tries: 0, notBefore: hasFewer ? now + FEWER_MS : 0 }))
+    node.stores.set(theirStore, Object.assign(held, { theirs: digest, old: typeof knows !== 'string', tries: 0, notBefore: hasFewer ? now + FEWER_MS : 0 }))
     if (hasFewer && other(from).told !== grantLog.digest()) tell(from) // it fetches first, and may not know that there is more here
     if (node.stores.size > MAX_STORES) node.stores.delete(node.stores.keys().next().value)
     fetchNext()
@@ -407,12 +411,14 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
 
   const isDone = ({ theirs, fetched }) => theirs === null || theirs === fetched
 
+  /** The digest that a store with the same log tells. */
+  const digestFor = ({ old }) => (old ? grantLog.oldDigest() : grantLog.digest())
+
   /** What is the same as here now is done, also when something is added here later. */
   function settleSame() {
-    const digest = grantLog.digest()
     for (const { stores, fetch } of nodes.values()) {
-      for (const store of stores.values()) if (store.theirs === digest) store.fetched = digest
-      if (fetch && fetch.store.theirs === digest) fetch.settle(true, true)
+      for (const store of stores.values()) if (store.theirs === digestFor(store)) store.fetched = store.theirs
+      if (fetch && fetch.store.theirs === digestFor(fetch.store)) fetch.settle(true, true)
     }
   }
 
@@ -498,7 +504,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       if (ok) {
         store.fetched = theirs
         store.tries = 0
-        if (grantLog.digest() !== theirs) { // there is something here that it lacks, and the others that have the same
+        if (digestFor(store) !== theirs) { // there is something here that it lacks, and the others that have the same
           for (const other of nodes.values()) if (other === node || [...other.stores.values()].some((one) => one.theirs === theirs)) tell(other.node)
         }
       } else if (store.theirs === theirs) {
@@ -529,7 +535,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       const fetch = { id, store, backwards, start, last: start, since: start, bytes: 0, isSlow: false, checking: null, pages: 0, isFirst: true, empty: 0, hasNew: false, timer: null, settle }
       node.fetch = fetch
       watch(fetch)
-      send(node.node, { want: { id, store: store.id, have: encodeTable(isKnown(node.node) ? grantLog.table() : tableOf([], MIN_PARTS)), ...(backwards ? { backwards } : {}) } }).catch((err) => { reject(err); settle(false) })
+      send(node.node, { want: { id, store: store.id, have: encodeTable(isKnown(node.node) ? grantLog.table({ old: store.old }) : tableOf([], MIN_PARTS)), ...(store.old ? {} : { knows: true }), ...(backwards ? { backwards } : {}) } }).catch((err) => { reject(err); settle(false) })
     })
   }
 
@@ -563,7 +569,7 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
 
   // -- Answering ---------------------------------------------------------
 
-  async function handleWant(from, { id: newest, store: wantedStore, have: theirs, backwards, stop }) {
+  async function handleWant(from, { id: newest, store: wantedStore, have: theirs, knows, backwards, stop }) {
     if (!isAdmin(from) || wantedStore !== store || typeof newest !== 'string' || newest.length > 64) return
     const one = other(from)
     heard(one)
@@ -572,15 +578,15 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
       one.stop?.(newest)
       return
     }
-    if (one.wanted.size < MAX_WANTED) one.wanted.set(newest, { have: theirs, backwards: backwards === true })
+    if (one.wanted.size < MAX_WANTED) one.wanted.set(newest, { have: theirs, old: knows !== true, backwards: backwards === true })
     if (one.serving) return
     one.serving = true
     while (one.wanted.size > 0 && isAdmin(from)) {
-      const [[id, { have, backwards: isBackwards }]] = one.wanted
+      const [[id, { have, old, backwards: isBackwards }]] = one.wanted
       one.wanted.delete(id)
       const table = decodeTable(have)
       const stopped = new Promise((resolve) => { one.stop = (which) => { if (which === id) resolve() } })
-      const ok = table !== null && await serve(from, one, table, { isBackwards, may: () => isAdmin(from) && one.stopped !== id, stopped }).catch(() => false) // it asks again
+      const ok = table !== null && await serve(from, one, table, { isBackwards, old, may: () => isAdmin(from) && one.stopped !== id, stopped }).catch(() => false) // it asks again
       if (one.stopped === id) continue
       if (!ok) await sleep(REFUSE_MS)
       if (isAdmin(from)) await send(from, { gave: { id, ok } }).catch(() => {})
@@ -590,8 +596,8 @@ export function createAdminSync({ grantLog, adminNodes, sources, send, sendEleme
   }
 
   /** @returns {Promise<boolean>} Whether it has got everything. */
-  async function serve(to, one, table, { isBackwards, may, stopped }) {
-    for (const elements of grantLog.lackedBy(table, { backwards: isBackwards })) {
+  async function serve(to, one, table, { isBackwards, old, may, stopped }) {
+    for (const elements of grantLog.lackedBy(table, { backwards: isBackwards, old })) {
       const missing = missingBudget(one, elements)
       if (missing > MAX_BUDGET_WAIT_MS) return false
       if (missing > 0) {

@@ -954,18 +954,51 @@ such an identity as well, with `signsOn`, the node that signs with it: the
 identity can also be the pod id of a second device, which was then not told. If it
 is no pod id anywhere, you can ignore that entry.
 
-Records are ordered by the time in them, and the last one about a peer and a
-scope counts. `revoke()` takes a later time than every grant that is known here.
-But when another admin made a grant that has not arrived yet, and its clock is
-ahead of this one, that grant is newer: when it arrives, the peer has access
-again. The event `cloud-storage:revocation-overridden` (`{ bucket, pubKey,
-scopes, by }`) or `mesh-kv:revocation-overridden` (`{ storeId, pubKey, scopes,
-by }`) then tells the admin that revoked; the grant may also be one that was made
-on purpose after the revocation. If the revocation should hold, call `revoke()`
-again. The event comes once for each `revoke()`, and only for what was revoked
-since the store was opened: after a reload nobody is told. So if the clocks of
-the admins may differ, do not rely on the event alone, and call `revoke()` again
-when the admins are connected.
+A revocation counts until an admin that knows of it grants again. Each record
+names the ones that its signer knew, so the clocks of the admins do not matter
+(since 0.39.0). When one admin grants and another one revokes without knowing of
+each other, the peer has no access:
+
+- `cloud-storage:grant-held-back` (`{ bucket, pubKey, scopes, by }`) or
+  `mesh-kv:grant-held-back` (`{ storeId, pubKey, scopes, by }`) tells every admin
+  that has both that the grant, signed by `by`, does not count. If the access is
+  meant, call `grant()` again: the admin that gets the event knows the
+  revocation, so one call is enough. The event comes once for each grant, and
+  again after a reload.
+- A `grant()` right after the start can be held back as well, if the revocation
+  has not come from the other admins yet. Wait until their logs are here, or
+  grant again on the event.
+- The log is in memory, so an admin whose page was loaded again has forgotten
+  what it revoked. If no other admin is open, its next `grant()` of the same is
+  held back by the peers that still hold the revocation. They send it back to the
+  admin, which gets the event then: call `grant()` again if the access is meant,
+  or `revoke()` if the revocation should hold. This needs a peer with 0.39.0 or
+  later that holds it. At most 128 KB come back for one grant; if that is not
+  all, the event comes again for the next one.
+- One case is left. If two or more admins changed the same right of the same
+  peer, one of them opened its store again and the other one is away, a new grant
+  can stay held back on some peers, also after `revoke()` and `grant()`. This only
+  ever denies access. In most cases it ends when the other admin is online again
+  and one of them calls `grant()` once more.
+- When another admin grants again what was revoked here,
+  `cloud-storage:revocation-overridden` (`{ bucket, pubKey, scopes, by }`) or
+  `mesh-kv:revocation-overridden` (`{ storeId, pubKey, scopes, by }`) tells the
+  admin that revoked. That admin knew of the revocation. The event comes once for
+  each `revoke()`, and only for what was revoked since the store was opened.
+
+What this does not cover:
+
+- **Admins with 0.38 or earlier.** Update all admins of a bucket or store
+  together. An earlier release still goes by the clocks for itself. Its
+  revocations are judged by their time here too, and its grants do not count over
+  a revocation made with 0.39.0 or later. After the update, call `revoke()` again
+  for every peer that must stay out: a revocation from before is judged by its
+  time.
+- **A peer that passes the log on and leaves out what a revocation knew.** That
+  copy still counts, but by its time, so a grant with a later time wins. The peer
+  could also keep the whole revocation back, with the same effect. It ends when
+  the full record arrives from anybody; a copy never replaces that.
+- **Whether a signer was an admin** is still decided by the time in the records.
 
 If the admin that revoked had itself been removed by another admin and did not
 know yet, its revocation does not count at all. It is told with
