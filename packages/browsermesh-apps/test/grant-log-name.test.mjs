@@ -119,7 +119,7 @@ it('one identity on two devices signs in the same millisecond: a grant that knew
   await give('alice', logs.alice, phone)
   await change(logs.dave, 'revoke')
   await give('dave', logs.dave, phone) // only the phone knows that one
-  const spreads = [7, 200]
+  const spreads = [7 << 8, 200 << 8] // the high bits are used
   const random = mock.method(crypto, 'getRandomValues', (array) => array.fill(spreads.shift()))
   await change(logs.carol, 'revoke')
   await change(phone, 'revoke', 0, 0)

@@ -368,12 +368,12 @@ const MAX_OLD_NAMED = 16
 const MAX_AT = Number.MAX_SAFE_INTEGER - 1
 
 /**
- * A new record gets a time up to this many ms later than it has to be, at random (powers of two): see "The name of a record" in the
+ * A new record gets a time up to this many ms later than it has to be, at random (as a number of bits): see "The name of a record" in the
  * module doc comment. The second is for a clock that is more than `BEHIND_MS` behind the log. They are small, as the time still
  * decides whether a signer was an admin, and which record counts if one does not say what it knew.
  */
-const SPREAD = 256
-const SPREAD_BEHIND = 4096
+const SPREAD_BITS = 8 // 0 to 255 ms
+const SPREAD_BITS_BEHIND = 12 // 0 to 4095 ms
 const BEHIND_MS = 1000
 
 /** Most pages one transfer may have. */
@@ -470,8 +470,8 @@ function timeAfter(last, own) {
   const now = Date.now()
   const least = Math.max(now, last + 1)
   if ((own && now <= last) || least >= MAX_AT) return least
-  const spread = last - now > BEHIND_MS ? SPREAD_BEHIND : SPREAD
-  return Math.min(least + crypto.getRandomValues(new Uint16Array(1))[0] % spread, MAX_AT - 1)
+  const bits = last - now > BEHIND_MS ? SPREAD_BITS_BEHIND : SPREAD_BITS
+  return Math.min(least + (crypto.getRandomValues(new Uint16Array(1))[0] >>> (16 - bits)), MAX_AT - 1)
 }
 
 /**
