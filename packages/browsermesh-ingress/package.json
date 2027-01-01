@@ -58,6 +58,6 @@
     "node-datachannel": "^0.33.7"
   },
   "devDependencies": {
-    "@johnhenry/browsermesh-apps": "^0.38.2"
+    "@johnhenry/browsermesh-apps": "^0.39.0"
   }
 }
