@@ -975,11 +975,23 @@ each other, the peer has no access:
   or `revoke()` if the revocation should hold. This needs a peer with 0.39.0 or
   later that holds it. At most 128 KB come back for one grant; if that is not
   all, the event comes again for the next one.
-- One case is left. If two or more admins changed the same right of the same
-  peer, one of them opened its store again and the other one is away, a new grant
-  can stay held back on some peers, also after `revoke()` and `grant()`. This only
-  ever denies access. In most cases it ends when the other admin is online again
-  and one of them calls `grant()` once more.
+- If two or more admins changed the same right of the same peer, one of them
+  opened its store again and the other one is away, the peers may hold different
+  revocations. Then the event can come a second time, and a third `grant()` is
+  needed. (With 0.39.0 on the admin that grants, such a grant can stay held back
+  on some peers, also after `revoke()` and `grant()`. Update that admin.)
+- Two rare cases are left in which a grant has no effect at a peer, and no event
+  tells of it. This only ever denies access. One: the admin that grants opened its
+  store again, its clock is behind, and the peer still holds back an earlier grant
+  of it. By its time that one is the latest, so the peer sends back what that one
+  lacks, and not all that the new one lacks. Set the clock. The other: the peer got
+  a revocation only from somebody who is no admin. Both end when an admin that has
+  the revocation is online and `grant()` is called once more, or when that peer
+  opens its store again.
+- An admin with 0.39.0 whose clock is behind, and whose page was loaded again, can
+  make a revocation that does not count, as another admin granted over an earlier
+  one that looks the same. Update the admins, and call `revoke()` again for every
+  peer that must stay out.
 - When another admin grants again what was revoked here,
   `cloud-storage:revocation-overridden` (`{ bucket, pubKey, scopes, by }`) or
   `mesh-kv:revocation-overridden` (`{ storeId, pubKey, scopes, by }`) tells the
