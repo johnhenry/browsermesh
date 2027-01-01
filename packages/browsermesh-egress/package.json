@@ -74,7 +74,7 @@
     "node-datachannel": "^0.33.7"
   },
   "devDependencies": {
-    "@johnhenry/browsermesh-apps": "^0.38.2",
+    "@johnhenry/browsermesh-apps": "^0.39.0",
     "@johnhenry/browsermesh-netway": "^0.4.3",
     "@johnhenry/wsh": "^0.76.0",
     "@mercuryworkshop/wisp-js": "0.5.4",
