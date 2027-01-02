@@ -1,5 +1,11 @@
 # @johnhenry/browsermesh-meshctl
 
+## 0.3.6
+
+### Patch Changes
+
+- 1fd1135: Uses `@johnhenry/keyvault` 0.2, which needs Node 26, as this package already does. The records are the same, so saved identities, seeds and realm keys open as before.
+
 ## 0.3.5
 
 ### Patch Changes
