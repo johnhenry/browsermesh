@@ -31,7 +31,7 @@
     "directory": "packages/browsermesh-core"
   },
   "dependencies": {
-    "@johnhenry/keyvault": "^0.1.0"
+    "@johnhenry/keyvault": "^0.2.0"
   },
   "peerDependencies": {
     "@johnhenry/browsermesh-primitives": ">=0.3.0 <1.0.0",
